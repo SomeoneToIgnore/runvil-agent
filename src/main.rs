@@ -1,6 +1,8 @@
 mod args;
 mod cli;
 mod diagnostics;
+mod plugins;
+mod prompts;
 mod redact;
 mod runner;
 mod trace;
@@ -40,6 +42,9 @@ async fn main() -> ExitCode {
         output: cli_args.output,
         include_dirs: cli_args.include_dirs,
         plugins: cli_args.plugins,
+        no_user_plugins: cli_args.no_user_plugins,
+        no_system_plugins: cli_args.no_system_plugins,
+        no_default_plugins: cli_args.no_default_plugins,
         check: cli_args.check,
         offline: cli_args.offline,
         trace: cli_args.trace,

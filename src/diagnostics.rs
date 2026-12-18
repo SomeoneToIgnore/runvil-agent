@@ -25,6 +25,7 @@ pub struct ErrorContext<'a> {
     pub prompt_display: String,
     pub prompt_paths: &'a BTreeMap<String, PathBuf>,
     pub searched_dirs: &'a [PathBuf],
+    pub installed_packs: &'a [String],
     pub offline: bool,
     pub stage: ErrorStage,
 }
@@ -157,6 +158,29 @@ impl Diagnostic {
                 .collect::<Vec<_>>()
                 .join(", ");
             notes.push((String::from("searched"), searched));
+        }
+
+        let show_installed_packs = !context.installed_packs.is_empty()
+            && ((error.code == ErrorCode::RequirementsUnmet
+                && error.facts.get(&ErrorFact::Reason).and_then(Value::as_str)
+                    != Some("model_absent"))
+                || error.code == ErrorCode::UnboundTool);
+        if show_installed_packs {
+            facts.insert(
+                String::from("installed_packs"),
+                Value::Array(
+                    context
+                        .installed_packs
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect::<Vec<_>>(),
+                ),
+            );
+            notes.push((
+                String::from("installed_packs"),
+                context.installed_packs.join(", "),
+            ));
         }
 
         let label = span_label(error, is_missing_include);
@@ -633,6 +657,7 @@ mod tests {
             prompt_display: String::from("prompts/main.md"),
             prompt_paths: &prompt_paths,
             searched_dirs: &searched,
+            installed_packs: &[],
             offline: true,
             stage: ErrorStage::Parse,
         };
@@ -644,6 +669,41 @@ mod tests {
         assert_eq!(
             diag.notes(),
             &[(String::from("searched"), String::from("prompts, ./shared"))]
+        );
+    }
+
+    #[test]
+    fn requirements_unmet_lists_installed_packs_in_text_and_json() {
+        let error = Error::new(
+            ErrorCode::RequirementsUnmet,
+            "the environment cannot satisfy this prompt:\n- nash is unavailable: kirill/nash is not installed",
+            "Missing pack.",
+        );
+        let prompt_paths = BTreeMap::new();
+        let installed = vec![String::from("runvil/bash"), String::from("runvil/std")];
+        let ctx = ErrorContext {
+            prompt_display: String::from("nash.md"),
+            prompt_paths: &prompt_paths,
+            searched_dirs: &[],
+            installed_packs: &installed,
+            offline: false,
+            stage: ErrorStage::Parse,
+        };
+
+        let diag = Diagnostic::from_runvil_error(&error, &ctx);
+        let redactor = Redactor::default();
+        assert_eq!(
+            diag.notes(),
+            &[(
+                String::from("installed_packs"),
+                String::from("runvil/bash, runvil/std"),
+            )]
+        );
+        let parsed = serde_json::from_str::<Value>(&diag.render(ErrorFormat::Json, &redactor))
+            .expect("valid json");
+        assert_eq!(
+            parsed["facts"]["installed_packs"],
+            json!(["runvil/bash", "runvil/std"])
         );
     }
 }

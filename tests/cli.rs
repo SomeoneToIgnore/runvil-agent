@@ -1,3 +1,4 @@
+use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -209,6 +210,7 @@ fn plugin_allowlist_and_plugin_load_failures_enforce_exit_codes() {
         .arg(&bash_prompt)
         .arg("--plugins-dir")
         .arg(&empty_plugins)
+        .arg("--no-default-plugins")
         .arg("--check")
         .arg("--error-format")
         .arg("json")
@@ -218,6 +220,10 @@ fn plugin_allowlist_and_plugin_load_failures_enforce_exit_codes() {
     let isolated_diag =
         serde_json::from_str::<Value>(&String::from_utf8(isolated.stderr).unwrap()).unwrap();
     assert_eq!(isolated_diag["code"], json!("prompt.requirements_unmet"));
+    assert_eq!(
+        isolated_diag["facts"]["installed_packs"],
+        json!(["runvil/subagents", "runvil/user"])
+    );
 
     let bad_plugin = bin()
         .arg(&bash_prompt)
@@ -232,6 +238,23 @@ fn plugin_allowlist_and_plugin_load_failures_enforce_exit_codes() {
     let bad_diag =
         serde_json::from_str::<Value>(&String::from_utf8(bad_plugin.stderr).unwrap()).unwrap();
     assert_eq!(bad_diag["code"], json!("plugin.load_failed"));
+
+    let prompt_dir_plugin = dir.join(format!("broken.{}", env::consts::DLL_EXTENSION));
+    fs::write(&prompt_dir_plugin, b"not a shared library").unwrap();
+    let discovered_broken = bin()
+        .arg(&bash_prompt)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .arg("--check")
+        .arg("--error-format")
+        .arg("json")
+        .output()
+        .unwrap();
+    assert_eq!(discovered_broken.status.code(), Some(5));
+    let prompt_dir_diag =
+        serde_json::from_str::<Value>(&String::from_utf8(discovered_broken.stderr).unwrap())
+            .unwrap();
+    assert_eq!(prompt_dir_diag["code"], json!("plugin.load_failed"));
 
     fs::remove_dir_all(dir).unwrap();
 }

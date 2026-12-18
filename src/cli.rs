@@ -8,9 +8,13 @@ options:
   --input <TEXT>           Short inline text or JSON object input (conflicts with --input-file)
   --input-file <PATH>      UTF-8 JSON input file, or - to read JSON from stdin
   -o, --output <PATH>      Write final markdown output atomically to PATH (default: stdout)
-  --include-dir <DIR>      Add directory to PromptSet for prompts: includes (repeatable)
-  --plugins-dir <DIR>      Load C-ABI library plugins from DIR (repeatable)
-  --plugin <PATH>          Load one C-ABI library plugin binary (repeatable)
+  --include-dir <DIR>      Add prompt search directory for prompts: includes (repeatable; alias: --prompts-dir)
+  --prompts-dir <DIR>      Alias for --include-dir
+  --plugins-dir <DIR>      Search DIR for C-ABI library plugins after prompt dir (repeatable)
+  --plugin <PATH>          Explicit C-ABI library plugin allowlist file (repeatable)
+  --no-user-plugins        Disable plugin discovery in ~/.runvil/plugins
+  --no-system-plugins      Disable plugin discovery in the system Runvil plugins directory
+  --no-default-plugins     Disable ~/.runvil/plugins, system plugins dir, and built-in plugins
   --check                  Validate prompt, includes, plugins, and input offline, then exit
   --offline                Run prompt with OfflineBroker (zero LLM calls)
   --trace [PATH]           Stream redacted JSONL trace to PATH, or stderr if omitted or -
@@ -61,6 +65,9 @@ pub struct CliArgs {
     pub output: Option<PathBuf>,
     pub include_dirs: Vec<PathBuf>,
     pub plugins: Vec<PluginArg>,
+    pub no_user_plugins: bool,
+    pub no_system_plugins: bool,
+    pub no_default_plugins: bool,
     pub check: bool,
     pub offline: bool,
     pub trace: Option<TraceTarget>,
@@ -93,6 +100,9 @@ where
     let mut output: Option<PathBuf> = None;
     let mut include_dirs = Vec::new();
     let mut plugins = Vec::new();
+    let mut no_user_plugins = false;
+    let mut no_system_plugins = false;
+    let mut no_default_plugins = false;
     let mut check = false;
     let mut offline = false;
     let mut trace: Option<TraceTarget> = None;
@@ -171,13 +181,13 @@ where
                 }
                 output = Some(PathBuf::from(value));
             }
-            "include-dir" => {
+            "include-dir" | "prompts-dir" => {
                 let value =
                     take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
                 if value.is_empty() {
                     return Err(cli_error(
-                        String::from("--include-dir must not be empty"),
-                        String::from("Pass a directory path after `--include-dir`."),
+                        format!("--{flag_name} must not be empty"),
+                        format!("Pass a directory path after `--{flag_name}`."),
                         hint_format,
                     ));
                 }
@@ -206,6 +216,18 @@ where
                     ));
                 }
                 plugins.push(PluginArg::File(PathBuf::from(value)));
+            }
+            "no-user-plugins" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                no_user_plugins = true;
+            }
+            "no-system-plugins" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                no_system_plugins = true;
+            }
+            "no-default-plugins" => {
+                reject_value(flag_name, inline_value, hint_format)?;
+                no_default_plugins = true;
             }
             "check" => {
                 reject_value(flag_name, inline_value, hint_format)?;
@@ -337,6 +359,9 @@ where
         output,
         include_dirs,
         plugins,
+        no_user_plugins,
+        no_system_plugins,
+        no_default_plugins,
         check,
         offline,
         trace,
@@ -518,6 +543,7 @@ fn flag_takes_required_value(name: &str) -> bool {
             | "o"
             | "output"
             | "include-dir"
+            | "prompts-dir"
             | "plugins-dir"
             | "plugin"
             | "workdir"
@@ -589,11 +615,14 @@ mod tests {
             "report.md",
             "--include-dir",
             "./prompts",
-            "--include-dir=./shared",
+            "--prompts-dir=./shared",
             "--plugins-dir",
             "./plugins",
             "--plugin",
             "/srv/plugins/std.so",
+            "--no-user-plugins",
+            "--no-system-plugins",
+            "--no-default-plugins",
             "--check",
             "--offline",
             "--trace",
@@ -623,6 +652,9 @@ mod tests {
                     PluginArg::Dir(PathBuf::from("./plugins")),
                     PluginArg::File(PathBuf::from("/srv/plugins/std.so")),
                 ],
+                no_user_plugins: true,
+                no_system_plugins: true,
+                no_default_plugins: true,
                 check: true,
                 offline: true,
                 trace: Some(TraceTarget::File(PathBuf::from("trace.jsonl"))),

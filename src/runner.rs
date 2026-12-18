@@ -1,6 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -12,10 +10,12 @@ use std::time::Duration;
 use gateway_client::{Gateway, GatewayClient, GatewayEndpoint, SecretString};
 use harness_gateway_client::{GatewayBroker, TokioTimer, provide_gateway_resources};
 use runvil::effect::Round;
-use runvil::harness::{HostResources, InferenceBroker, PieceSink, PromptSet, RunRecorder};
+use runvil::harness::{HostResources, InferenceBroker, PieceSink, PluginSource, RunRecorder};
 use runvil::model::{Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ModelId};
 use runvil::vfs::{RealBackend, VfsRef};
-use runvil::{BoxFuture, Error, Harness, Host, RunSetup, ToolInfo};
+use runvil::{
+    BoxFuture, Error, ErrorCode, ErrorFact, Harness, Host, PromptFinder, RunSetup, ToolInfo,
+};
 use serde_json::Value;
 
 use crate::args;
@@ -24,6 +24,11 @@ use crate::diagnostics::{
     Diagnostic, EXIT_CANCELED, EXIT_GATEWAY, EXIT_PLUGIN, EXIT_RUNTIME, EXIT_USAGE_OR_CHECK,
     ErrorContext, ErrorStage,
 };
+use crate::plugins::{
+    DiscoveredPlugins, PluginFinder, PluginSearchConfig, default_system_plugin_dir,
+    default_user_plugin_dir,
+};
+use crate::prompts::{AgentPromptFinder, PromptDiscovery};
 use crate::redact::Redactor;
 use crate::trace::{NoopRecorder, TraceRecorder, TraceRunHeader};
 
@@ -37,6 +42,9 @@ pub struct RunConfig {
     pub output: Option<PathBuf>,
     pub include_dirs: Vec<PathBuf>,
     pub plugins: Vec<PluginArg>,
+    pub no_user_plugins: bool,
+    pub no_system_plugins: bool,
+    pub no_default_plugins: bool,
     pub check: bool,
     pub offline: bool,
     pub trace: Option<TraceTarget>,
@@ -79,12 +87,10 @@ struct ResolvedGateway {
 
 struct KeylessGatewayBroker(GatewayClient);
 
-struct PromptDiscovery {
-    entry_name: String,
-    prompt_display: String,
-    prompt_paths: BTreeMap<String, PathBuf>,
-    searched_dirs: Vec<PathBuf>,
-    warnings: Vec<String>,
+struct LoadedPluginInfo {
+    name: String,
+    version: String,
+    source: PluginSource,
 }
 
 pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
@@ -127,41 +133,79 @@ pub async fn execute_with_broker(
     gateway_url: Option<String>,
     redactor: Redactor,
 ) -> Result<RunOutcome, RunFailure> {
-    let (prompt_set, discovery) =
-        discover_prompts(&config.prompt, &config.include_dirs).map_err(|diagnostic| {
-            RunFailure {
-                diagnostic,
-                redactor: redactor.clone(),
-            }
-        })?;
+    let discovery = AgentPromptFinder::discover(&config.prompt, &config.include_dirs).map_err(
+        |diagnostic| RunFailure {
+            diagnostic,
+            redactor: redactor.clone(),
+        },
+    )?;
+
+    let mut cli_plugin_dirs = Vec::new();
+    let mut cli_plugin_files = Vec::new();
+    for plugin in &config.plugins {
+        match plugin {
+            PluginArg::Dir(dir) => cli_plugin_dirs.push(dir.clone()),
+            PluginArg::File(path) => cli_plugin_files.push(path.clone()),
+        }
+    }
+
+    let discovered_plugins = PluginFinder::new(PluginSearchConfig {
+        prompt_dir: discovery.prompt_dir.clone(),
+        cli_dirs: cli_plugin_dirs,
+        cli_files: cli_plugin_files,
+        user_dir: default_user_plugin_dir(),
+        system_dir: default_system_plugin_dir(),
+        allow_user_dir: !config.no_user_plugins && !config.no_default_plugins,
+        allow_system_dir: !config.no_system_plugins && !config.no_default_plugins,
+        allow_builtins: !config.no_default_plugins,
+    })
+    .discover()
+    .map_err(|diagnostic| RunFailure {
+        diagnostic,
+        redactor: redactor.clone(),
+    })?;
+
+    let mut warnings = discovery.warnings.clone();
+    warnings.extend(discovered_plugins.warnings.clone());
 
     let resources = build_resources(gateway_for_resources).map_err(|diagnostic| RunFailure {
         diagnostic,
         redactor: redactor.clone(),
     })?;
 
-    let plugins = config.plugins.clone();
-    let host = tokio::task::spawn_blocking(move || build_host(prompt_set, resources, &plugins))
-        .await
-        .map_err(|error| RunFailure {
-            diagnostic: Diagnostic::new(
-                EXIT_RUNTIME,
-                "host.init_failed",
-                format!("host initialization failed: {error}"),
-                "Retry the command; if the failure persists, inspect the loaded plugins with `--plugin`.",
-            ),
-            redactor: redactor.clone(),
-        })?;
+    let dynamic_step_count = discovered_plugins.files.len();
+    let finder = Arc::clone(&discovery.finder);
+    let host = tokio::task::spawn_blocking(move || {
+        build_host(finder, resources, &discovered_plugins)
+    })
+    .await
+    .map_err(|error| RunFailure {
+        diagnostic: Diagnostic::new(
+            EXIT_RUNTIME,
+            "host.init_failed",
+            format!("host initialization failed: {error}"),
+            "Retry the command; if the failure persists, inspect the loaded plugins with `--plugins-dir` or `--plugin`.",
+        ),
+        redactor: redactor.clone(),
+    })?;
 
-    if let Some(diagnostic) = check_plugin_reports(&host, &discovery, config.offline) {
-        let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-        return Err(RunFailure {
-            diagnostic,
-            redactor,
-        });
-    }
+    let active_plugins =
+        match inspect_plugin_reports(&host, dynamic_step_count, &discovery, config.offline) {
+            Ok(active) => active,
+            Err(diagnostic) => {
+                let _ = tokio::task::spawn_blocking(move || drop(host)).await;
+                return Err(RunFailure {
+                    diagnostic,
+                    redactor,
+                });
+            }
+        };
 
-    let plugin_labels = collect_plugin_labels(&host);
+    let installed_packs = collect_pack_fqns(&host);
+    let plugin_labels = active_plugins
+        .iter()
+        .map(|plugin| format!("{}@{}", plugin.name, plugin.version))
+        .collect::<Vec<_>>();
     let trace_recorder = match &config.trace {
         Some(target) => {
             let header = TraceRunHeader {
@@ -177,15 +221,13 @@ pub async fn execute_with_broker(
                         redactor: redactor.clone(),
                     }
                 })?;
-            for report in host.plugin_reports() {
-                for plugin in report.plugins() {
-                    recorder
-                        .emit_plugin_loaded(plugin.name(), plugin.version(), plugin.source())
-                        .map_err(|diagnostic| RunFailure {
-                            diagnostic,
-                            redactor: redactor.clone(),
-                        })?;
-                }
+            for plugin in &active_plugins {
+                recorder
+                    .emit_plugin_loaded(&plugin.name, &plugin.version, &plugin.source)
+                    .map_err(|diagnostic| RunFailure {
+                        diagnostic,
+                        redactor: redactor.clone(),
+                    })?;
             }
             Some(Arc::new(recorder))
         }
@@ -206,13 +248,15 @@ pub async fn execute_with_broker(
             redactor: redactor.clone(),
         })?;
 
+    let prompt_paths = discovery.finder.prompt_paths();
     let parsed = match parsed_result {
         Ok(prompt) => prompt,
         Err(error) => {
             let ctx = ErrorContext {
                 prompt_display: discovery.prompt_display.clone(),
-                prompt_paths: &discovery.prompt_paths,
+                prompt_paths: &prompt_paths,
                 searched_dirs: &discovery.searched_dirs,
+                installed_packs: &installed_packs,
                 offline: config.offline,
                 stage: ErrorStage::Parse,
             };
@@ -226,11 +270,7 @@ pub async fn execute_with_broker(
     };
 
     let included_prompts = parsed.linked().count();
-    let plugins_loaded = host
-        .plugin_reports()
-        .iter()
-        .map(|report| report.plugins().len())
-        .sum::<usize>();
+    let plugins_loaded = active_plugins.len();
 
     if let Some(recorder) = &trace_recorder
         && let Err(diagnostic) = recorder.emit_prompt_parsed(
@@ -265,7 +305,7 @@ pub async fn execute_with_broker(
             prompt_name: discovery.entry_name,
             included_prompts,
             plugins_loaded,
-            warnings: discovery.warnings,
+            warnings,
         });
     }
 
@@ -286,8 +326,9 @@ pub async fn execute_with_broker(
             Err(error) => {
                 let ctx = ErrorContext {
                     prompt_display: discovery.prompt_display.clone(),
-                    prompt_paths: &discovery.prompt_paths,
+                    prompt_paths: &prompt_paths,
                     searched_dirs: &discovery.searched_dirs,
+                    installed_packs: &installed_packs,
                     offline: config.offline,
                     stage: ErrorStage::Parse,
                 };
@@ -352,8 +393,9 @@ pub async fn execute_with_broker(
 
     let runtime_ctx = ErrorContext {
         prompt_display: discovery.prompt_display,
-        prompt_paths: &discovery.prompt_paths,
+        prompt_paths: &prompt_paths,
         searched_dirs: &discovery.searched_dirs,
+        installed_packs: &installed_packs,
         offline: config.offline,
         stage: ErrorStage::Runtime,
     };
@@ -375,13 +417,13 @@ pub async fn execute_with_broker(
         })?;
         return Ok(RunOutcome::Completed {
             output: None,
-            warnings: discovery.warnings,
+            warnings,
         });
     }
 
     Ok(RunOutcome::Completed {
         output: Some(output),
-        warnings: discovery.warnings,
+        warnings,
     })
 }
 
@@ -501,158 +543,6 @@ async fn resolve_gateway(
     })
 }
 
-fn discover_prompts(
-    prompt: &Path,
-    cli_include_dirs: &[PathBuf],
-) -> Result<(PromptSet, PromptDiscovery), Diagnostic> {
-    verify_prompt_file(prompt)?;
-
-    let entry_name = prompt
-        .file_name()
-        .and_then(OsStr::to_str)
-        .ok_or_else(|| {
-            Diagnostic::new(
-                EXIT_USAGE_OR_CHECK,
-                "cli.invalid_path",
-                format!("prompt path has no UTF-8 file name: {prompt:?}"),
-                "Pass a local UTF-8 `.md` file path as `<PROMPT_FILE>`.",
-            )
-        })?
-        .to_owned();
-
-    let parent_dir = prompt
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-
-    let mut raw_dirs = Vec::new();
-    raw_dirs.push((parent_dir, "prompt directory"));
-    for dir in cli_include_dirs {
-        raw_dirs.push((dir.clone(), "--include-dir"));
-    }
-    if let Some(env_dirs) = env::var_os("RUNVIL_INCLUDE_DIRS") {
-        for dir in env::split_paths(&env_dirs) {
-            if !dir.as_os_str().is_empty() {
-                raw_dirs.push((dir, "RUNVIL_INCLUDE_DIRS"));
-            }
-        }
-    }
-
-    let mut searched_dirs = Vec::new();
-    let mut seen_canonical = BTreeSet::new();
-    let mut prompt_paths = BTreeMap::new();
-    prompt_paths.insert(entry_name.clone(), prompt.to_path_buf());
-    let mut winners = BTreeMap::<String, PathBuf>::new();
-    let mut warnings = Vec::new();
-
-    for (dir, origin) in raw_dirs {
-        let canonical = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-        if !seen_canonical.insert(canonical) {
-            continue;
-        }
-        let listed = list_md_files(&dir).map_err(|error| {
-            Diagnostic::new(
-                EXIT_USAGE_OR_CHECK,
-                "cli.include_dir_invalid",
-                format!("cannot read include directory {dir:?} (from {origin}): {error}"),
-                format!(
-                    "Verify the directory {dir:?} exists and is readable, or update `{origin}`."
-                ),
-            )
-            .with_fact("path", Value::from(dir.to_string_lossy().into_owned()))
-        })?;
-
-        for name in listed {
-            if let Some(winner_dir) = winners.get(&name) {
-                warnings.push(format!(
-                    "duplicate prompt {name:?} found in {}; using {}",
-                    dir.to_string_lossy(),
-                    winner_dir.to_string_lossy(),
-                ));
-            } else {
-                winners.insert(name.clone(), dir.clone());
-                prompt_paths
-                    .entry(name.clone())
-                    .or_insert_with(|| dir.join(&name));
-            }
-        }
-        searched_dirs.push(dir);
-    }
-
-    let mut prompt_set = PromptSet::new();
-    for dir in searched_dirs.iter().rev() {
-        prompt_set.insert_dir(dir).map_err(|error| {
-            Diagnostic::new(
-                EXIT_USAGE_OR_CHECK,
-                "cli.include_dir_invalid",
-                error.message,
-                format!("Verify include directory {dir:?} exists and is readable before running."),
-            )
-        })?;
-    }
-    prompt_set.insert_file(entry_name.clone(), prompt);
-
-    Ok((
-        prompt_set,
-        PromptDiscovery {
-            entry_name,
-            prompt_display: prompt.to_string_lossy().into_owned(),
-            prompt_paths,
-            searched_dirs,
-            warnings,
-        },
-    ))
-}
-
-fn verify_prompt_file(path: &Path) -> Result<(), Diagnostic> {
-    fs::read_to_string(path).map(|_| ()).map_err(|error| {
-        let (code, fix) = match error.kind() {
-            io::ErrorKind::NotFound => (
-                "cli.file_not_found",
-                format!("Verify the prompt file path {path:?} exists and retry."),
-            ),
-            io::ErrorKind::InvalidData => (
-                "cli.invalid_utf8",
-                format!("Save prompt file {path:?} as valid UTF-8 text."),
-            ),
-            _ => (
-                "cli.io_error",
-                format!("Verify read permissions on prompt file {path:?}."),
-            ),
-        };
-        Diagnostic::new(
-            EXIT_USAGE_OR_CHECK,
-            code,
-            format!("cannot read prompt file {path:?}: {error}"),
-            fix,
-        )
-        .with_fact("path", Value::from(path.to_string_lossy().into_owned()))
-    })
-}
-
-fn list_md_files(directory: &Path) -> io::Result<Vec<String>> {
-    let mut names = Vec::new();
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if Path::new(name).extension() != Some(OsStr::new("md")) {
-            continue;
-        }
-        match fs::metadata(entry.path()) {
-            Ok(metadata) if metadata.is_file() => names.push(name.to_owned()),
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    names.sort_unstable();
-    Ok(names)
-}
-
 fn build_resources(
     gateway: Option<(GatewayEndpoint, SecretString)>,
 ) -> Result<HostResources, Diagnostic> {
@@ -673,63 +563,91 @@ fn build_resources(
     Ok(resources)
 }
 
-fn build_host(prompts: PromptSet, resources: HostResources, plugins: &[PluginArg]) -> Arc<Host> {
-    let mut builder = Host::builder(Arc::new(prompts)).with_resources(resources);
-    if plugins.is_empty() {
+fn build_host(
+    prompts: Arc<AgentPromptFinder>,
+    resources: HostResources,
+    discovered: &DiscoveredPlugins,
+) -> Arc<Host> {
+    let mut builder = Host::builder(prompts as Arc<dyn PromptFinder>).with_resources(resources);
+    for file in &discovered.files {
+        builder = builder.with_plugin_file(&file.path);
+    }
+    if discovered.load_builtins {
         builder = builder
             .with_plugin(runvil_plugin_sdk::entry::<std_plugin::Std>)
             .with_plugin(runvil_plugin_sdk::entry::<web_plugin::Web>)
             .with_plugin(runvil_plugin_sdk::entry::<urls_plugin::Urls>)
             .with_plugin(runvil_plugin_sdk::entry::<bashkit_plugin::Bashkit>);
-    } else {
-        for plugin in plugins {
-            builder = match plugin {
-                PluginArg::Dir(dir) => builder.with_plugin_dir(dir),
-                PluginArg::File(path) => builder.with_plugin_file(path),
-            };
-        }
     }
     builder.build()
 }
 
-fn check_plugin_reports(
+fn inspect_plugin_reports(
     host: &Host,
+    dynamic_step_count: usize,
     discovery: &PromptDiscovery,
     offline: bool,
-) -> Option<Diagnostic> {
-    let failures = host
-        .plugin_reports()
-        .iter()
-        .flat_map(|report| report.failures())
-        .collect::<Vec<_>>();
-    let first = *failures.first()?;
+) -> Result<Vec<LoadedPluginInfo>, Diagnostic> {
+    let mut active_plugins = Vec::new();
+    let mut fatal_failures = Vec::new();
 
+    for (index, report) in host.plugin_reports().iter().enumerate() {
+        let is_builtin = index >= dynamic_step_count;
+        let mut shadowed_builtin = false;
+
+        for failure in report.failures() {
+            let is_builtin_pack_shadow = is_builtin
+                && failure.code == ErrorCode::PluginLoadFailed
+                && failure
+                    .facts
+                    .get(&ErrorFact::Reason)
+                    .and_then(Value::as_str)
+                    == Some("pack");
+            if is_builtin_pack_shadow {
+                shadowed_builtin = true;
+            } else {
+                fatal_failures.push(failure);
+            }
+        }
+
+        if !shadowed_builtin {
+            for plugin in report.plugins() {
+                active_plugins.push(LoadedPluginInfo {
+                    name: plugin.name().to_owned(),
+                    version: plugin.version().to_owned(),
+                    source: plugin.source().clone(),
+                });
+            }
+        }
+    }
+
+    let Some(first) = fatal_failures.first().copied() else {
+        return Ok(active_plugins);
+    };
+
+    let prompt_paths = discovery.finder.prompt_paths();
+    let installed_packs = collect_pack_fqns(host);
     let ctx = ErrorContext {
         prompt_display: discovery.prompt_display.clone(),
-        prompt_paths: &discovery.prompt_paths,
+        prompt_paths: &prompt_paths,
         searched_dirs: &discovery.searched_dirs,
+        installed_packs: &installed_packs,
         offline,
         stage: ErrorStage::Plugin,
     };
     let mut diagnostic = Diagnostic::from_runvil_error(first, &ctx);
-    if let Some(path) = first
-        .facts
-        .get(&runvil::ErrorFact::Path)
-        .and_then(Value::as_str)
-    {
+    if let Some(path) = first.facts.get(&ErrorFact::Path).and_then(Value::as_str) {
         diagnostic = diagnostic.with_note("plugin", path);
     }
-    for extra in failures.iter().skip(1) {
+    for extra in fatal_failures.iter().skip(1) {
         diagnostic = diagnostic.with_note("additional_plugin_error", extra.message.clone());
     }
-    Some(diagnostic)
+    Err(diagnostic)
 }
 
-fn collect_plugin_labels(host: &Host) -> Vec<String> {
-    host.plugin_reports()
-        .iter()
-        .flat_map(|report| report.plugins())
-        .map(|plugin| format!("{}@{}", plugin.name(), plugin.version()))
+fn collect_pack_fqns(host: &Host) -> Vec<String> {
+    host.packs()
+        .map(|pack| pack.fqn.to_owned())
         .collect::<Vec<_>>()
 }
 
@@ -930,6 +848,9 @@ mod tests {
             output: None,
             include_dirs: Vec::new(),
             plugins: Vec::new(),
+            no_user_plugins: true,
+            no_system_plugins: true,
+            no_default_plugins: false,
             check: true,
             offline: false,
             trace: None,
@@ -958,6 +879,9 @@ mod tests {
             output: None,
             include_dirs: Vec::new(),
             plugins: Vec::new(),
+            no_user_plugins: true,
+            no_system_plugins: true,
+            no_default_plugins: false,
             check: false,
             offline: true,
             trace: None,
@@ -1014,6 +938,9 @@ mod tests {
             output: None,
             include_dirs: vec![first_inc.clone(), second_inc.clone()],
             plugins: Vec::new(),
+            no_user_plugins: true,
+            no_system_plugins: true,
+            no_default_plugins: false,
             check: false,
             offline: true,
             trace: None,
@@ -1065,6 +992,9 @@ mod tests {
             output: Some(out_path.clone()),
             include_dirs: Vec::new(),
             plugins: Vec::new(),
+            no_user_plugins: true,
+            no_system_plugins: true,
+            no_default_plugins: false,
             check: false,
             offline: true,
             trace: Some(TraceTarget::File(trace_path.clone())),
@@ -1122,6 +1052,9 @@ mod tests {
             output: None,
             include_dirs: Vec::new(),
             plugins: vec![PluginArg::File(dir.join("missing_plugin.dylib"))],
+            no_user_plugins: true,
+            no_system_plugins: true,
+            no_default_plugins: false,
             check: true,
             offline: false,
             trace: None,
