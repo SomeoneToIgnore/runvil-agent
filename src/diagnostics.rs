@@ -25,6 +25,7 @@ pub struct ErrorContext<'a> {
     pub prompt_display: String,
     pub prompt_paths: &'a BTreeMap<String, PathBuf>,
     pub searched_dirs: &'a [PathBuf],
+    pub searched_plugin_dirs: &'a [PathBuf],
     pub installed_packs: &'a [String],
     pub offline: bool,
     pub stage: ErrorStage,
@@ -181,6 +182,18 @@ impl Diagnostic {
                 String::from("installed_packs"),
                 context.installed_packs.join(", "),
             ));
+            if !context.searched_plugin_dirs.is_empty() {
+                let dirs = context
+                    .searched_plugin_dirs
+                    .iter()
+                    .map(|dir| dir.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>();
+                facts.insert(
+                    String::from("searched_plugin_dirs"),
+                    Value::Array(dirs.iter().cloned().map(Value::String).collect::<Vec<_>>()),
+                );
+                notes.push((String::from("searched_plugin_dirs"), dirs.join(", ")));
+            }
         }
 
         let label = span_label(error, is_missing_include);
@@ -445,7 +458,7 @@ fn build_fix_hint(error: &Error, context: &ErrorContext<'_>, is_missing_include:
             .and_then(Value::as_str)
             .unwrap_or("<prompt.md>");
         return format!(
-            "Create {missing:?} in one of the searched directories, fix the filename in `prompts:`, or pass `--include-dir <DIR>` pointing to its folder."
+            "Create {missing:?} in one of the searched directories, fix the filename in `prompts:`, or pass `--include-dir <DIR>` / `--prompts-dir <DIR>` pointing to its folder."
         );
     }
 
@@ -486,7 +499,7 @@ fn build_fix_hint(error: &Error, context: &ErrorContext<'_>, is_missing_include:
                 )
             } else {
                 String::from(
-                    "Load the required Pack(s) with `--plugin <PATH>` or `--plugins-dir <DIR>`, or remove unused entries from the prompt's `uses:` list.",
+                    "Place the plugin library in the prompt directory, `~/.runvil/plugins`, or the system Runvil plugins directory, pass `--plugins-dir <DIR>` / `--plugin <PATH>`, or remove unused entries from the prompt's `uses:` list.",
                 )
             }
         }
@@ -496,17 +509,17 @@ fn build_fix_hint(error: &Error, context: &ErrorContext<'_>, is_missing_include:
         ErrorCode::PluginLoadFailed => {
             let reason = error.facts.get(&ErrorFact::Reason).and_then(Value::as_str);
             match reason {
-                Some("directory") => {
-                    String::from("Verify the `--plugins-dir <DIR>` path exists and is readable.")
-                }
+                Some("directory") => String::from(
+                    "Verify the plugin directory exists and is readable, or disable optional directories with `--no-user-plugins` / `--no-system-plugins`.",
+                ),
                 Some("open") => String::from(
-                    "Verify the `--plugin <PATH>` file exists, is a valid shared library for this platform, and its dynamic dependencies are available.",
+                    "Verify the plugin file exists, is a valid shared library for this platform, and its dynamic dependencies are available (or disable user/system scanning with `--no-user-plugins` / `--no-system-plugins`).",
                 ),
                 Some("missing_entry") => String::from(
-                    "Point `--plugin <PATH>` at a Runvil C-ABI plugin binary exporting `runvil_plugin` (not an unrelated shared library).",
+                    "Ensure every shared library in the searched plugin directories (or `--plugin <PATH>`) exports `runvil_plugin`, and remove unrelated shared libraries from those directories.",
                 ),
                 Some("duplicate") | Some("pack") => String::from(
-                    "Remove duplicate plugins or conflicting Pack providers from `--plugins-dir` / `--plugin`.",
+                    "Remove duplicate plugins or conflicting Pack providers across the searched plugin directories or `--plugin` arguments.",
                 ),
                 _ => String::from(
                     "Verify the plugin path and confirm the plugin was built against the matching `runvil-plugin-api` ABI commit.",
@@ -543,7 +556,7 @@ fn build_fix_hint(error: &Error, context: &ErrorContext<'_>, is_missing_include:
             "Check the tool's parameter schema and fix the argument table passed to `tools.call`.",
         ),
         ErrorCode::UnboundTool => String::from(
-            "Verify the tool ID (`pack/tool`) and ensure the plugin providing it is loaded via `--plugin` or `--plugins-dir`.",
+            "Verify the tool ID (`pack/tool`) and ensure its plugin is in the prompt directory, `--plugins-dir <DIR>`, `~/.runvil/plugins`, the system Runvil plugins directory, or `--plugin <PATH>`.",
         ),
         ErrorCode::OutOfScopeTool => String::from(
             "Offer the tool in the section with `tools.offer` before the model attempts to call it.",
@@ -657,6 +670,7 @@ mod tests {
             prompt_display: String::from("prompts/main.md"),
             prompt_paths: &prompt_paths,
             searched_dirs: &searched,
+            searched_plugin_dirs: &[],
             installed_packs: &[],
             offline: true,
             stage: ErrorStage::Parse,
@@ -681,10 +695,15 @@ mod tests {
         );
         let prompt_paths = BTreeMap::new();
         let installed = vec![String::from("runvil/bash"), String::from("runvil/std")];
+        let plugin_dirs = vec![
+            PathBuf::from("prompts"),
+            PathBuf::from("/home/u/.runvil/plugins"),
+        ];
         let ctx = ErrorContext {
             prompt_display: String::from("nash.md"),
             prompt_paths: &prompt_paths,
             searched_dirs: &[],
+            searched_plugin_dirs: &plugin_dirs,
             installed_packs: &installed,
             offline: false,
             stage: ErrorStage::Parse,
@@ -694,16 +713,26 @@ mod tests {
         let redactor = Redactor::default();
         assert_eq!(
             diag.notes(),
-            &[(
-                String::from("installed_packs"),
-                String::from("runvil/bash, runvil/std"),
-            )]
+            &[
+                (
+                    String::from("installed_packs"),
+                    String::from("runvil/bash, runvil/std"),
+                ),
+                (
+                    String::from("searched_plugin_dirs"),
+                    String::from("prompts, /home/u/.runvil/plugins"),
+                ),
+            ]
         );
         let parsed = serde_json::from_str::<Value>(&diag.render(ErrorFormat::Json, &redactor))
             .expect("valid json");
         assert_eq!(
             parsed["facts"]["installed_packs"],
             json!(["runvil/bash", "runvil/std"])
+        );
+        assert_eq!(
+            parsed["facts"]["searched_plugin_dirs"],
+            json!(["prompts", "/home/u/.runvil/plugins"])
         );
     }
 }

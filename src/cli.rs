@@ -261,11 +261,29 @@ where
             "gateway-url" => {
                 let value =
                     take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--gateway-url must not be empty"),
+                        String::from(
+                            "Pass a valid http(s) Gateway URL after `--gateway-url`, such as `http://127.0.0.1:8189/v1`.",
+                        ),
+                        hint_format,
+                    ));
+                }
                 gateway_url = Some(value);
             }
             "gateway-key" => {
                 let value =
                     take_value(flag_name, inline_value, &raw_args, &mut index, hint_format)?;
+                if value.is_empty() {
+                    return Err(cli_error(
+                        String::from("--gateway-key must not be empty"),
+                        String::from(
+                            "Pass a non-empty Gateway bearer token after `--gateway-key` or set `RUNVIL_GATEWAY_API_KEY`.",
+                        ),
+                        hint_format,
+                    ));
+                }
                 gateway_key = Some(value);
             }
             "model" => {
@@ -572,13 +590,25 @@ fn detect_error_format(raw_args: &[String]) -> ErrorFormat {
             } else if value == "text" {
                 format = ErrorFormat::Text;
             }
-        } else if (arg == "--error-format" || arg == "-error-format") && i + 1 < raw_args.len() {
             i += 1;
-            if raw_args[i] == "json" {
+            continue;
+        }
+        if (arg == "--error-format" || arg == "-error-format") && i + 1 < raw_args.len() {
+            if raw_args[i + 1] == "json" {
                 format = ErrorFormat::Json;
-            } else if raw_args[i] == "text" {
+            } else if raw_args[i + 1] == "text" {
                 format = ErrorFormat::Text;
             }
+            i += 2;
+            continue;
+        }
+        if let Some(stripped) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))
+            && !stripped.contains('=')
+            && flag_takes_required_value(stripped)
+            && i + 1 < raw_args.len()
+        {
+            i += 2;
+            continue;
         }
         i += 1;
     }
@@ -744,6 +774,13 @@ mod tests {
             extra_pos.message,
             "unexpected extra positional argument: b.md"
         );
+
+        let empty_key = parse(["a.md", "--gateway-key", ""]).unwrap_err();
+        assert_eq!(empty_key.message, "--gateway-key must not be empty");
+
+        let value_not_format = parse(["--input", "--error-format=json"]).unwrap_err();
+        assert_eq!(value_not_format.message, "missing required prompt file");
+        assert_eq!(value_not_format.error_format, ErrorFormat::Text);
     }
 
     #[test]

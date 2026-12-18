@@ -226,7 +226,7 @@ fn scrub_prefixed_keys(input: &str) -> String {
         if boundary_ok
             && let Some(prefix) = SECRET_PREFIXES
                 .iter()
-                .find(|prefix| input[i..].starts_with(**prefix))
+                .find(|prefix| bytes[i..].starts_with(prefix.as_bytes()))
         {
             let mut end = i + prefix.len();
             while end < bytes.len() && is_key_token_byte(bytes[end]) {
@@ -285,6 +285,10 @@ mod tests {
         assert_eq!(
             redactor.redact_str("normal text sk-short stays"),
             "normal text sk-short stays"
+        );
+        assert_eq!(
+            redactor.redact_str("person’s key — sk-proj-1234567890abcdef1234567890 привет 🦀"),
+            "person’s key — [REDACTED] привет 🦀"
         );
     }
 

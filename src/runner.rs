@@ -1,10 +1,11 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gateway_client::{Gateway, GatewayClient, GatewayEndpoint, SecretString};
@@ -25,7 +26,7 @@ use crate::diagnostics::{
     ErrorContext, ErrorStage,
 };
 use crate::plugins::{
-    DiscoveredPlugins, PluginFinder, PluginSearchConfig, default_system_plugin_dir,
+    DiscoveredPlugins, PluginFinder, PluginSearchConfig, PluginTier, default_system_plugin_dir,
     default_user_plugin_dir,
 };
 use crate::prompts::{AgentPromptFinder, PromptDiscovery};
@@ -33,6 +34,7 @@ use crate::redact::Redactor;
 use crate::trace::{NoopRecorder, TraceRecorder, TraceRunHeader};
 
 const CANCEL_GRACE_WINDOW: Duration = Duration::from_secs(2);
+const DROP_GRACE_WINDOW: Duration = Duration::from_millis(250);
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -95,44 +97,7 @@ struct LoadedPluginInfo {
 
 pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
     let mut redactor = initial_redactor(config.gateway_key.as_deref());
-    let (broker, gateway_for_resources, gateway_url) = if config.check || config.offline {
-        (
-            Arc::new(runvil::harness::OfflineBroker) as Arc<dyn InferenceBroker>,
-            None,
-            None,
-        )
-    } else {
-        let resolved =
-            resolve_gateway(config.gateway_url.as_deref(), config.gateway_key.as_deref())
-                .await
-                .map_err(|diagnostic| RunFailure {
-                    diagnostic,
-                    redactor: redactor.clone(),
-                })?;
-        if let Some(key) = &resolved.api_key {
-            redactor.add_secret(key.expose_secret());
-        }
-        let url = resolved.endpoint.url().to_owned();
-        let broker: Arc<dyn InferenceBroker> = match &resolved.api_key {
-            Some(key) => Arc::new(GatewayBroker::new(resolved.endpoint.clone(), key.clone())),
-            None => Arc::new(KeylessGatewayBroker(GatewayClient::keyless(
-                resolved.endpoint.clone(),
-            ))),
-        };
-        let resource_pair = resolved.api_key.map(|key| (resolved.endpoint, key));
-        (broker, resource_pair, Some(url))
-    };
 
-    execute_with_broker(config, broker, gateway_for_resources, gateway_url, redactor).await
-}
-
-pub async fn execute_with_broker(
-    config: RunConfig,
-    broker: Arc<dyn InferenceBroker>,
-    gateway_for_resources: Option<(GatewayEndpoint, SecretString)>,
-    gateway_url: Option<String>,
-    redactor: Redactor,
-) -> Result<RunOutcome, RunFailure> {
     let discovery = AgentPromptFinder::discover(&config.prompt, &config.include_dirs).map_err(
         |diagnostic| RunFailure {
             diagnostic,
@@ -168,12 +133,19 @@ pub async fn execute_with_broker(
     let mut warnings = discovery.warnings.clone();
     warnings.extend(discovered_plugins.warnings.clone());
 
-    let resources = build_resources(gateway_for_resources).map_err(|diagnostic| RunFailure {
-        diagnostic,
-        redactor: redactor.clone(),
-    })?;
+    let gateway_cell = Arc::new(OnceLock::<(GatewayEndpoint, SecretString)>::new());
+    let resources =
+        build_resources(Arc::clone(&gateway_cell)).map_err(|diagnostic| RunFailure {
+            diagnostic,
+            redactor: redactor.clone(),
+        })?;
 
-    let dynamic_step_count = discovered_plugins.files.len();
+    let step_tiers = discovered_plugins
+        .files
+        .iter()
+        .map(|file| Some(file.tier))
+        .collect::<Vec<_>>();
+    let searched_plugin_dirs = discovered_plugins.searched_dirs.clone();
     let finder = Arc::clone(&discovery.finder);
     let host = tokio::task::spawn_blocking(move || {
         build_host(finder, resources, &discovered_plugins)
@@ -189,51 +161,25 @@ pub async fn execute_with_broker(
         redactor: redactor.clone(),
     })?;
 
-    let active_plugins =
-        match inspect_plugin_reports(&host, dynamic_step_count, &discovery, config.offline) {
-            Ok(active) => active,
-            Err(diagnostic) => {
-                let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-                return Err(RunFailure {
-                    diagnostic,
-                    redactor,
-                });
-            }
-        };
+    let (active_plugins, shadow_warnings) = match inspect_plugin_reports(
+        &host,
+        &step_tiers,
+        &discovery,
+        &searched_plugin_dirs,
+        config.offline,
+    ) {
+        Ok(result) => result,
+        Err(diagnostic) => {
+            let _ = tokio::task::spawn_blocking(move || drop(host)).await;
+            return Err(RunFailure {
+                diagnostic,
+                redactor,
+            });
+        }
+    };
+    warnings.extend(shadow_warnings);
 
     let installed_packs = collect_pack_fqns(&host);
-    let plugin_labels = active_plugins
-        .iter()
-        .map(|plugin| format!("{}@{}", plugin.name, plugin.version))
-        .collect::<Vec<_>>();
-    let trace_recorder = match &config.trace {
-        Some(target) => {
-            let header = TraceRunHeader {
-                prompt: discovery.prompt_display.clone(),
-                gateway_url,
-                offline: config.offline,
-                plugins: plugin_labels,
-            };
-            let recorder =
-                TraceRecorder::open(target, redactor.clone(), header).map_err(|diagnostic| {
-                    RunFailure {
-                        diagnostic,
-                        redactor: redactor.clone(),
-                    }
-                })?;
-            for plugin in &active_plugins {
-                recorder
-                    .emit_plugin_loaded(&plugin.name, &plugin.version, &plugin.source)
-                    .map_err(|diagnostic| RunFailure {
-                        diagnostic,
-                        redactor: redactor.clone(),
-                    })?;
-            }
-            Some(Arc::new(recorder))
-        }
-        None => None,
-    };
-
     let parse_host = Arc::clone(&host);
     let parse_name = discovery.entry_name.clone();
     let parsed_result = tokio::task::spawn_blocking(move || parse_host.parse(&parse_name))
@@ -256,6 +202,7 @@ pub async fn execute_with_broker(
                 prompt_display: discovery.prompt_display.clone(),
                 prompt_paths: &prompt_paths,
                 searched_dirs: &discovery.searched_dirs,
+                searched_plugin_dirs: &searched_plugin_dirs,
                 installed_packs: &installed_packs,
                 offline: config.offline,
                 stage: ErrorStage::Parse,
@@ -271,20 +218,6 @@ pub async fn execute_with_broker(
 
     let included_prompts = parsed.linked().count();
     let plugins_loaded = active_plugins.len();
-
-    if let Some(recorder) = &trace_recorder
-        && let Err(diagnostic) = recorder.emit_prompt_parsed(
-            &discovery.prompt_display,
-            parsed.frontmatter().name(),
-            included_prompts,
-        )
-    {
-        let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-        return Err(RunFailure {
-            diagnostic,
-            redactor,
-        });
-    }
 
     let validate_when_omitted = !config.check;
     let args_json =
@@ -328,6 +261,7 @@ pub async fn execute_with_broker(
                     prompt_display: discovery.prompt_display.clone(),
                     prompt_paths: &prompt_paths,
                     searched_dirs: &discovery.searched_dirs,
+                    searched_plugin_dirs: &searched_plugin_dirs,
                     installed_packs: &installed_packs,
                     offline: config.offline,
                     stage: ErrorStage::Parse,
@@ -340,6 +274,88 @@ pub async fn execute_with_broker(
                 });
             }
         },
+        None => None,
+    };
+
+    let (broker, gateway_url) = if config.offline {
+        (
+            Arc::new(runvil::harness::OfflineBroker) as Arc<dyn InferenceBroker>,
+            None,
+        )
+    } else {
+        let resolved =
+            match resolve_gateway(config.gateway_url.as_deref(), config.gateway_key.as_deref())
+                .await
+            {
+                Ok(resolved) => resolved,
+                Err(diagnostic) => {
+                    let _ = tokio::task::spawn_blocking(move || drop(host)).await;
+                    return Err(RunFailure {
+                        diagnostic,
+                        redactor,
+                    });
+                }
+            };
+        if let Some(key) = &resolved.api_key {
+            redactor.add_secret(key.expose_secret());
+            let _ = gateway_cell.set((resolved.endpoint.clone(), key.clone()));
+        }
+        let url = resolved.endpoint.url().to_owned();
+        let broker: Arc<dyn InferenceBroker> = match &resolved.api_key {
+            Some(key) => Arc::new(GatewayBroker::new(resolved.endpoint.clone(), key.clone())),
+            None => Arc::new(KeylessGatewayBroker(GatewayClient::keyless(
+                resolved.endpoint.clone(),
+            ))),
+        };
+        (broker, Some(url))
+    };
+
+    let plugin_labels = active_plugins
+        .iter()
+        .map(|plugin| format!("{}@{}", plugin.name, plugin.version))
+        .collect::<Vec<_>>();
+    let trace_recorder = match &config.trace {
+        Some(target) => {
+            let header = TraceRunHeader {
+                prompt: discovery.prompt_display.clone(),
+                gateway_url,
+                offline: config.offline,
+                plugins: plugin_labels,
+            };
+            let recorder = match TraceRecorder::open(target, redactor.clone(), header) {
+                Ok(recorder) => recorder,
+                Err(diagnostic) => {
+                    let _ = tokio::task::spawn_blocking(move || drop(host)).await;
+                    return Err(RunFailure {
+                        diagnostic,
+                        redactor,
+                    });
+                }
+            };
+            for plugin in &active_plugins {
+                if let Err(diagnostic) =
+                    recorder.emit_plugin_loaded(&plugin.name, &plugin.version, &plugin.source)
+                {
+                    let _ = tokio::task::spawn_blocking(move || drop(host)).await;
+                    return Err(RunFailure {
+                        diagnostic,
+                        redactor,
+                    });
+                }
+            }
+            if let Err(diagnostic) = recorder.emit_prompt_parsed(
+                &discovery.prompt_display,
+                parsed.frontmatter().name(),
+                included_prompts,
+            ) {
+                let _ = tokio::task::spawn_blocking(move || drop(host)).await;
+                return Err(RunFailure {
+                    diagnostic,
+                    redactor,
+                });
+            }
+            Some(Arc::new(recorder))
+        }
         None => None,
     };
 
@@ -371,16 +387,22 @@ pub async fn execute_with_broker(
         Err(cause) => {
             let grace = tokio::time::timeout(CANCEL_GRACE_WINDOW, &mut run_future).await;
             drop(run_future);
-            if grace.is_err()
-                && let Some(recorder) = &trace_recorder
-            {
+            if let Some(recorder) = &trace_recorder {
                 let reason = match cause {
                     CancelCause::Timeout(_) => "timeout",
                     CancelCause::Signal(name) => name,
                 };
                 recorder.emit_forced_cancel(reason);
             }
-            let _ = tokio::task::spawn_blocking(move || drop(host)).await;
+            if grace.is_ok() {
+                let _ = tokio::task::spawn_blocking(move || drop(host)).await;
+            } else {
+                let _ = tokio::time::timeout(
+                    DROP_GRACE_WINDOW,
+                    tokio::task::spawn_blocking(move || drop(host)),
+                )
+                .await;
+            }
             return Err(RunFailure {
                 diagnostic: cancel_diagnostic(cause),
                 redactor,
@@ -395,6 +417,7 @@ pub async fn execute_with_broker(
         prompt_display: discovery.prompt_display,
         prompt_paths: &prompt_paths,
         searched_dirs: &discovery.searched_dirs,
+        searched_plugin_dirs: &searched_plugin_dirs,
         installed_packs: &installed_packs,
         offline: config.offline,
         stage: ErrorStage::Runtime,
@@ -544,22 +567,19 @@ async fn resolve_gateway(
 }
 
 fn build_resources(
-    gateway: Option<(GatewayEndpoint, SecretString)>,
+    gateway_cell: Arc<OnceLock<(GatewayEndpoint, SecretString)>>,
 ) -> Result<HostResources, Diagnostic> {
     let mut resources = HostResources::new();
-    if let Some((endpoint, api_key)) = gateway {
-        provide_gateway_resources(&mut resources, move || {
-            Some((endpoint.clone(), api_key.clone()))
-        })
-        .map_err(|error| {
+    provide_gateway_resources(&mut resources, move || gateway_cell.get().cloned()).map_err(
+        |error| {
             Diagnostic::new(
                 EXIT_PLUGIN,
                 "plugin.resources_failed",
                 error.message,
                 "Check Gateway configuration and plugin resource bindings.",
             )
-        })?;
-    }
+        },
+    )?;
     Ok(resources)
 }
 
@@ -584,34 +604,58 @@ fn build_host(
 
 fn inspect_plugin_reports(
     host: &Host,
-    dynamic_step_count: usize,
+    step_tiers: &[Option<PluginTier>],
     discovery: &PromptDiscovery,
+    searched_plugin_dirs: &[PathBuf],
     offline: bool,
-) -> Result<Vec<LoadedPluginInfo>, Diagnostic> {
+) -> Result<(Vec<LoadedPluginInfo>, Vec<String>), Diagnostic> {
     let mut active_plugins = Vec::new();
     let mut fatal_failures = Vec::new();
+    let mut warnings = Vec::new();
+    let mut plugin_tiers = BTreeMap::<String, PluginTier>::new();
 
     for (index, report) in host.plugin_reports().iter().enumerate() {
-        let is_builtin = index >= dynamic_step_count;
-        let mut shadowed_builtin = false;
+        let step_tier = step_tiers.get(index).copied().flatten();
+        let mut shadowed = false;
 
         for failure in report.failures() {
-            let is_builtin_pack_shadow = is_builtin
-                && failure.code == ErrorCode::PluginLoadFailed
+            let is_pack_conflict = failure.code == ErrorCode::PluginLoadFailed
                 && failure
                     .facts
                     .get(&ErrorFact::Reason)
                     .and_then(Value::as_str)
                     == Some("pack");
-            if is_builtin_pack_shadow {
-                shadowed_builtin = true;
+
+            let is_builtin_shadow = step_tier.is_none() && is_pack_conflict;
+            let is_lower_tier_shadow = step_tier.is_some_and(|tier| {
+                is_pack_conflict
+                    && report.plugins().iter().any(|plugin| {
+                        plugin_tiers
+                            .get(plugin.name())
+                            .is_some_and(|winner_tier| *winner_tier < tier)
+                    })
+            });
+
+            if is_builtin_shadow {
+                shadowed = true;
+            } else if is_lower_tier_shadow {
+                shadowed = true;
+                if let Some(plugin) = report.plugins().first() {
+                    warnings.push(format!(
+                        "shadowed duplicate plugin {:?} from lower-priority search tier",
+                        plugin.name(),
+                    ));
+                }
             } else {
                 fatal_failures.push(failure);
             }
         }
 
-        if !shadowed_builtin {
+        if !shadowed {
             for plugin in report.plugins() {
+                if let Some(tier) = step_tier {
+                    plugin_tiers.entry(plugin.name().to_owned()).or_insert(tier);
+                }
                 active_plugins.push(LoadedPluginInfo {
                     name: plugin.name().to_owned(),
                     version: plugin.version().to_owned(),
@@ -622,7 +666,7 @@ fn inspect_plugin_reports(
     }
 
     let Some(first) = fatal_failures.first().copied() else {
-        return Ok(active_plugins);
+        return Ok((active_plugins, warnings));
     };
 
     let prompt_paths = discovery.finder.prompt_paths();
@@ -631,6 +675,7 @@ fn inspect_plugin_reports(
         prompt_display: discovery.prompt_display.clone(),
         prompt_paths: &prompt_paths,
         searched_dirs: &discovery.searched_dirs,
+        searched_plugin_dirs,
         installed_packs: &installed_packs,
         offline,
         stage: ErrorStage::Plugin,

@@ -224,6 +224,10 @@ fn plugin_allowlist_and_plugin_load_failures_enforce_exit_codes() {
         isolated_diag["facts"]["installed_packs"],
         json!(["runvil/subagents", "runvil/user"])
     );
+    assert_eq!(
+        isolated_diag["facts"]["searched_plugin_dirs"],
+        json!([dir.to_string_lossy(), empty_plugins.to_string_lossy()])
+    );
 
     let bad_plugin = bin()
         .arg(&bash_prompt)
