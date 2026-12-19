@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use gateway_client::{Gateway, GatewayClient, GatewayEndpoint, SecretString};
-use harness_gateway_client::{GatewayBroker, TokioTimer, provide_gateway_resources};
+use harness_client::{
+    ALL_PROVIDERS, DirectBroker, DirectClient, GatewayBroker, TokioTimer,
+    provide_gateway_resources, resolve_model_slug,
+};
 use runvil::effect::Round;
 use runvil::harness::{HostResources, InferenceBroker, PieceSink, PluginSource, RunRecorder};
 use runvil::model::{Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ModelId};
@@ -17,6 +19,7 @@ use runvil::vfs::{RealBackend, VfsRef};
 use runvil::{
     BoxFuture, Error, ErrorCode, ErrorFact, Harness, Host, PromptFinder, RunSetup, ToolInfo,
 };
+use runvil_client::{Gateway, GatewayClient, GatewayEndpoint, SecretString};
 use serde_json::Value;
 
 use crate::args;
@@ -253,36 +256,83 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
         }
     };
 
-    let selected_model = match config.model.or_else(|| non_empty_env("RUNVIL_MODEL")) {
-        Some(model_name) => match ModelId::gateway(model_name) {
-            Ok(id) => Some(id),
-            Err(error) => {
-                let ctx = ErrorContext {
-                    prompt_display: discovery.prompt_display.clone(),
-                    prompt_paths: &prompt_paths,
-                    searched_dirs: &discovery.searched_dirs,
-                    searched_plugin_dirs: &searched_plugin_dirs,
-                    installed_packs: &installed_packs,
-                    offline: config.offline,
-                    stage: ErrorStage::Parse,
-                };
-                let diagnostic = Diagnostic::from_runvil_error(&error, &ctx);
+    let raw_model = config.model.or_else(|| non_empty_env("RUNVIL_MODEL"));
+    let explicit_gateway_url = config
+        .gateway_url
+        .as_deref()
+        .is_some_and(|value| !value.is_empty())
+        || non_empty_env("RUNVIL_GATEWAY_URL").is_some();
+
+    let (broker, selected_model, gateway_url) = if config.offline {
+        let selected = match raw_model {
+            Some(model_name) => match ModelId::gateway(model_name) {
+                Ok(id) => Some(id),
+                Err(error) => {
+                    let ctx = ErrorContext {
+                        prompt_display: discovery.prompt_display.clone(),
+                        prompt_paths: &prompt_paths,
+                        searched_dirs: &discovery.searched_dirs,
+                        searched_plugin_dirs: &searched_plugin_dirs,
+                        installed_packs: &installed_packs,
+                        offline: config.offline,
+                        stage: ErrorStage::Parse,
+                    };
+                    let diagnostic = Diagnostic::from_runvil_error(&error, &ctx);
+                    let _ = tokio::task::spawn_blocking(move || drop(host)).await;
+                    return Err(RunFailure {
+                        diagnostic,
+                        redactor,
+                    });
+                }
+            },
+            None => None,
+        };
+        (
+            Arc::new(runvil::harness::OfflineBroker) as Arc<dyn InferenceBroker>,
+            selected,
+            None,
+        )
+    } else if !explicit_gateway_url
+        && let Some(slug) = raw_model.as_deref()
+        && let Some((spec, upstream)) = resolve_model_slug(slug)
+    {
+        let client = match resolve_direct_provider(spec, upstream, slug) {
+            Ok(client) => client,
+            Err(diagnostic) => {
                 let _ = tokio::task::spawn_blocking(move || drop(host)).await;
                 return Err(RunFailure {
                     diagnostic,
                     redactor,
                 });
             }
-        },
-        None => None,
-    };
-
-    let (broker, gateway_url) = if config.offline {
-        (
-            Arc::new(runvil::harness::OfflineBroker) as Arc<dyn InferenceBroker>,
-            None,
-        )
+        };
+        let model_id = client.model_id().clone();
+        let broker: Arc<dyn InferenceBroker> = Arc::new(DirectBroker::new(client));
+        (broker, Some(model_id), Some(spec.base_url.to_owned()))
     } else {
+        let selected = match raw_model {
+            Some(model_name) => match ModelId::gateway(model_name) {
+                Ok(id) => Some(id),
+                Err(error) => {
+                    let ctx = ErrorContext {
+                        prompt_display: discovery.prompt_display.clone(),
+                        prompt_paths: &prompt_paths,
+                        searched_dirs: &discovery.searched_dirs,
+                        searched_plugin_dirs: &searched_plugin_dirs,
+                        installed_packs: &installed_packs,
+                        offline: config.offline,
+                        stage: ErrorStage::Parse,
+                    };
+                    let diagnostic = Diagnostic::from_runvil_error(&error, &ctx);
+                    let _ = tokio::task::spawn_blocking(move || drop(host)).await;
+                    return Err(RunFailure {
+                        diagnostic,
+                        redactor,
+                    });
+                }
+            },
+            None => None,
+        };
         let resolved =
             match resolve_gateway(config.gateway_url.as_deref(), config.gateway_key.as_deref())
                 .await
@@ -307,7 +357,7 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
                 resolved.endpoint.clone(),
             ))),
         };
-        (broker, Some(url))
+        (broker, selected, Some(url))
     };
 
     let plugin_labels = active_plugins
@@ -452,11 +502,11 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
 
 impl InferenceBroker for KeylessGatewayBroker {
     fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
-        gateway_client::InferenceBroker::models(&self.0)
+        runvil_client::InferenceBroker::models(&self.0)
     }
 
     fn supports_streaming(&self) -> bool {
-        gateway_client::InferenceBroker::supports_streaming(&self.0)
+        runvil_client::InferenceBroker::supports_streaming(&self.0)
     }
 
     fn chat(
@@ -468,10 +518,47 @@ impl InferenceBroker for KeylessGatewayBroker {
         round: Round,
         on_piece: Option<PieceSink>,
     ) -> BoxFuture<'static, Result<Box<Completion>, Error>> {
-        gateway_client::InferenceBroker::chat(
+        runvil_client::InferenceBroker::chat(
             &self.0, binding, messages, tools, options, round, on_piece,
         )
     }
+}
+
+fn resolve_direct_provider(
+    spec: &'static harness_client::ProviderSpec,
+    upstream: &str,
+    slug: &str,
+) -> Result<DirectClient, Diagnostic> {
+    let Some(raw_key) = non_empty_env(spec.key_env) else {
+        return Err(Diagnostic::new(
+            EXIT_GATEWAY,
+            "provider.auth_failed",
+            format!(
+                "direct provider model `{slug}` requires `{}` in the environment",
+                spec.key_env
+            ),
+            format!(
+                "Set `{}` in the environment to call `{slug}` directly, or pass `--gateway-url` / `RUNVIL_GATEWAY_URL` to route through a Runvil Gateway.",
+                spec.key_env
+            ),
+        ));
+    };
+    let secret = SecretString::new(raw_key).map_err(|error| {
+        Diagnostic::new(
+            EXIT_GATEWAY,
+            "provider.auth_failed",
+            error.message,
+            format!("Set `{}` to a non-empty API key.", spec.key_env),
+        )
+    })?;
+    DirectClient::new(spec, upstream, secret).map_err(|error| {
+        Diagnostic::new(
+            EXIT_GATEWAY,
+            "provider.config",
+            error.message,
+            "Pass a valid `<provider>/<model>` slug such as `anthropic/claude-sonnet-4-5`, or pass `--gateway-url` to route through a Runvil Gateway.",
+        )
+    })
 }
 
 fn initial_redactor(cli_key: Option<&str>) -> Redactor {
@@ -481,6 +568,11 @@ fn initial_redactor(cli_key: Option<&str>) -> Redactor {
     }
     if let Some(env_key) = non_empty_env("RUNVIL_GATEWAY_API_KEY") {
         secrets.push(env_key);
+    }
+    for spec in ALL_PROVIDERS {
+        if let Some(provider_key) = non_empty_env(spec.key_env) {
+            secrets.push(provider_key);
+        }
     }
     Redactor::new(secrets)
 }
@@ -548,7 +640,7 @@ async fn resolve_gateway(
                 EXIT_GATEWAY,
                 "gateway.discovery_failed",
                 format!("gateway discovery task failed: {error}"),
-                "Start Runvil Gateway locally, or set `RUNVIL_GATEWAY_URL` / `--gateway-url`, or pass `--offline` for model-free prompts.",
+                "Pass `--model <provider>/<model>` (such as `anthropic/claude-sonnet-4-5`) with its API key env var, start Runvil Gateway locally, set `RUNVIL_GATEWAY_URL` / `--gateway-url`, or pass `--offline` for model-free prompts.",
             )
         })?
         .map_err(|error| {
@@ -556,7 +648,7 @@ async fn resolve_gateway(
                 EXIT_GATEWAY,
                 "gateway.discovery_failed",
                 error.message,
-                "Start Runvil Gateway so `<home>/.runvil/run/gateway.json` is live, set `RUNVIL_GATEWAY_URL` / `--gateway-url`, or pass `--offline` for model-free prompts.",
+                "Pass `--model <provider>/<model>` with its API key env var, start Runvil Gateway so `<home>/.runvil/run/gateway.json` is live, set `RUNVIL_GATEWAY_URL` / `--gateway-url`, or pass `--offline` for model-free prompts.",
             )
         })?;
 
@@ -1115,6 +1207,28 @@ mod tests {
 
         assert_eq!(err.diagnostic.exit_code(), EXIT_PLUGIN);
         assert_eq!(err.diagnostic.code(), "plugin.load_failed");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_provider_slug_without_api_key_reports_clear_auth_diagnostic() {
+        let dir = temp_dir("direct-missing-key");
+        let prompt = dir.join("ask.md");
+        fs::write(
+            &prompt,
+            "---\nname: ask\ndescription: Ask\nrunvil: 0\n---\n\n## Run\n\n```lua\nreturn 'ok'\n```\n",
+        )
+        .unwrap();
+
+        let (spec, upstream) = resolve_model_slug("stepfun/step-2").expect("stepfun spec");
+        if env::var_os(spec.key_env).is_none() {
+            let diag = resolve_direct_provider(spec, upstream, "stepfun/step-2")
+                .expect_err("missing STEPFUN_API_KEY should return diagnostic");
+            assert_eq!(diag.exit_code(), EXIT_GATEWAY);
+            assert_eq!(diag.code(), "provider.auth_failed");
+            assert!(diag.message().contains(spec.key_env));
+        }
 
         fs::remove_dir_all(dir).unwrap();
     }

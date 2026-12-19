@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use harness_gateway_client::TokioTimer;
+use harness_client::TokioTimer;
 use runvil::event::Event;
 use runvil::harness::{
     PluginSource, Record, RecordKind, RunId, RunMeta, RunRecorder, StopAt, Timer,

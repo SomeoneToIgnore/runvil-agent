@@ -1,0 +1,29 @@
+name: "Setup runvil-agent"
+description: "Download a verified prebuilt runvil-agent binary from GitHub Releases and add it to PATH."
+inputs:
+  version:
+    description: "Release tag to install (for example v0.1.0), or latest"
+    required: false
+    default: "latest"
+runs:
+  using: "composite"
+  steps:
+    - name: Install runvil-agent (Unix)
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        RUNVIL_AGENT_VERSION: ${{ inputs.version }}
+        RUNVIL_INSTALL_DIR: ${{ runner.temp }}/runvil-agent
+      run: |
+        set -euo pipefail
+        sh "${{ github.action_path }}/install.sh"
+        echo "${RUNVIL_INSTALL_DIR}" >> "$GITHUB_PATH"
+
+    - name: Install runvil-agent (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $dir = Join-Path "${{ runner.temp }}" "runvil-agent"
+        & "${{ github.action_path }}/install.ps1" -Version "${{ inputs.version }}" -InstallDir $dir -NoModifyPath
+        Add-Content -Path $env:GITHUB_PATH -Value $dir

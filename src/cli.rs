@@ -21,7 +21,7 @@ options:
   --workdir <DIR>          Expose DIR as the run filesystem root (default: memory VFS)
   --gateway-url <URL>      Runvil Gateway base URL (overrides RUNVIL_GATEWAY_URL)
   --gateway-key <KEY>      Gateway bearer key (overrides RUNVIL_GATEWAY_API_KEY)
-  --model <NAME>           Override default model binding (overrides RUNVIL_MODEL)
+  --model <NAME>           Model binding (overrides RUNVIL_MODEL); `<provider>/<model>` (for example `anthropic/claude-sonnet-4-5`, `openai/gpt-4o`, `gemini/gemini-2.5-pro`) routes directly with the provider's API key env var unless `--gateway-url` is set
   --timeout <SECONDS>      Hard wall-clock timeout in seconds
   --error-format <FMT>     Diagnostic format on stderr: text (default) or json
   -h, --help               Show this help";
