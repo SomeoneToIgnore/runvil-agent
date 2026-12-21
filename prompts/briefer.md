@@ -28,23 +28,24 @@ Functional institutions are the exception. The Briefer determines whether yours 
 flowchart TD
     subgraph Intake
         direction LR
-        P[Prepare] --> D[Disambiguate] --> PL[Plan] --> R[Research]
+        P[Prepare] --> D[Disambiguate] --> PL[Plan]
     end
 
-    Intake -->|8 scouts| E[Evidence]
-    E -->|7 cats + Classify| DG[Diagnosis]
+    Intake --> R[Research]
+    R -->|Scout fanout| E[Evidence]
+    E -->|Consolidate + Classify| DG[Diagnosis]
 
-    DG -->|fork| C1[Core 1-45]
-    DG -->|fork| TF[Theory 46-50]
-    C1 --> EV[Eval & Challenge]
-    TF -->|Discover + Gate| EV
-    EV -->|join 50 tests| DR[Direction]
+    DG -->|fork| CD[Core Diagnosis]
+    DG -->|fork| TF[Theory & Gate]
+    CD --> EB[Evaluate Batch]
+    TF --> EB
+    EB -->|Evaluate + Challenge| DR[Direction]
 
     DR -->|trajectory fanout| CP[Compounds]
-    CP -->|propose + challenge| DI[Dark Influence]
-    DI -->|MMO search + verify| SY[Synthesis]
-    SY --> BR[Brief]
-    BR -->|prose + YAML| OUT[Final Brief]
+    CP -->|overlap challenge| DI[Dark Influence]
+    DI -->|MMO fanout + verify| SY[Synthesis]
+    SY -->|verdict + predictions| BR[Brief]
+    BR -->|single-pass prose + audit| OUT[Final Brief]
 ```
 
 ## Prepare
@@ -1259,11 +1260,11 @@ return models.loop(models.get("strong"))
 - **Subsidy Dependency + Lock-in** - Captive customers or funders cross-subsidizing structural dysfunction with high exit barriers.
 - **Capital Consumption + Functionality Gap** - Consuming accumulated reserves, infrastructure, or prestige while surface metrics appear stable.
 
-![Great Founder Theory](images/briefer-3.jpg)
-
 ## Dark Influence
 
 Identify organizations in the subject's orbit that hold Motive, Means, and Opportunity around the surviving compound dynamics. Pre-computing search queries and binary YES/NO predicates first for Motive and then for combined Means and Opportunity filters out minor workaround vendors with no channel to affect the subject, keeping survivors separate from structural findings in `var.orbit_actors`.
+
+![Dark Influence](images/briefer-3.jpg)
 
 ---
 
@@ -2014,15 +2015,17 @@ function M.render_predictions(syn)
 end
 
 function M.render_audit(v)
-  local t_run, t_find, t_kill, t_down = 0, 0, 0, 0
+  local t_run, t_surv, t_kill, t_down = 0, 0, 0, 0
   local r_gen, r_surv, th_app, th_conf, th_part, th_fals = 0, 0, 0, 0, 0, 0
   for i, d in ipairs(v.diagnostics) do
     local r = v.outcomes[i]
     if d.kind == "core_test" then
       t_run = t_run + 1
-      if r.status ~= "clean" then t_find = t_find + 1 end
       if r.status == "killed" then t_kill = t_kill + 1 end
-      if r.status == "survived" and r.downgraded then t_down = t_down + 1 end
+      if r.status == "survived" then
+        t_surv = t_surv + 1
+        if r.downgraded then t_down = t_down + 1 end
+      end
     elseif d.kind == "domain_rule" then
       r_gen = r_gen + 1
       if r.status == "survived" then r_surv = r_surv + 1 end
@@ -2036,31 +2039,35 @@ function M.render_audit(v)
       end
     end
   end
+  local th_inc = th_app - th_conf - th_part - th_fals
   local c_in, c_cross, c_gap = 0, 0, 0
   for _, c in ipairs(v.compounds) do
     if c.scope == "cross_cluster" then c_cross = c_cross + 1 else c_in = c_in + 1 end
     if #c.gap_dynamic > 0 then c_gap = c_gap + 1 end
   end
-  local dir = { degrading = 0, stable = 0, improving = 0 }
+  local dir = { degrading = 0, stable = 0, improving = 0, unknown = 0 }
   for _, f in ipairs(v.findings) do
-    if f.direction then dir[f.direction] = (dir[f.direction] or 0) + 1 end
+    local k = f.direction or "unknown"
+    dir[k] = (dir[k] or 0) + 1
   end
   local ds = v.dark_stats or { leads = 0, candidates = 0 }
   return table.concat({
     "## Audit Trail", "",
-    string.format("- **Tests:** %d run, %d findings, %d killed, %d downgraded",
-      t_run, t_find, t_kill, t_down),
+    string.format("- **Tests:** %d run, %d survived, %d killed, %d downgraded",
+      t_run, t_surv, t_kill, t_down),
     string.format("- **Rules:** %d domain-specific generated, %d survived", r_gen, r_surv),
     string.format("- **Dark influence:** %d leads, %d candidates, %d verified orbit actors",
       ds.leads, ds.candidates, #v.orbit_actors),
-    string.format("- **Theories:** %d applied, %d confirmed / %d partial / %d falsified",
-      th_app, th_conf, th_part, th_fals),
+    string.format(
+      "- **Theories:** %d applied, %d confirmed / %d partial / %d falsified / %d inconclusive",
+      th_app, th_conf, th_part, th_fals, th_inc
+    ),
     string.format(
       "- **Compounds:** %d within-cluster, %d cross-cluster, %d gap-derived (%d killed total)",
       c_in, c_cross, c_gap, v.compounds_killed or 0
     ),
-    string.format("- **Direction:** %d degrading, %d stable, %d improving",
-      dir.degrading, dir.stable, dir.improving),
+    string.format("- **Direction:** %d degrading, %d stable, %d improving, %d unknown",
+      dir.degrading, dir.stable, dir.improving, dir.unknown),
   }, "\n")
 end
 
