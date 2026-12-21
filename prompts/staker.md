@@ -569,13 +569,11 @@ Evaluate the items below in order from top to bottom and stop at the **first** i
 3. `member_or_nonprofit` - Non-equity legal entity governed by a board of directors, trustees, or elected member council. **Test:** Is the organization a non-equity legal entity (such as a 501(c)(3), 501(c)(6), foundation, trade association, or cooperative) governed by a board of directors, trustees, or member council?
 4. `private_or_public_firm` - Commercial firm governed by equity owners, partners, or a shareholder-elected board. **Test:** Do the governance forms above all answer NO because the organization is a for-profit company (public corporation, private corporation, LLC, or partnership) whose formal authority flows from equity ownership or partnership control?
 
----
-
-![The Staker](images/staker-2.jpg)
-
 ## Stakeholders
 
 Enumerate the full stakeholder register from the settled Evidence Packet using Mitchell, Agle and Wood salience attributes, then profile every registered actor in parallel with bounded web verification. Running one focused arm per stakeholder keeps `evidence.md` hot in the shared KV prefix, prevents profile fatigue or URL mixing across actors, and leaves `evidence.md` frozen while assembling `stakeholders.md`.
+
+![The Staker](images/staker-2.jpg)
 
 ---
 
@@ -691,8 +689,8 @@ Rules:
 1. Scan **every** section of the Evidence Packet (not just the Stakeholder Ecosystem section) so actors named in Financials, Governance, Transparency, Dependencies, or Public Record are never missed.
 2. Target **12 to 20** distinct, high-signal stakeholders spanning all relevant functional roles above.
 3. Do **not** list **{{ var.entity }}** itself as a single undifferentiated entry; list its distinct internal offices, governing panels, key principals, adjacent entities, member blocs, implementers, regulators, competitors, infrastructure custodians, and affected unrepresented constituencies instead.
-4. Keep individually decisive organizations or officers separate, and group interchangeable small actors into one clear bloc only when they share the same structural position.
-5. Call `record_stakeholder` for each candidate using Mitchell, Agle and Wood salience (`power`, `legitimacy`, `urgency`), setting `flags` only where the packet directly shows a hidden, proxy, or intermediary role, and grounding `rationale` in `[E#]` bullets.
+4. Keep individually decisive organizations, chair-employing corporate members, and officers separate rather than lumping them into one generic employer bloc; group interchangeable smaller actors into a single bloc only when they share the same structural position.
+5. Call `record_stakeholder` for each candidate using Mitchell, Agle and Wood salience (`power`, `legitimacy`, `urgency`), setting `legitimacy` to `false` for external competitors and unseated pressure actors lacking formal standing within **{{ var.entity }}**, setting `flags` only where the packet directly shows a hidden, proxy, or intermediary role, and grounding `rationale` in `[E#]` bullets.
 6. Call `finish` once the full candidate register is recorded.
 
 ```lua
@@ -711,7 +709,10 @@ lib.offer("record_stakeholder", "Record one stakeholder with Mitchell-Agle-Wood 
   name = { "string", "Canonical actor or stakeholder-bloc name" },
   category = lib.enum(roles, "Primary functional role"),
   power = { "boolean", "Can impose will via coercive, financial, operational, or normative power" },
-  legitimacy = { "boolean", "Holds formal standing, authority, or a socially accepted claim" },
+  legitimacy = {
+    "boolean",
+    "Formal role or recognized claim inside the org; false for competitors or unseated actors",
+  },
   urgency = { "boolean", "Has an active, time-sensitive, or critical stake demanding attention" },
   flags = lib.arr(
     lib.enum({ "hidden", "proxy", "intermediary" }), 0, 3,
@@ -790,7 +791,7 @@ Reference Evidence Packet:
 Rules:
 1. Run **{{ min_s }} to {{ max_s }}** targeted `web_search` queries (and at most **2** HTML `web_fetch` calls, skipping PDFs) to verify this stakeholder's role, resources, alliances, incentives, and recent public record up to {{ sys.when }}. Follow gaps not already answered by the Evidence Packet.
 2. Ground every factual claim in either the Evidence Packet or your web results; omit what cannot be verified.
-3. Keep all fields concise (1 to 3 neutral sentences each), plain ASCII dashes ( - ), and zero diagnostic epithets ("captured", "corrupt", "parasitic", "visionary").
+3. Keep all fields concise (1 to 3 neutral sentences each), plain ASCII dashes ( - ), no `[E#]` tags, and zero diagnostic epithets ("captured", "corrupt", "parasitic", "visionary").
 4. Cite 1 to 6 supporting public HTTPS URLs observed in the Evidence Packet or your web searches in `urls`, then call `record_profile` once to finish.
 
 ```lua
@@ -855,7 +856,7 @@ return models.loop()
 
 ### Power Bases
 
-- `legitimate` - Formal authority grounded in office, charter, ballot rights, or recognized institutional mandate (French and Raven 1959).
+- `legitimate` - Formal authority within or over the focal organization grounded in office, charter, ballot rights, or binding statutory jurisdiction, not a competitor's own charter (French and Raven 1959).
 - `reward` - Control over funding, sponsorship, grants, employment, hosting, or valued resources (French and Raven 1959).
 - `coercive` - Ability to impose penalties, vetoes, sanctions, exclusion, regulatory mandates, or access denial (French and Raven 1959).
 - `expert` - Specialized technical knowledge, implementation capability, or scarce operational skill (French and Raven 1959).
