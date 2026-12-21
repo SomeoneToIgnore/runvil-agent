@@ -1,0 +1,183 @@
+//! Standalone CLI entry point for `runvil-agent`.
+//!
+//! ## Invariants
+//!
+//! - Binary-only leaf crate with zero `src/lib.rs` surface; all execution host
+//!   logic lives in `agent-host`.
+//! - Final prompt text goes to `stdout`; diagnostics, warnings, and run
+//!   summaries go to `stderr` after secret redaction.
+
+mod cli;
+mod diagnostics;
+mod inspect;
+
+use std::env;
+use std::io::{self, Write};
+use std::path::Path;
+use std::process::ExitCode;
+
+use agent_host::{HostFailure, Redactor, RunOutcome};
+use runvil::ErrorCode;
+
+use crate::cli::ParseOutcome;
+use crate::diagnostics::{Diagnostic, ErrorFormat, ExitKind};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let outcome = match cli::parse(env::args().skip(1)) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let error_format = error.error_format;
+            let redactor = Redactor::from_env(None, None);
+            let diag = Diagnostic::from(error);
+            eprintln!("{}", diag.render(error_format, &redactor));
+            if error_format == ErrorFormat::Text {
+                eprintln!("\n{}", cli::usage());
+            }
+            return ExitCode::from(ExitKind::UsageOrCheck);
+        }
+    };
+
+    match outcome {
+        ParseOutcome::Help(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        ParseOutcome::Runs(args) => {
+            let redactor = Redactor::from_env(None, None);
+            match inspect::run_list(&args, &redactor).await {
+                Ok(text) => emit_stdout(&text, args.error_format),
+                Err(diag) => render_error(&diag, args.error_format, &redactor),
+            }
+        }
+        ParseOutcome::Inspect(args) => {
+            let redactor = Redactor::from_env(None, None);
+            match inspect::run_inspect(&args, &redactor).await {
+                Ok(text) => emit_stdout(&text, args.error_format),
+                Err(diag) => render_error(&diag, args.error_format, &redactor),
+            }
+        }
+        ParseOutcome::Run {
+            request,
+            error_format,
+        } => finish_run(agent_host::execute(*request).await, error_format),
+    }
+}
+
+fn finish_run(result: Result<RunOutcome, HostFailure>, error_format: ErrorFormat) -> ExitCode {
+    match result {
+        Ok(RunOutcome::CheckPassed {
+            prompt_name,
+            included_prompts,
+            plugins_loaded,
+            warnings,
+        }) => {
+            emit_warnings(&warnings);
+            let prompt_word = if included_prompts == 1 {
+                "included prompt"
+            } else {
+                "included prompts"
+            };
+            let plugin_word = if plugins_loaded == 1 {
+                "plugin"
+            } else {
+                "plugins"
+            };
+            eprintln!(
+                "ok: {prompt_name} ({included_prompts} {prompt_word}, {plugins_loaded} {plugin_word} loaded)"
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(RunOutcome::Completed {
+            output,
+            run_id,
+            usage,
+            dumped_dir,
+            dumped_files,
+            warnings,
+        }) => {
+            emit_warnings(&warnings);
+            if let Some(text) = output {
+                let code = emit_stdout(&text, error_format);
+                if code != ExitCode::SUCCESS {
+                    return code;
+                }
+            }
+            if let Some(id) = run_id {
+                eprintln!(
+                    "{}",
+                    inspect::format_recorded_run_line(id.get(), usage.as_ref())
+                );
+            }
+            emit_dumped(dumped_dir.as_deref(), dumped_files);
+            ExitCode::SUCCESS
+        }
+        Ok(RunOutcome::Paused {
+            run_id,
+            parent_run_id,
+            replayed_records,
+            hit,
+            dumped_dir,
+            dumped_files,
+            warnings,
+        }) => {
+            emit_warnings(&warnings);
+            if let Some(parent) = parent_run_id {
+                eprintln!(
+                    "paused: run {} (parent {}, replayed {replayed_records} records) - {}",
+                    run_id.get(),
+                    parent.get(),
+                    hit.reason
+                );
+            } else {
+                eprintln!("paused: run {} - {}", run_id.get(), hit.reason);
+            }
+            emit_dumped(dumped_dir.as_deref(), dumped_files);
+            ExitCode::SUCCESS
+        }
+        Err(failure) => {
+            let diag = Diagnostic::from_host_failure(&failure);
+            render_error(&diag, error_format, failure.redactor())
+        }
+    }
+}
+
+fn emit_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+}
+
+fn emit_dumped(dumped_dir: Option<&Path>, dumped_files: usize) {
+    if let Some(dir) = dumped_dir {
+        eprintln!("dumped: {dumped_files} files to {}", dir.display());
+    }
+}
+
+fn render_error(diag: &Diagnostic, error_format: ErrorFormat, redactor: &Redactor) -> ExitCode {
+    eprintln!("{}", diag.render(error_format, redactor));
+    ExitCode::from(diag.exit_kind())
+}
+
+fn emit_stdout(text: &str, error_format: ErrorFormat) -> ExitCode {
+    if let Err(error) = write_stdout(text) {
+        let diag = Diagnostic::new(
+            ExitKind::Runtime,
+            "output.stdout_error",
+            format!("cannot write stdout: {error}"),
+            ErrorCode::Io.prose(),
+            "Check that the downstream consumer of stdout is still open.",
+        );
+        return render_error(&diag, error_format, &Redactor::default());
+    }
+    ExitCode::SUCCESS
+}
+
+fn write_stdout(output: &str) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(output.as_bytes())?;
+    if !output.is_empty() && !output.ends_with('\n') {
+        stdout.write_all(b"\n")?;
+    }
+    stdout.flush()
+}

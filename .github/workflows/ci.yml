@@ -15,6 +15,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
       - name: Format
         run: cargo fmt --all --check
 
@@ -22,20 +25,107 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
         env:
           CARGO_BUILD_WARNINGS: deny
-        run: cargo clippy --all-targets --all-features
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test
-        run: cargo test --locked --all-targets --all-features
+      - name: Build test targets
+        run: cargo test --locked --workspace --all-targets --all-features --no-run
+      - name: Run tests
+        run: cargo test --locked --workspace --all-targets --all-features
+      - name: Clean tree
+        shell: bash
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "tests dirtied the repository:"
+            git status --porcelain
+            exit 1
+          fi
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.95
+      - name: Check MSRV
+        run: cargo check --locked --workspace --all-targets --all-features
+
+  docs:
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Docs
+        run: cargo doc --locked --workspace --no-deps --all-features --document-private-items
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny, cargo-audit
+      - name: cargo deny
+        run: cargo deny check
+      - name: cargo audit
+        run: cargo audit
+      - name: One rustls crypto backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! out="$(cargo tree --locked --workspace -e normal -i ring --depth 0 2>&1)"; then
+            if printf '%s\n' "$out" | grep -q 'did not match any packages'; then
+              echo "ring is not in the lockfile"
+              exit 0
+            fi
+            echo "cargo tree failed:"
+            printf '%s\n' "$out"
+            exit 1
+          fi
+          if printf '%s\n' "$out" | grep -v '^warning: nothing to print' | grep -q '^ring v'; then
+            echo "ring is in the workspace's normal dependency graph; aws-lc-rs is the only permitted rustls backend"
+            printf '%s\n' "$out"
+            exit 1
+          fi
+
+  ci-green:
+    runs-on: ubuntu-latest
+    needs: [fmt, clippy, test, msrv, docs, supply-chain]
+    if: always()
+    steps:
+      - name: Verify every job succeeded
+        shell: bash
+        run: |
+          status=0
+          for result in ${{ join(needs.*.result, ' ') }}; do
+            if [ "$result" != "success" ]; then
+              echo "a required job did not succeed: $result"
+              status=1
+            fi
+          done
+          exit $status

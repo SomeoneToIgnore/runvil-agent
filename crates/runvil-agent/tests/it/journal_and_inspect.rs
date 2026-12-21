@@ -1,0 +1,911 @@
+//! Integration tests for run recording, prefix replay, interactive stepping,
+//! breakpoints, divergence handling, lock contention, and token usage inspection.
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use harness_client::TokioTimer;
+use runvil::harness::OfflineBroker;
+use runvil::{Harness, Host};
+use runvil_journal::{Journal, Launch};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use crate::common::{MockGateway, bin};
+
+const PIPELINE_PROMPT: &str = "\
+---
+name: pipeline
+description: Four-step LLM pipeline
+runvil: 0
+---
+
+## Step1
+
+```lua
+local r1 = models.infer('p1')
+store.write('stage1.md', r1)
+var.r1 = r1
+```
+
+## Step2
+
+```lua
+local r2 = models.infer('p2:' .. var.r1)
+store.write('stage2.md', r2)
+var.r2 = r2
+```
+
+## Step3
+
+```lua
+local r3 = models.infer('p3-old:' .. var.r2)
+store.write('stage3.md', r3)
+var.r3 = r3
+```
+
+## Step4
+
+```lua
+local r4 = models.infer('p4:' .. var.r3)
+store.write('stage4.md', r4)
+return store.read('stage1.md') .. '|' .. store.read('stage2.md') .. '|' .. store.read('stage3.md') .. '|' .. r4
+```
+";
+
+const USAGE_FAN_PROMPT_V1: &str = "\
+---
+name: fan_eval
+description: Fanout plus synthesis with deterministic token usage
+runvil: 0
+uses: [urls]
+---
+
+## Gather
+
+```lua
+local _ = urls.canonical('https://example.com/path')
+local res = tasks.fanout('../Worker', {
+  'usage:2000:500:300:100:arm-a',
+  'usage:5000:1000:900:600:arm-b',
+  'usage:3000:2500:200:50:arm-c',
+})
+local parts = {}
+for i, r in ipairs(res) do
+  parts[i] = r.text
+end
+var.gathered = table.concat(parts, '|')
+```
+
+## Synthesis
+
+```lua
+return models.infer('usage:8000:0:1600:1000:synth-v1')
+```
+
+## Worker
+
+```lua
+return models.infer(item)
+```
+";
+
+#[test]
+fn end_to_end_pipeline_stop_inspect_edit_and_prefix_replay_with_zero_llm_reexecution() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    let journal = dir.join("runs.db");
+    let prompt = dir.join("pipeline.md");
+    let server = MockGateway::start();
+
+    seed_pipeline_journal(dir, &journal, &prompt, &server);
+    verify_prefix_replay(dir, &journal, &prompt, &server);
+
+    server.stop();
+}
+
+fn seed_pipeline_journal(dir: &Path, journal: &Path, prompt: &Path, server: &MockGateway) {
+    let first_snap = dir.join("snap_one");
+    fs::write(prompt, PIPELINE_PROMPT).unwrap();
+
+    // Run through Step3 and pause before Step4, dumping store files.
+    let first_run = bin()
+        .arg(prompt)
+        .arg("--gateway-url")
+        .arg(server.base_url())
+        .arg("--journal")
+        .arg(journal)
+        .arg("--stop-after")
+        .arg("Step3")
+        .arg("--dump-store")
+        .arg(&first_snap)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let first_err = String::from_utf8(first_run.stderr).unwrap();
+    assert_eq!(first_run.status.code(), Some(0), "{first_err}");
+    assert!(first_err.contains("paused: run 1"), "{first_err}");
+    assert!(first_err.contains("Step3"), "{first_err}");
+    assert_eq!(server.chat_count(), 3);
+    assert_eq!(
+        fs::read_to_string(first_snap.join("store/0/stage1.md")).unwrap(),
+        "llm-1:p1"
+    );
+    assert_eq!(
+        fs::read_to_string(first_snap.join("store/0/stage2.md")).unwrap(),
+        "llm-2:p2:llm-1:p1"
+    );
+    assert_eq!(
+        fs::read_to_string(first_snap.join("store/0/stage3.md")).unwrap(),
+        "llm-3:p3-old:llm-2:p2:llm-1:p1"
+    );
+    assert!(!first_snap.join("store/0/stage4.md").exists());
+
+    // Inspect run 1 in JSON mode with timeline, events, effects, and store contents.
+    let inspected = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(journal)
+        .arg("--events")
+        .arg("--effects")
+        .arg("--store")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(inspected.status.code(), Some(0));
+    let info =
+        serde_json::from_str::<Value>(&String::from_utf8(inspected.stdout).unwrap()).unwrap();
+    assert_eq!(info["run"]["status"], json!("paused"));
+    assert_eq!(info["stores"]["0"]["stage1.md"]["text"], json!("llm-1:p1"));
+    assert!(!info["events"].as_array().unwrap().is_empty());
+    assert!(!info["effects"].as_array().unwrap().is_empty());
+}
+
+fn verify_prefix_replay(dir: &Path, journal: &Path, prompt: &Path, server: &MockGateway) {
+    let replay_snap = dir.join("snap_two");
+    let edited_prompt = PIPELINE_PROMPT.replace("p3-old:", "p3-FIXED:");
+    fs::write(prompt, edited_prompt).unwrap();
+    server.reset_chat_count();
+
+    // Replay run 1 through Step2 and execute edited Step3 plus Step4 live.
+    let replay_run = bin()
+        .arg("replay")
+        .arg("1")
+        .arg("--journal")
+        .arg(journal)
+        .arg("--until-after")
+        .arg("Step2")
+        .arg("--gateway-url")
+        .arg(server.base_url())
+        .arg("--dump-store")
+        .arg(&replay_snap)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let replay_stdout = String::from_utf8(replay_run.stdout).unwrap();
+    let replay_stderr = String::from_utf8(replay_run.stderr).unwrap();
+    assert_eq!(replay_run.status.code(), Some(0), "{replay_stderr}");
+    // Only Step3 (edited) and Step4 hit the live mock gateway (2 calls, not 4).
+    assert_eq!(server.chat_count(), 2);
+    assert_eq!(
+        replay_stdout.trim(),
+        "llm-1:p1|llm-2:p2:llm-1:p1|llm-1:p3-FIXED:llm-2:p2:llm-1:p1|llm-2:p4:llm-1:p3-FIXED:llm-2:p2:llm-1:p1"
+    );
+    assert_eq!(
+        fs::read_to_string(replay_snap.join("store/0/stage3.md")).unwrap(),
+        "llm-1:p3-FIXED:llm-2:p2:llm-1:p1"
+    );
+    assert!(replay_snap.join("store/0/stage4.md").exists());
+
+    let listed_runs = bin()
+        .arg("runs")
+        .arg("--journal")
+        .arg(journal)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(listed_runs.status.code(), Some(0));
+    let listed =
+        serde_json::from_str::<Value>(&String::from_utf8(listed_runs.stdout).unwrap()).unwrap();
+    let arr = listed.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["status"], json!("paused"));
+    assert_eq!(arr[1]["status"], json!("completed"));
+    assert_eq!(arr[1]["parent_run_id"], json!(1));
+    assert!(arr[1]["replayed_records"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn end_to_end_step_and_continue_loop_across_processes() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    let journal = dir.join("step.db");
+    let snap = dir.join("snap");
+    let prompt = dir.join("steps.md");
+
+    fs::write(
+        &prompt,
+        "---\nname: steps\ndescription: Multi-step offline with bash plugin\nrunvil: 0\nuses: [bash]\n---\n\n\
+         ## Step1\n\n```lua\nlocal a = tools.call('bash/shell', { command = 'printf one' })\nstore.write('a.md', a)\nvar.a = a\n```\n\n\
+         ## Step2\n\n```lua\nlocal b = tools.call('bash/shell', { command = 'printf two' })\nstore.write('b.md', var.a .. '+' .. b)\nvar.b = store.read('b.md')\n```\n\n\
+         ## Step3\n\n```lua\nstore.write('c.md', var.b .. '+three')\nreturn store.read('c.md')\n```\n",
+    )
+    .unwrap();
+
+    // Step first section only.
+    let first_step = bin()
+        .arg("run")
+        .arg(&prompt)
+        .arg("--offline")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--step-section")
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let first_err = String::from_utf8(first_step.stderr).unwrap();
+    assert_eq!(first_step.status.code(), Some(0), "{first_err}");
+    assert!(first_err.contains("paused: run 1"), "{first_err}");
+    assert!(first_err.contains("Step1"), "{first_err}");
+
+    // Step one more section (Step2).
+    let second_step = bin()
+        .arg("step")
+        .arg("1")
+        .arg("--offline")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let second_err = String::from_utf8(second_step.stderr).unwrap();
+    assert_eq!(second_step.status.code(), Some(0), "{second_err}");
+    assert!(
+        second_err.contains("paused: run 2 (parent 1"),
+        "{second_err}"
+    );
+    assert!(second_err.contains("Step2"), "{second_err}");
+
+    // Continue to completion and dump store.
+    let final_continue = bin()
+        .arg("continue")
+        .arg("2")
+        .arg("--offline")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--dump-store")
+        .arg(&snap)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let final_out = String::from_utf8(final_continue.stdout).unwrap();
+    let final_err = String::from_utf8(final_continue.stderr).unwrap();
+    assert_eq!(final_continue.status.code(), Some(0), "{final_err}");
+    assert!(final_out.contains("one"), "{final_out}");
+    assert!(final_out.contains("two"), "{final_out}");
+    assert!(final_out.contains("three"), "{final_out}");
+    assert!(snap.join("store/0/a.md").exists());
+    assert!(snap.join("store/0/b.md").exists());
+    assert!(snap.join("store/0/c.md").exists());
+}
+
+#[test]
+fn end_to_end_fanout_task_breakpoint_and_time_travel_inspect() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    let journal = dir.join("fanout.db");
+    let prompt = dir.join("fan.md");
+
+    fs::write(
+        &prompt,
+        "---\nname: fan\ndescription: Fanout breakpoint\nrunvil: 0\n---\n\n\
+         ## Main\n\n```lua\nstore.write('before.md', 'ready')\nlocal res = tasks.fanout('../Worker', { 'x', 'y', 'z' })\nreturn tostring(#res)\n```\n\n\
+         ## Worker\n\n```lua\nstore.write('item_' .. tostring(sys.index) .. '.md', item)\nreturn item\n```\n",
+    )
+    .unwrap();
+
+    let paused_out = bin()
+        .arg(&prompt)
+        .arg("--offline")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--stop-before")
+        .arg("Worker")
+        .arg("--task")
+        .arg("0.1")
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(paused_out.stderr).unwrap();
+    assert_eq!(paused_out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("paused: run 1"), "{stderr}");
+    assert!(stderr.contains("0.1"), "{stderr}");
+
+    // Inspect filtered strictly to task 0.1.
+    let task_view = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--task")
+        .arg("0.1")
+        .arg("--events")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(task_view.status.code(), Some(0));
+    let task_json =
+        serde_json::from_str::<Value>(&String::from_utf8(task_view.stdout).unwrap()).unwrap();
+    let events = task_json["events"].as_array().unwrap();
+    assert!(!events.is_empty());
+    assert!(events.iter().all(|ev| ev["task_id"] == json!("0.1")));
+
+    // Time-travel inspect at record 1 (before before.md was written) has an empty store.
+    let early = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--at")
+        .arg("1")
+        .arg("--store")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(early.status.code(), Some(0));
+    let early_json =
+        serde_json::from_str::<Value>(&String::from_utf8(early.stdout).unwrap()).unwrap();
+    assert!(early_json["stores"].as_object().unwrap().is_empty());
+
+    // Text inspect also succeeds cleanly.
+    let text_view = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(&journal)
+        .output()
+        .unwrap();
+    assert_eq!(text_view.status.code(), Some(0));
+    let text = String::from_utf8(text_view.stdout).unwrap();
+    assert!(text.contains("run 1 [paused]"), "{text}");
+    assert!(text.contains("before.md"), "{text}");
+}
+
+#[test]
+fn diverged_replay_marks_child_failed_and_allows_immediate_subsequent_run() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    let journal = dir.join("runs.db");
+    let prompt = dir.join("pipe.md");
+
+    fs::write(
+        &prompt,
+        "---\nname: pipe\ndescription: Two-step pipeline\nrunvil: 0\n---\n\n\
+         ## Step1\n\n```lua\nstore.write('s1.md', 'orig-1')\n```\n\n\
+         ## Step2\n\n```lua\nstore.write('s2.md', 'orig-2')\nreturn store.read('s1.md') .. '+' .. store.read('s2.md')\n```\n",
+    )
+    .unwrap();
+
+    let first_run = bin()
+        .arg(&prompt)
+        .arg("--offline")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let first_err = String::from_utf8(first_run.stderr).unwrap();
+    assert_eq!(first_run.status.code(), Some(0), "{first_err}");
+    assert_eq!(
+        String::from_utf8(first_run.stdout).unwrap(),
+        "orig-1+orig-2\n"
+    );
+    assert!(first_err.contains("recorded: run 1"), "{first_err}");
+
+    // Edit Step1 prior to the Step1 replay cutoff so replay diverges.
+    fs::write(
+        &prompt,
+        "---\nname: pipe\ndescription: Two-step pipeline\nrunvil: 0\n---\n\n\
+         ## Step1\n\n```lua\nstore.write('s1.md', 'edited-1')\n```\n\n\
+         ## Step2\n\n```lua\nstore.write('s2.md', 'orig-2')\nreturn store.read('s1.md') .. '+' .. store.read('s2.md')\n```\n",
+    )
+    .unwrap();
+
+    let diverged = bin()
+        .arg("replay")
+        .arg("1")
+        .arg("--until-after")
+        .arg("Step1")
+        .arg("--offline")
+        .arg("--journal")
+        .arg(&journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let div_stderr = String::from_utf8(diverged.stderr).unwrap();
+    assert_eq!(diverged.status.code(), Some(1), "{div_stderr}");
+    assert!(
+        div_stderr.contains("replay diverged at record"),
+        "{div_stderr}"
+    );
+
+    assert_fresh_run_after_divergence(&prompt, &journal);
+}
+
+fn assert_fresh_run_after_divergence(prompt: &Path, journal: &Path) {
+    let runs_after_div = bin()
+        .arg("runs")
+        .arg("--journal")
+        .arg(journal)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(runs_after_div.status.code(), Some(0));
+    let listed =
+        serde_json::from_str::<Value>(&String::from_utf8(runs_after_div.stdout).unwrap()).unwrap();
+    let arr = listed.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["run_id"], json!(1));
+    assert_eq!(arr[0]["status"], json!("completed"));
+    assert_eq!(arr[1]["run_id"], json!(2));
+    assert_eq!(arr[1]["parent_run_id"], json!(1));
+    assert_eq!(arr[1]["status"], json!("failed"));
+    assert!(arr[1]["ended_at_ms"].is_i64());
+    assert!(
+        arr[1]["result"]
+            .as_str()
+            .unwrap()
+            .contains("replay diverged"),
+        "{}",
+        arr[1]
+    );
+
+    // A fresh run on the same journal file succeeds cleanly.
+    let fresh_run = bin()
+        .arg(prompt)
+        .arg("--offline")
+        .arg("--journal")
+        .arg(journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let fresh_err = String::from_utf8(fresh_run.stderr).unwrap();
+    assert_eq!(fresh_run.status.code(), Some(0), "{fresh_err}");
+    assert_eq!(
+        String::from_utf8(fresh_run.stdout).unwrap(),
+        "edited-1+orig-2\n"
+    );
+    assert!(!fresh_err.contains("warning:"), "{fresh_err}");
+    assert!(fresh_err.contains("recorded: run 3"), "{fresh_err}");
+
+    let final_runs = bin()
+        .arg("runs")
+        .arg("--journal")
+        .arg(journal)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(final_runs.status.code(), Some(0));
+    let final_doc =
+        serde_json::from_str::<Value>(&String::from_utf8(final_runs.stdout).unwrap()).unwrap();
+    let final_arr = final_doc.as_array().unwrap();
+    assert_eq!(final_arr.len(), 3);
+    assert_eq!(final_arr[2]["run_id"], json!(3));
+    assert_eq!(final_arr[2]["status"], json!("completed"));
+}
+
+#[test]
+fn stale_unfinished_run_and_forced_timeout_keep_journal_ready_while_live_lock_surfaces_in_use() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    let journal = dir.join("heal.db");
+    let ok_prompt = dir.join("ok.md");
+    let slow_prompt = dir.join("slow.md");
+
+    fs::write(
+        &ok_prompt,
+        "---\nname: ok\ndescription: Quick offline prompt\nrunvil: 0\n---\n\n## Run\n\n```lua\nreturn 'recovered-ok'\n```\n",
+    )
+    .unwrap();
+    fs::write(
+        &slow_prompt,
+        "---\nname: slow\ndescription: Forced timeout prompt\nrunvil: 0\nuses: [bash]\n---\n\n## Run\n\n```lua\nreturn tools.call('bash/shell', { command = 'sleep 5' })\n```\n",
+    )
+    .unwrap();
+
+    park_unfinished_run(&journal, &ok_prompt);
+    assert_stale_heal_and_timeout_recovery(&journal, &ok_prompt, &slow_prompt);
+}
+
+fn park_unfinished_run(journal: &Path, ok_prompt: &Path) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let opened = Journal::open(journal).await.unwrap();
+        let session = opened.start(Launch {
+            prompt: String::from("park.md"),
+            args: String::from("{}"),
+            model: None,
+        });
+        let finder: Arc<dyn runvil::PromptFinder> = Arc::new(|_: &str| {
+            Ok(String::from(
+                "---\nname: park\ndescription: Park\nrunvil: 0\n---\n\n## Wait\n\n```lua\nreturn tasks.receive()\n```\n",
+            ))
+        });
+        let setup = session
+            .setup(Arc::new(OfflineBroker), Arc::new(TokioTimer))
+            .unwrap();
+        let host = Host::builder(finder).build();
+        let parsed_prompt = host.parse("park.md").unwrap();
+        let harness = Harness::new(host, parsed_prompt, setup);
+        session.bind_control(harness.control()).unwrap();
+        let mut run_future = Box::pin(harness.run());
+
+        tokio::select! {
+            _ = &mut run_future => panic!("parked prompt should stay parked on tasks.receive()"),
+            () = async {
+                while session.run_id().is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+
+        // Active live session holds the journal lock file, so concurrent run surfaces journal.in_use.
+        let contended = bin()
+            .arg(ok_prompt)
+            .arg("--offline")
+            .arg("--journal")
+            .arg(journal)
+            .arg("--no-user-plugins")
+            .arg("--no-system-plugins")
+            .arg("--error-format")
+            .arg("json")
+            .output()
+            .unwrap();
+        assert_eq!(contended.status.code(), Some(1));
+        let contended_diag =
+            serde_json::from_str::<Value>(&String::from_utf8(contended.stderr).unwrap()).unwrap();
+        assert_eq!(contended_diag["code"], json!("journal.in_use"));
+        assert!(
+            contended_diag["message"]
+                .as_str()
+                .unwrap()
+                .contains("another session writes to this journal"),
+            "{contended_diag}"
+        );
+
+        // Dropping run_future releases the lock file while keeping run 1 in running state.
+        drop(run_future);
+    });
+}
+
+fn assert_stale_heal_and_timeout_recovery(journal: &Path, ok_prompt: &Path, slow_prompt: &Path) {
+    let stale_runs = bin()
+        .arg("runs")
+        .arg("--journal")
+        .arg(journal)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(stale_runs.status.code(), Some(0));
+    let stale_doc =
+        serde_json::from_str::<Value>(&String::from_utf8(stale_runs.stdout).unwrap()).unwrap();
+    let stale_arr = stale_doc.as_array().unwrap();
+    assert_eq!(stale_arr.len(), 1);
+    assert_eq!(stale_arr[0]["status"], json!("running"));
+
+    // Next run abandons stale run 1 with a stderr warning and records run 2 cleanly.
+    let healed = bin()
+        .arg(ok_prompt)
+        .arg("--offline")
+        .arg("--journal")
+        .arg(journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let healed_err = String::from_utf8(healed.stderr).unwrap();
+    assert_eq!(healed.status.code(), Some(0), "{healed_err}");
+    assert_eq!(String::from_utf8(healed.stdout).unwrap(), "recovered-ok\n");
+    assert!(
+        healed_err
+            .contains("warning: abandoned unfinished run 1 from a prior interrupted invocation"),
+        "{healed_err}"
+    );
+    assert!(healed_err.contains("recorded: run 2"), "{healed_err}");
+
+    // Forced wall-clock timeout on the journal marks run 3 ended so run 4 starts cleanly.
+    let timed_out = bin()
+        .arg(slow_prompt)
+        .arg("--offline")
+        .arg("--timeout")
+        .arg("1")
+        .arg("--journal")
+        .arg(journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .arg("--error-format")
+        .arg("json")
+        .output()
+        .unwrap();
+    assert_eq!(timed_out.status.code(), Some(4));
+    let timeout_diag =
+        serde_json::from_str::<Value>(&String::from_utf8(timed_out.stderr).unwrap()).unwrap();
+    assert_eq!(timeout_diag["code"], json!("run.timeout"));
+
+    let fourth_run = bin()
+        .arg(ok_prompt)
+        .arg("--offline")
+        .arg("--journal")
+        .arg(journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let fourth_err = String::from_utf8(fourth_run.stderr).unwrap();
+    assert_eq!(fourth_run.status.code(), Some(0), "{fourth_err}");
+    assert!(!fourth_err.contains("warning:"), "{fourth_err}");
+    assert!(fourth_err.contains("recorded: run 4"), "{fourth_err}");
+
+    let final_runs = bin()
+        .arg("runs")
+        .arg("--journal")
+        .arg(journal)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let final_doc =
+        serde_json::from_str::<Value>(&String::from_utf8(final_runs.stdout).unwrap()).unwrap();
+    let final_arr = final_doc.as_array().unwrap();
+    assert_eq!(final_arr.len(), 4);
+    assert_eq!(final_arr[0]["status"], json!("failed"));
+    assert_eq!(final_arr[1]["status"], json!("completed"));
+    assert!(matches!(
+        final_arr[2]["status"].as_str(),
+        Some("failed" | "canceled")
+    ));
+    assert!(final_arr[2]["ended_at_ms"].is_i64());
+    assert_eq!(final_arr[3]["status"], json!("completed"));
+}
+
+#[test]
+fn inspect_usage_top_diff_effects_metrics_and_recorded_footer_end_to_end() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    let journal = dir.join("usage.db");
+    let prompt = dir.join("fan_eval.md");
+    let server = MockGateway::start();
+
+    seed_usage_runs(&journal, &prompt, &server);
+    assert_inspect_diff_json(&journal);
+
+    server.stop();
+}
+
+fn seed_usage_runs(journal: &Path, prompt: &Path, server: &MockGateway) {
+    fs::write(prompt, USAGE_FAN_PROMPT_V1).unwrap();
+
+    // Run 1: 3 Worker arms + 1 Synthesis = 4 calls.
+    let first_run = bin()
+        .arg(prompt)
+        .arg("--gateway-url")
+        .arg(server.base_url())
+        .arg("--journal")
+        .arg(journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .env_remove("RUNVIL_GATEWAY_API_KEY")
+        .output()
+        .unwrap();
+    let first_err = String::from_utf8(first_run.stderr).unwrap();
+    assert_eq!(first_run.status.code(), Some(0), "{first_err}");
+    assert!(
+        first_err.contains(
+            "recorded: run 1 (4 calls, 14,000 uncached + 4,000 cached in [22.2%], 3,000 out [1,750 reasoning],"
+        ),
+        "{first_err}"
+    );
+
+    assert_run_one_inspect_views(journal);
+
+    // Edit Synthesis to cut uncached prompt tokens and add cached hit, then replay after Gather.
+    let edited_prompt = USAGE_FAN_PROMPT_V1.replace(
+        "usage:8000:0:1600:1000:synth-v1",
+        "usage:6000:5000:600:250:synth-v2",
+    );
+    fs::write(prompt, edited_prompt).unwrap();
+    server.reset_chat_count();
+
+    let replay_run = bin()
+        .arg("replay")
+        .arg("1")
+        .arg("--until-after")
+        .arg("Gather")
+        .arg("--gateway-url")
+        .arg(server.base_url())
+        .arg("--journal")
+        .arg(journal)
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .env_remove("RUNVIL_GATEWAY_API_KEY")
+        .output()
+        .unwrap();
+    let replay_err = String::from_utf8(replay_run.stderr).unwrap();
+    assert_eq!(replay_run.status.code(), Some(0), "{replay_err}");
+    assert_eq!(server.chat_count(), 1);
+    assert!(
+        replay_err.contains(
+            "recorded: run 2 (4 calls, 7,000 uncached + 9,000 cached in [56.2%], 2,000 out [1,000 reasoning],"
+        ),
+        "{replay_err}"
+    );
+}
+
+fn assert_run_one_inspect_views(journal: &Path) {
+    // Default inspect 1 shows usage header, usage table, sections, and files.
+    let default_inspect = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(journal)
+        .output()
+        .unwrap();
+    assert_eq!(default_inspect.status.code(), Some(0));
+    let def_text = String::from_utf8(default_inspect.stdout).unwrap();
+    assert!(def_text.contains("usage: 4 calls"), "{def_text}");
+    assert!(def_text.contains("SECTION"), "{def_text}");
+    assert!(def_text.contains("Worker"), "{def_text}");
+    assert!(def_text.contains("Synthesis"), "{def_text}");
+    assert!(def_text.contains("TOTAL"), "{def_text}");
+    assert!(def_text.contains("sections:"), "{def_text}");
+
+    // Focused usage top 2 omits sections and files and ranks Synthesis ahead of arm-b.
+    let usage_top = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(journal)
+        .arg("--usage")
+        .arg("--top")
+        .arg("2")
+        .output()
+        .unwrap();
+    assert_eq!(usage_top.status.code(), Some(0));
+    let top_text = String::from_utf8(usage_top.stdout).unwrap();
+    assert!(
+        top_text.contains("top calls (top 2 of 4 by uncached_in + out):"),
+        "{top_text}"
+    );
+    assert!(!top_text.contains("\nsections:"), "{top_text}");
+    let (_, top_block) = top_text
+        .split_once("top calls (top 2 of 4 by uncached_in + out):")
+        .expect("top calls header present");
+    let synth_pos = top_block.find("Synthesis").expect("Synthesis in top block");
+    let worker_pos = top_block.find("0.1").expect("arm 0.1 in top block");
+    assert!(synth_pos < worker_pos, "{top_text}");
+
+    // Stored metrics (usage and client) appear in both JSON and text effects views.
+    let json_effects_out = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(journal)
+        .arg("--effects")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(json_effects_out.status.code(), Some(0));
+    let eff_doc =
+        serde_json::from_str::<Value>(&String::from_utf8(json_effects_out.stdout).unwrap())
+            .unwrap();
+    let chat_answers = eff_doc["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == json!("answer") && e["payload"].get("Chat").is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(chat_answers.len(), 4);
+    for ans in &chat_answers {
+        assert!(ans["metrics"]["usage"]["prompt_tokens"].as_u64().unwrap() > 0);
+        assert!(ans["metrics"]["client"]["e2e_ms"].is_f64());
+    }
+
+    let text_effects_out = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(journal)
+        .arg("--effects")
+        .output()
+        .unwrap();
+    let eff_text = String::from_utf8(text_effects_out.stdout).unwrap();
+    assert!(eff_text.contains("uncached_in=8,000"), "{eff_text}");
+    assert!(eff_text.contains("reasoning=1,000"), "{eff_text}");
+}
+
+fn assert_inspect_diff_json(journal: &Path) {
+    let diff_text_out = bin()
+        .arg("inspect")
+        .arg("2")
+        .arg("--journal")
+        .arg(journal)
+        .arg("--usage")
+        .arg("--diff")
+        .arg("1")
+        .output()
+        .unwrap();
+    assert_eq!(diff_text_out.status.code(), Some(0));
+    let diff_text = String::from_utf8(diff_text_out.stdout).unwrap();
+    assert!(diff_text.contains("3 replayed, 1 live"), "{diff_text}");
+    assert!(diff_text.contains("diff vs run 1:"), "{diff_text}");
+    assert!(diff_text.contains("-7,000 (-50.0%)"), "{diff_text}");
+    assert!(diff_text.contains("+5,000 (+125.0%)"), "{diff_text}");
+    assert!(diff_text.contains("-1,000 (-33.3%)"), "{diff_text}");
+
+    let diff_json_out = bin()
+        .arg("inspect")
+        .arg("2")
+        .arg("--journal")
+        .arg(journal)
+        .arg("--usage")
+        .arg("--top")
+        .arg("2")
+        .arg("--diff")
+        .arg("1")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(diff_json_out.status.code(), Some(0));
+    let jdoc =
+        serde_json::from_str::<Value>(&String::from_utf8(diff_json_out.stdout).unwrap()).unwrap();
+    assert_eq!(jdoc["usage"]["replayed_calls"], json!(3));
+    assert_eq!(jdoc["usage"]["live_calls"], json!(1));
+    assert_eq!(
+        jdoc["usage"]["totals"]["uncached_prompt_tokens"],
+        json!(7000)
+    );
+    assert_eq!(jdoc["usage"]["totals"]["cached_tokens"], json!(9000));
+    assert_eq!(jdoc["usage"]["calls"].as_array().unwrap().len(), 4);
+    assert_eq!(jdoc["usage"]["top_calls"].as_array().unwrap().len(), 2);
+    assert_eq!(jdoc["diff"]["base_run_id"], json!(1));
+    assert_eq!(
+        jdoc["diff"]["totals"]["uncached_prompt_tokens_delta"],
+        json!(-7000)
+    );
+    assert_eq!(jdoc["diff"]["totals"]["cached_tokens_delta"], json!(5000));
+    assert_eq!(
+        jdoc["diff"]["totals"]["completion_tokens_delta"],
+        json!(-1000)
+    );
+
+    // Zero top count exits with code 2 and cli.usage.
+    let bad_top = bin()
+        .arg("inspect")
+        .arg("1")
+        .arg("--journal")
+        .arg(journal)
+        .arg("--top")
+        .arg("0")
+        .arg("--error-format")
+        .arg("json")
+        .output()
+        .unwrap();
+    assert_eq!(bad_top.status.code(), Some(2));
+    let bad_diag =
+        serde_json::from_str::<Value>(&String::from_utf8(bad_top.stderr).unwrap()).unwrap();
+    assert_eq!(bad_diag["code"], json!("cli.usage"));
+}

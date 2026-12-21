@@ -194,7 +194,7 @@ Only one cutoff flag (`--until-before`, `--until-after`, `--until-record`) may b
 | `4` | Run canceled by `--timeout`, `SIGINT`, or `SIGTERM`. |
 | `5` | Plugin discovery or load failure. |
 
-With `--error-format json`, stderr emits one JSON object:
+With `--error-format json`, stderr emits one JSON object (including `prose`, the sanitized model-facing summary from `runvil::Error::prose` for any calling model or automation):
 
 ```json
 {
@@ -203,6 +203,7 @@ With `--error-format json`, stderr emits one JSON object:
   "line": 42,
   "column": 18,
   "message": "...",
+  "prose": "...",
   "facts": {},
   "fix": "..."
 }
