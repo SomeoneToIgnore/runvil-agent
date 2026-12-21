@@ -1259,6 +1259,8 @@ return models.loop(models.get("strong"))
 - **Subsidy Dependency + Lock-in** - Captive customers or funders cross-subsidizing structural dysfunction with high exit barriers.
 - **Capital Consumption + Functionality Gap** - Consuming accumulated reserves, infrastructure, or prestige while surface metrics appear stable.
 
+![Great Founder Theory](images/briefer-3.jpg)
+
 ## Dark Influence
 
 Identify organizations in the subject's orbit that hold Motive, Means, and Opportunity around the surviving compound dynamics. Pre-computing search queries and binary YES/NO predicates first for Motive and then for combined Means and Opportunity filters out minor workaround vendors with no channel to affect the subject, keeping survivors separate from structural findings in `var.orbit_actors`.
@@ -1560,6 +1562,7 @@ var.optional_sections = {
 verdict_guide = prompt.section(
   var.identity.is_institution and "Institutional Verdict" or "Market Verdict"
 )
+confidence_guide = prompt.section("/Evaluate Batch/Confidence Tiers")
 parallel_step = #var.compounds > 0
   and ("\n2. **Historical parallel (`historical_parallel`):** Name one documented case from "
     .. "institutional history matching the combined compound dynamics (1 to 2 sentences).")
@@ -1573,7 +1576,14 @@ Synthesize the diagnosis on **{{ var.entity }}** by calling `add_prediction` for
 1. **Verdict (`verdict`):** One declarative sentence stating the subject's structural condition, core strength or weakness, and primary exposure.
 {{ verdict_guide }}{{ parallel_step }}
 - **Governing thesis (`thesis`):** Write one dense paragraph stating the dominant dynamic, its trajectory, and the structural cause of both.
-- **Conditional predictions:** Call `add_prediction` for concrete conditional predictions across `short_term` (0 to 2 years), `medium_term` (2 to 5 years), and `long_term` (5 to 10 years), formatted as "If X, then Y. If not, then Z. (confidence - one-phrase reason)" (append "structurally inferred" when no directional evidence existed; skip unsupported horizons).{{ writing_notes_block }}
+- **Conditional predictions:** Call `add_prediction` across `short_term` (0 to 2 years), `medium_term` (2 to 5 years), and `long_term` (5 to 10 years), skipping unsupported horizons:
+  - `trigger`: **one** concrete, publicly observable event or threshold (never chain multiple `and`/`while` conditions into one trigger, and never assume an action barred by law or charter in the findings).
+  - `if_true` / `if_not`: distinct structural consequences on the subject (never restate `trigger` as the outcome, never state today's baseline as `if_not`, and start `trigger`, `if_true`, `if_not`, and `reason` lowercase unless opening with a proper noun).
+  - `confidence` (from **Confidence Tiers**), `reason` (one concise phrase), and `inferred` (`true` when extrapolated from structure without dated trend evidence, `false` otherwise).{{ writing_notes_block }}
+
+Confidence Tiers:
+
+{{ confidence_guide }}
 
 ```lua
 messages:system(prose)
@@ -1594,17 +1604,40 @@ Standalone Surviving Findings:
 ```lua
 -- Capture horizon predictions via add_prediction and final synthesis via set_synthesis.
 local lib = require("/Lib")
+local tiers = lib.slugs(prompt.section("/Evaluate Batch/Confidence Tiers", "list").items)
 local preds = {
   short_term = json.array(), medium_term = json.array(), long_term = json.array(),
 }
 
-lib.offer("add_prediction", "Record one conditional prediction for a time horizon", {
+local function trim_clause(s, pfx)
+  if s:lower():sub(1, #pfx) == pfx then s = lib.clean(s:sub(#pfx + 1)) end
+  return s:sub(-1) == "." and s:sub(1, -2) or s
+end
+
+lib.offer("add_prediction", "Record one single-trigger conditional prediction", {
   horizon = lib.enum({ "short_term", "medium_term", "long_term" }),
-  prediction = "string",
+  trigger = "string",
+  if_true = "string",
+  if_not = "string",
+  confidence = lib.enum(tiers),
+  reason = "string",
+  inferred = "boolean",
 }, function(a)
   local list = preds[a.horizon]
   if #list >= 4 then return "Cap reached (4) for " .. a.horizon .. "." end
-  list[#list + 1] = lib.clean(a.prediction)
+  a = lib.clean_fields(a)
+  local why = trim_clause(a.reason, "")
+  if a.inferred and not why:lower():find("structurally inferred", 1, true) then
+    why = why .. ", structurally inferred"
+  end
+  list[#list + 1] = string.format(
+    "If %s, then %s. If not, then %s. (%s - %s)",
+    trim_clause(a.trigger, "if "),
+    trim_clause(a.if_true, "then "),
+    trim_clause(a.if_not, "then "),
+    a.confidence,
+    why
+  )
   return "recorded #" .. #list
 end)
 
@@ -1633,13 +1666,13 @@ var.synthesis = json.decode(models.loop(models.get("strong")))
 
 ### Institutional Verdict
 
-Pick one `prognosis` and state it plainly inside `verdict`:
+Evaluate the items below in order from top to bottom and stop at the **first** item whose **Test** answers YES; set `prognosis` to that slug and state it plainly inside `verdict`:
 
-- `Functional` - Active maintenance, live player, owned power, and living knowledge tradition (required if zero findings survived).
-- `Cargo Cult` - Imitates the forms of a functional institution without the substance; ceremonies persist while understanding is absent.
-- `Abandoned` - Once functional, now pilotless; ceremonies run on autopilot with decay underway.
-- `Terminal` - Active decay, dead knowledge tradition, and no live player able to arrest decline.
-- `Indeterminate` - Insufficient evidence to establish institutional health.
+1. `Terminal` - Active decay with dead knowledge tradition and no live player able to arrest decline. **Test:** Is the core knowledge tradition broken AND no live player holds owned power able to arrest active functional decline?
+2. `Cargo Cult` - Ceremonial imitation without functional substance. **Test:** Do formal ceremonies, reviews, or credentials persist while the core functional output or generating understanding they claim to deliver is absent?
+3. `Abandoned` - Once-functional institution coasting pilotless on autopilot. **Test:** Was the institution once functional, and does it now run on inherited routines or prestige without a live player adapting to novel conditions over the past three years while decay is underway?
+4. `Functional` - Living, self-renewing institution. **Test:** Did zero findings survive, OR do the findings confirm an active live player, predominantly owned power, and a living knowledge tradition renewing core output? (Even when `Functional`, `verdict` must still state any unresolved succession, forced-divestment, or borrowed-power cliff.)
+5. `Indeterminate` - Insufficient public evidence. **Test:** Do the four tests above all answer NO because public evidence is too sparse to establish whether a live player, living tradition, or autopilot decay governs the institution? (State what specific evidence is missing.)
 
 ### Market Verdict
 
