@@ -2450,7 +2450,7 @@ Write in a cool, clinical, institutional-analyst register - plain American Engli
 - **Structural Assessment** - Give each surviving compound dynamic its own level-3 subsection using its exact sentence-case title from Surviving Compound Dynamics (weaving in constituent evidence, contested readings, gap dynamics, and remediation adequacy). Add a level-3 `Domain-specific findings` subsection if domain rules survived outside compounds, and a level-3 `Dark stakeholders` subsection if named or positional dark actors survived (covering what incentive gap they exploit and what lever they hold).
 - **Power Dynamics & Coalitions** - Analyze the sustaining coalitions, key brokers, structural holes, and primary fault lines from Relationship Topology and Relationship Edges without repeating individual actor backgrounds.
 - **Cui Bono** - Synthesize who pays in, who captures disproportionate benefit or procedural rent, who bears dispersed costs, and the structural reason actual beneficiaries diverge from (or align with) the stated Blau-Scott class.
-- **Stakeholder Register** - Present one clean Markdown table covering all registered stakeholders plus surviving dark stakeholders (ordered Major, Minor, then Structural/positional) with columns `| Stakeholder | Tier & Salience | Power Base | Quadrant / Role |`, where Quadrant / Role names the plain-English Mendelow quadrant (or `Positional`) plus a concise one-clause structural lever.
+- **Stakeholder Register** - Present one clean Markdown table covering all registered stakeholders plus surviving dark stakeholders, ordered **Major** (definitive, dominant, or dangerous salience), **Minor** (dependent, dormant, discretionary, or demanding salience), then **Structural** (positional), with columns `| Stakeholder | Tier & Salience | Power Base | Quadrant / Role |`, where Quadrant / Role names the plain-English Mendelow quadrant (or `Positional`) plus a concise one-clause structural lever.
 
 ## Review
 
@@ -2459,12 +2459,14 @@ Audit the drafted assessment in a fresh context against the settled factual reco
 ---
 
 ```lua
--- Load Editorial Rules, Evidence Packet, stakeholders, dark actors, and numbered assessment.
+-- Load Editorial Rules, Evidence Packet, compounds, stakeholders, dark actors, and draft.
 local lib = require("/Lib")
 editorial_rules = prompt.section("/Assessment/Editorial Rules")
 evidence_dossier = store.read("evidence.md")
 stakeholders_text = lib.stakeholders_brief(var.stakeholders)
 assessment_numbered = store.read_numbered("assessment.md", 1, 600)
+compounds_block = #var.compounds > 0
+  and ("Surviving Compound Dynamics:\n" .. json.encode(var.compounds) .. "\n\n") or ""
 dark_block = #(var.dark_actors or {}) > 0
   and ("Dark Stakeholders:\n" .. json.encode(var.dark_actors) .. "\n\n") or ""
 ```
@@ -2473,18 +2475,18 @@ Audit `assessment.md` on **{{ var.entity }}** ({{ var.identity.domain }}) strict
 
 Review Checklist:
 1. **Arithmetic, dates, and qualifiers:** Verify every figure, vote tally, share, and date against the Evidence Packet; preserve scope qualifiers verbatim and keep uncorroborated older facts in past tense.
-2. **Causal & governance accuracy:** Check cost incidence, charter/statutory rules, peer-class baseline fairness, and contested benign readings (`equal` vs `subordinate`) so the assessment neither exaggerates pathology nor erases documented asymmetries.
+2. **Causal & governance accuracy:** Check cost incidence, charter/statutory rules, peer-class baseline fairness, contested benign readings (`equal` vs `subordinate`), exact compound H3 titles and confidences from Surviving Compound Dynamics, and Stakeholder Register tier alignment (**Major** = definitive/dominant/dangerous, **Minor** = dependent/dormant/discretionary/demanding, **Structural** = positional; never demote a definitive/dominant/dangerous actor to Minor based on Mendelow quadrant).
 3. **Citation & term integrity:** Audit every inline `[text](url)` to verify that specific URL actually backs the wrapped words; prefer official/primary URLs over secondary blogs; eliminate duplicate URLs and `>2` links per sentence; strip any internal pipeline IDs (`[E1]`, `[S1]`, `[F1]`, `[D61]`) or raw snake_case enum slugs (`mutual_benefit`, `manage_closely`, `information_flow`).
-4. **Prose hygiene & consistency:** Strip filler tells ("delve", "tapestry", "robust", "nuanced", "multifaceted", "serves as", "leverage", "utilize", "underscores", "notably", "importantly", "in conclusion", "it is worth noting"), eliminate em-dashes and double dashes, split sentences past 45 words, and verify Executive Summary, Cui Bono, Structural Assessment, Stakeholder Register, and Predictions align cleanly.
+4. **Prose hygiene & consistency:** Strip filler tells ("delve", "tapestry", "robust", "nuanced", "multifaceted", "serves as", "leverage" as a verb, "utilize", "underscores", "notably", "importantly", "in conclusion", "it is worth noting"), keep acronym usage consistent (e.g. `ITI` vs `ITIC`), eliminate em-dashes and double dashes, split sentences past 45 words, and verify Executive Summary, Cui Bono, Structural Assessment, Stakeholder Register, and Predictions align cleanly.
 
 {{ editorial_rules }}
 
 Two-Phase Workflow:
-1. **Audit & verify first:** Cross-check `assessment.md` against the Evidence Packet, Surviving Findings, Stakeholders, and Dark Stakeholders. Use `web_search` (up to **4** queries) and `web_fetch` (up to **2** HTML pages, no PDFs) **only** to verify a shaky legal, governance, or factual detail - never to re-research from scratch.
+1. **Audit & verify first:** Cross-check `assessment.md` against the Evidence Packet, Surviving Compound Dynamics, Surviving Findings, Stakeholders, and Dark Stakeholders. Use `web_search` (up to **4** queries) and `web_fetch` (up to **2** HTML pages, no PDFs) **only** to verify a shaky legal, governance, or factual detail - never to re-research from scratch.
 2. **Batch edit cleanly:** Apply all confirmed fixes together in **one batched `edit_assessment` call** obeying **Editorial Rules** - never touch YAML frontmatter or `## Audit Trail`.
 3. **Finish:** Call `finish` once every material defect and lint check is resolved.
 
-Surviving Findings:
+{{ compounds_block }}Surviving Findings:
 {{ var.findings }}
 
 {{ dark_block }}{{ stakeholders_text }}
@@ -2897,10 +2899,29 @@ function M.lint_assessment(text, allowed, orig_front, orig_audit)
       errs[#errs + 1] = "Replace raw snake_case enum '" .. slug .. "' with plain English."
     end
   end
-  local seen, in_pred = {}, false
+  local seen, in_pred, in_reg = {}, false, false
   for ln, line in ipairs(M.split_lines(text)) do
-    if line == "## Predictions" then in_pred = true end
+    if line == "## Stakeholder Register" then in_reg = true end
+    if line == "## Predictions" then in_pred = true; in_reg = false end
     if line == "## Audit Trail" then break end
+    if in_reg and line:sub(1, 1) == "|" then
+      local low = line:lower()
+      if low:match("|%s*minor[^|]*definitive")
+        or low:match("|%s*minor[^|]*dominant")
+        or low:match("|%s*minor[^|]*dangerous") then
+        errs[#errs + 1] = string.format(
+          "L%d: definitive/dominant/dangerous salience must use tier Major, not Minor", ln
+        )
+      elseif low:match("|%s*major[^|]*dependent")
+        or low:match("|%s*major[^|]*dormant")
+        or low:match("|%s*major[^|]*discretionary")
+        or low:match("|%s*major[^|]*demanding") then
+        errs[#errs + 1] = string.format(
+          "L%d: dependent/dormant/discretionary/demanding salience must use tier Minor, not Major",
+          ln
+        )
+      end
+    end
     if line:match("%[[ESFDC]%d+%]") then
       errs[#errs + 1] = string.format("L%d: strip internal pipeline ID like [E1]/[S1]/[F1]", ln)
     end
