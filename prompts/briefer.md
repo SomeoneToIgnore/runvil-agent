@@ -850,7 +850,9 @@ for i, entry in ipairs(tf_out.admitted) do
 end
 
 local findings = json.array()
+local known_urls = json.decode(json.encode(var.known_urls))
 for i, d in ipairs(diags) do
+  if d.source_url then known_urls[#known_urls + 1] = d.source_url end
   local r = outcomes[i]
   if r.status == "survived" then
     findings[#findings + 1] = {
@@ -864,6 +866,9 @@ end
 var.diagnostics = diags
 var.outcomes = outcomes
 var.findings = findings
+var.known_urls = urls.dedup(known_urls, {
+  canonicalize = true, public_only = true, drop_invalid = true,
+})
 jump("../Direction")
 ```
 
@@ -905,7 +910,7 @@ Find **8 to 10** net-new diagnostic candidates via `propose_candidate`, then cal
 - **Search two angles** (up to **8** `web_search` queries and **3** HTML `web_fetch` calls; skip PDFs, Federal Register, and eCFR pages):
   1. **Domain rules (`domain_rule`):** Binding legal, tax, accounting, licensing, regulatory, or architectural rules that impose a **material structural constraint, exposure, or vulnerability** on this subject (not routine license compliance; cite the statute, regulation, license, or standard directly rather than a blog wrapper).
   2. **Academic theory (`theory_prediction`):** Peer-reviewed or canonical papers matched to this subject's `is_institution` flag, `market_structure`, and `operating_mechanism`.
-- **Check every citation live:** Every `cite` (Author, "Title," Venue/Statute, Year) must appear in a search or fetch result from this stage - never from memory. Set `nearest_core_id` to the closest battery test above and state the distinct mechanism in `delta`.
+- **Check every citation live:** Every `cite` (Author, "Title," Venue/Statute, Year) and its `source_url` must come from a search or fetch result in this stage - never from memory. Set `nearest_core_id` to the closest battery test above and state the distinct mechanism in `delta`.
 - **Single-record observability:** Test this specific subject using published single-entity records (filings, Form 990/10-K, OIG/GAO audits, charters, fee schedules, court dockets, or published summary reports - never macro time series, redacted tax schedules, internal factory microdata, or custom regressions over raw repos/trackers). Keep `when`, `confirm_if`, and `falsify_if` to one primary observable condition each, use statutory/charter thresholds rather than invented round-number cutoffs, and do not copy baseline numbers into them.
 - **One mechanism per candidate:** Avoid compound "A and B" tests and put secondary metrics in `how`. Use `gap` only for a structural blind spot the test leaves unmeasured (or `""`).
 
@@ -925,14 +930,19 @@ Subject Profile:
 ```lua
 -- Discover 8-10 citation-verified candidates, gate to <= 5, and evaluate 46..50.
 local lib = require("/Lib")
-lib.offer_web(8, 3)
+local seen_urls = {}
+lib.offer_web(8, 3, seen_urls)
 local candidates = json.array()
 
 lib.offer("propose_candidate", "Propose one verified dynamic diagnostic candidate",
   lib.diagnostic_fields(nil, #var.diagnostics),
   function(a)
     if #candidates >= 12 then return "Pool cap reached (12). Call finish_discovery now." end
-    candidates[#candidates + 1] = lib.clean_fields(a)
+    local checked, err = lib.check_urls({ a.source_url }, seen_urls)
+    if not checked then return err end
+    a = lib.clean_fields(a)
+    a.source_url = checked[1]
+    candidates[#candidates + 1] = a
     return "proposed #" .. #candidates
   end
 )
@@ -1006,13 +1016,21 @@ Candidates:
 ```lua
 -- Admit up to 5 gated winners placed into the 6 canonical clusters.
 local lib = require("/Lib")
+local pool_urls = {}
+for _, c in ipairs(args.candidates or {}) do
+  if c.source_url then pool_urls[c.source_url] = true end
+end
 local admitted = json.array()
 
 lib.offer("admit_diagnostic", "Admit one top-ranked diagnostic with its funnel cluster",
   lib.diagnostic_fields(var.clusters, #var.diagnostics),
   function(a)
     if #admitted >= 5 then return "Cap of 5 dynamic diagnostics reached. Call finish now." end
-    admitted[#admitted + 1] = lib.clean_fields(a)
+    local checked, err = lib.check_urls({ a.source_url }, pool_urls)
+    if not checked then return err end
+    a = lib.clean_fields(a)
+    a.source_url = checked[1]
+    admitted[#admitted + 1] = a
     return "admitted #" .. #admitted
   end
 )
@@ -2043,10 +2061,16 @@ Adversarially audit `brief.md` in a fresh KV-cached context holding both the rev
 ---
 
 ```lua
--- Load Editorial Rules, Evidence Packet, optional orbit actors, and numbered draft brief.
+-- Load Editorial Rules, Evidence Packet, compounds, parallel, orbit actors, and draft brief.
 editorial_rules = prompt.section("/Brief/Editorial Rules")
 evidence_dossier = store.read("evidence.md")
 brief_numbered = store.read_numbered("brief.md", 1, 500)
+compounds_block = #var.compounds > 0
+  and ("Surviving Compound Dynamics:\n" .. json.encode(var.compounds) .. "\n\n")
+  or ""
+parallel_block = (var.synthesis.historical_parallel or "") ~= ""
+  and ("Historical Parallel:\n" .. var.synthesis.historical_parallel .. "\n\n")
+  or ""
 orbit_block = #var.orbit_actors > 0
   and ("Verified Orbit Actors:\n" .. json.encode(var.orbit_actors) .. "\n\n")
   or ""
@@ -2056,19 +2080,19 @@ You are a hostile, senior institutional editor reviewing `brief.md` on **{{ var.
 
 Adversarial Review Checklist:
 1. **Arithmetic, ratios, and qualifiers:** Verify every growth rate, share, multiple, and sum against the Evidence Packet; preserve restatement and scope qualifiers verbatim.
-2. **Causal, economic, and legal accuracy:** Check cost incidence (pass-through fees paid by clients vs. subject's own gross margins), rival symmetry (whether upstream shifts hit named rivals too), statutory, tax, or antitrust mechanics (whether the cited legal rule or exit path is the actual binding constraint, such as foundation excess-holdings law or horizontal merger limits), and non-sequiturs (such as an ownership transition forcing unrelated HR titles).
-3. **Citation & term integrity:** Audit every inline `[text](url)` against the Evidence Packet to verify that specific URL actually backs the wrapped words (not a sibling fact from a multi-URL bullet; unlink or move mismatched URLs). Prefer primary or major-press URLs over secondary or competitor blogs, link newly verified primary statutes or records inline, eliminate duplicate URLs and >2 links per sentence, fix clipped legal suffixes or abbreviations, and introduce every acronym or product name before referencing it in later sections or predictions.
-4. **Section fit & internal consistency:** Resolve contradictions across Verdict, Executive Summary, body sections, and Predictions (including any killed margin or governance claim that leaked back in); do not label normal skill-tier pay spreads as "opacity" and do not park routine corporate real-estate leases inside External Exposure.
+2. **Causal, economic, legal, and historical accuracy:** Check cost incidence (pass-through fees paid by clients vs. subject's own gross margins), rival symmetry (whether upstream shifts hit named rivals too), statutory, tax, or antitrust mechanics (whether the cited legal rule or exit path is the actual binding constraint, such as foundation excess-holdings law or horizontal merger limits), historical parallels (verify dates, actors, and mechanism via `web_search` if unbacked by the Evidence Packet, rewriting or replacing any inaccurate parallel), and non-sequiturs (such as an ownership transition forcing unrelated HR titles).
+3. **Citation & term integrity:** Audit every inline `[text](url)` against the Evidence Packet to verify that specific URL was actually observed and backs the wrapped words (not an invented URL or a sibling fact from a multi-URL bullet; unlink, replace, or live-verify mismatched URLs). Prefer primary or major-press URLs over secondary or competitor blogs, link newly verified primary statutes or records inline, eliminate duplicate URLs and >2 links per sentence, fix clipped legal suffixes or abbreviations, and introduce every acronym or product name before referencing it in later sections or predictions.
+4. **Section fit & internal consistency:** Verify surviving compound H3 titles match Surviving Compound Dynamics verbatim, and resolve contradictions across Verdict, Executive Summary, body sections, and Predictions (including any killed margin or governance claim that leaked back in); do not label normal skill-tier pay spreads as "opacity" and do not park routine corporate real-estate leases inside External Exposure.
 5. **Balance & temporal discipline:** Check for one-sided framing (either overstated decline or scrubbed-out competitive or volume headwinds visible in the dossier, such as plateaued seat/user volume or emerging external rivals) and keep uncorroborated facts older than 3 years in past tense.
 
 {{ editorial_rules }}
 
 Two-Phase Workflow:
-1. **Audit & verify first:** Cross-check `brief.md` against the Evidence Packet, Surviving Findings, and Verified Orbit Actors. Use `web_search` (up to **4** queries) and `web_fetch` (up to **2** HTML pages, no PDFs) **only** to verify specific legal, tax, antitrust, or competitive mechanics that look shaky or incomplete - never to re-research from scratch.
-2. **Batch edit cleanly:** Apply all confirmed fixes together in **one batched `edit_brief` call** obeying **Editorial Rules** - split added caveats into short sentences or clean paragraphs (never stuff 45+ word sentences), preserve `If ..., then .... If not, then ....` prediction syntax, link newly verified primary statutes/records inline, fix any mismatched inline URLs, and never touch YAML frontmatter or `## Audit Trail`.
+1. **Audit & verify first:** Cross-check `brief.md` against the Evidence Packet, Surviving Compound Dynamics, Historical Parallel, Surviving Findings, and Verified Orbit Actors. Use `web_search` (up to **4** queries) and `web_fetch` (up to **2** HTML pages, no PDFs) **only** to verify the historical parallel or specific legal, tax, antitrust, or competitive mechanics that look shaky or incomplete - never to re-research from scratch.
+2. **Batch edit cleanly:** Apply all confirmed fixes together in **one batched `edit_brief` call** obeying **Editorial Rules** - split added caveats into short sentences or clean paragraphs (never stuff 45+ word sentences), preserve `If ..., then .... If not, then ....` prediction syntax, link newly verified primary statutes/records inline, fix any unverified or mismatched inline URLs, and never touch YAML frontmatter or `## Audit Trail`.
 3. **Finish:** Call `finish` once every material defect and lint check is resolved.
 
-Surviving Findings:
+{{ compounds_block }}{{ parallel_block }}Surviving Findings:
 {{ var.findings }}
 
 {{ orbit_block }}{{ evidence_dossier }}
@@ -2087,10 +2111,6 @@ local lib = require("/Lib")
 local orig = store.read("brief.md")
 local orig_front, orig_audit = lib.brief_bounds(orig)
 local known = lib.url_set(var.known_urls)
-for _, u in ipairs(lib.extract_link_urls(orig)) do
-  local c = urls.canonical(u)
-  if c and urls.is_public_web(c) then known[c] = true end
-end
 
 lib.offer_web(4, 2, known)
 lib.offer_brief_editor(known, orig_front, orig_audit)
@@ -2223,6 +2243,7 @@ function M.diagnostic_fields(clusters, base_count)
     kind = M.enum({ "domain_rule", "theory_prediction" }),
     cluster = clusters and M.enum(clusters) or nil,
     cite = "string",
+    source_url = "string",
     nearest_core_id = M.int(1, base_count),
     delta = "string",
     when = "string",
@@ -2456,10 +2477,65 @@ function M.render_audit(v)
   }, "\n")
 end
 
+local function next_link_url(s, start_pos)
+  local k = s:find("](", start_pos, true)
+  if not k then return nil end
+  local i = k + 2
+  if s:sub(i, i) == "<" then
+    local close = s:find(">)", i + 1, true)
+    if not close then return next_link_url(s, i) end
+    local u = s:sub(i + 1, close - 1)
+    if u:match("^https?://") then return u, close + 2, k end
+    return next_link_url(s, close + 2)
+  end
+  if not s:sub(i):match("^https?://") then return next_link_url(s, i) end
+  local depth, j, len = 0, i, #s
+  while j <= len do
+    local ch = s:sub(j, j)
+    if ch == "(" then
+      depth = depth + 1
+    elseif ch == ")" then
+      if depth == 0 then return s:sub(i, j - 1), j + 1, k end
+      depth = depth - 1
+    elseif ch:match("%s") then
+      break
+    end
+    j = j + 1
+  end
+  return next_link_url(s, i)
+end
+
+local function strip_links_for_wc(s)
+  local out, pos = {}, 1
+  while true do
+    local u, after, close_brk = next_link_url(s, pos)
+    if not u then
+      out[#out + 1] = s:sub(pos)
+      break
+    end
+    local open_brk = close_brk - 1
+    while open_brk >= pos and s:sub(open_brk, open_brk) ~= "[" do
+      open_brk = open_brk - 1
+    end
+    if open_brk >= pos then
+      out[#out + 1] = s:sub(pos, open_brk - 1)
+      out[#out + 1] = s:sub(open_brk + 1, close_brk - 1)
+    else
+      out[#out + 1] = s:sub(pos, close_brk - 1)
+    end
+    pos = after
+  end
+  return table.concat(out)
+end
+
 function M.extract_link_urls(text)
-  local out = json.array()
-  for u in (text or ""):gmatch("%]%((https?://[^%s%)]+)%)") do
+  local out, pos = json.array(), 1
+  local s = text or ""
+  while true do
+    local u, after = next_link_url(s, pos)
+    if not u then break end
     out[#out + 1] = u
+    pos = after
   end
   return out
 end
@@ -2499,8 +2575,8 @@ function M.lint_brief(text, allowed, orig_front, orig_audit)
       if line == "## Audit Trail" then break end
       local pos = 1
       while true do
-        local s, e, u = line:find("%]%((https?://[^%s%)]+)%)", pos)
-        if not s then break end
+        local u, after = next_link_url(line, pos)
+        if not u then break end
         local canon = urls.canonical(u)
         if not canon or not urls.is_public_web(canon) or not allowed[canon] then
           errs[#errs + 1] = string.format("L%d: unverified URL %s", ln, u)
@@ -2511,18 +2587,17 @@ function M.lint_brief(text, allowed, orig_front, orig_audit)
         else
           seen[canon] = ln
         end
-        pos = e + 1
+        pos = after
       end
       local is_prose = #line > 0 and not line:match("^[#|%-]")
         and not line:match("^%*%*Verdict:")
       for sent in (line .. " "):gmatch("(.-)[%.!?]%s+") do
-        local cnt = 0
-        for _ in sent:gmatch("%]%(https?://[^%s%)]+%)") do cnt = cnt + 1 end
+        local cnt = #M.extract_link_urls(sent)
         if cnt > 2 then
           errs[#errs + 1] = string.format("L%d: sentence has %d links (max 2)", ln, cnt)
         end
         if is_prose and not in_pred then
-          local plain = sent:gsub("%[([^%]]+)%]%(https?://[^%s%)]+%)", "%1")
+          local plain = strip_links_for_wc(sent)
           local wc = 0
           for _ in plain:gmatch("%S+") do wc = wc + 1 end
           if wc > 45 then
