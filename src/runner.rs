@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,8 +10,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use harness_client::{
-    ALL_PROVIDERS, DEFAULT_BRAVE_BASE_URL, DirectBroker, DirectClient, GatewayBroker, RateLimit,
-    TokioTimer, WebSearchResource, provide_web_search, resolve_model_slug,
+    ALL_PROVIDERS, DEFAULT_BRAVE_BASE_URL, DirectBroker, DirectClient, RateLimit, TokioTimer,
+    WebSearchResource, provide_web_search, resolve_model_slug,
 };
 use runvil::effect::Round;
 use runvil::harness::{
@@ -105,7 +106,10 @@ struct ResolvedGateway {
     api_key: Option<SecretString>,
 }
 
-struct KeylessGatewayBroker(GatewayClient);
+const MODEL_RECEIVE_TIMEOUT: Duration = Duration::from_secs(300);
+const MODEL_MAX_RESPONSE_BYTES: NonZeroU64 = NonZeroU64::new(16 * 1024 * 1024).unwrap();
+
+struct ConfiguredGatewayBroker(GatewayClient);
 
 struct LoadedPluginInfo {
     name: String,
@@ -796,12 +800,12 @@ async fn resolve_broker(
     }
     let _ = web_search_cell.set(search_resource);
     let url = resolved.endpoint.url().to_owned();
-    let broker: Arc<dyn InferenceBroker> = match &resolved.api_key {
-        Some(key) => Arc::new(GatewayBroker::new(resolved.endpoint.clone(), key.clone())),
-        None => Arc::new(KeylessGatewayBroker(GatewayClient::keyless(
-            resolved.endpoint.clone(),
-        ))),
-    };
+    let client = match &resolved.api_key {
+        Some(key) => GatewayClient::new(resolved.endpoint.clone(), key.clone()),
+        None => GatewayClient::keyless(resolved.endpoint.clone()),
+    }
+    .with_request_limits(MODEL_RECEIVE_TIMEOUT, MODEL_MAX_RESPONSE_BYTES);
+    let broker: Arc<dyn InferenceBroker> = Arc::new(ConfiguredGatewayBroker(client));
     Ok(BrokerResolution {
         broker,
         selected_model,
@@ -871,7 +875,7 @@ fn error_context<'a>(
     }
 }
 
-impl InferenceBroker for KeylessGatewayBroker {
+impl InferenceBroker for ConfiguredGatewayBroker {
     fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
         runvil_client::InferenceBroker::models(&self.0)
     }
@@ -922,7 +926,9 @@ fn resolve_direct_provider(
             format!("Set `{}` to a non-empty API key.", spec.key_env),
         )
     })?;
-    DirectClient::new(spec, upstream, secret).map_err(|error| {
+    DirectClient::new(spec, upstream, secret)
+        .map(|client| client.with_request_limits(MODEL_RECEIVE_TIMEOUT, MODEL_MAX_RESPONSE_BYTES))
+        .map_err(|error| {
         Diagnostic::new(
             EXIT_GATEWAY,
             "provider.config",
@@ -1177,6 +1183,7 @@ fn build_host(
             .with_plugin(runvil_plugin_sdk::entry::<std_plugin::Std>)
             .with_plugin(runvil_plugin_sdk::entry::<web_plugin::Web>)
             .with_plugin(runvil_plugin_sdk::entry::<urls_plugin::Urls>)
+            .with_plugin(runvil_plugin_sdk::entry::<lexical_plugin::Lexical>)
             .with_plugin(runvil_plugin_sdk::entry::<bashkit_plugin::Bashkit>);
     }
     if let Some(session) = session.cloned() {
@@ -1570,7 +1577,7 @@ mod tests {
             RunOutcome::CheckPassed {
                 prompt_name: String::from("diligence.md"),
                 included_prompts: 0,
-                plugins_loaded: 4,
+                plugins_loaded: 5,
                 warnings: Vec::new(),
             }
         );
@@ -1656,7 +1663,7 @@ mod tests {
         let prompt = dir.join("main.md");
         fs::write(
             &prompt,
-            "---\nname: main\ndescription: Uses plugins\nrunvil: 0\nuses: [std, urls, bash]\n---\n\n## Run\n\n```lua\nlocal parsed = urls.parse('https://abc.xyz/investor')\nlocal text = tools.call('std/read', { path = '/note.txt' })\nlocal sh = tools.call('bash/shell', { command = 'printf super-secret-key-xyz' })\nreturn parsed.host .. '|' .. text .. '|' .. (sh:find('super-secret', 1, true) and 'ok' or 'no')\n```\n",
+            "---\nname: main\ndescription: Uses plugins\nrunvil: 0\nuses: [std, urls, lexical, bash]\n---\n\n## Run\n\n```lua\nlocal parsed = urls.parse('https://abc.xyz/investor')\nassert(lexical.normalize('  a\u{2014}b  ') == 'a - b')\nlocal text = tools.call('std/read', { path = '/note.txt' })\nlocal sh = tools.call('bash/shell', { command = 'printf super-secret-key-xyz' })\nreturn parsed.host .. '|' .. text .. '|' .. (sh:find('super-secret', 1, true) and 'ok' or 'no')\n```\n",
         )
         .unwrap();
 

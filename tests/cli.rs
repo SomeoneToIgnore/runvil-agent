@@ -99,7 +99,7 @@ fn check_and_run_multi_file_includes_and_missing_include_diagnostic() {
     assert_eq!(String::from_utf8(ok_check.stdout).unwrap(), "");
     assert_eq!(
         String::from_utf8(ok_check.stderr).unwrap().trim(),
-        "ok: main.md (1 included prompt, 4 plugins loaded)"
+        "ok: main.md (1 included prompt, 5 plugins loaded)"
     );
 
     let ok_run = bin()
@@ -1217,6 +1217,69 @@ fn offline_prompt_uses_urls_canonical_and_dedup() {
         stdout,
         "https://example.com/,https://example.com/docs?id=1,http://example.com:8080/docs?id=1|https://example.com/#a,https://example.com/#b|https://example.com/\n"
     );
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn offline_prompt_uses_lexical_prelude() {
+    let dir = temp_dir("lexical-prelude");
+    let prompt = dir.join("lexical_ops.md");
+
+    fs::write(
+        &prompt,
+        concat!(
+            "---\n",
+            "name: lexical_ops\n",
+            "description: Exercise runvil/lexical prelude in offline mode\n",
+            "runvil: 0\n",
+            "uses: [lexical]\n",
+            "---\n\n",
+            "## Run\n\n",
+            "```lua\n",
+            "local norm = lexical.normalize('  René\u{2014}2026  ', { ascii_fold = true })\n",
+            "assert(norm == 'Rene - 2026', norm)\n",
+            "local fh = lexical.fuzzy_match('René F. Rivera', { 'Harry Bott', 'René Ferdinand Rivera Morell' }, { threshold = 0.7 })\n",
+            "assert(#fh == 1 and fh[1].index == 2)\n",
+            "local chunks = lexical.chunk('First sentence here. Second sentence here.\\n\\nThird paragraph.', { max_chars = 45 })\n",
+            "assert(#chunks == 2)\n",
+            "local bm = lexical.bm25('990-PF Louis Tatta', {\n",
+            "  'IRS Form 990-PF reports revenue.',\n",
+            "  'IRS Form 990-PF reports Louis Tatta compensation.',\n",
+            "})\n",
+            "assert(bm[1].index == 2)\n",
+            "local ex = lexical.excerpt('Apache compiler', {\n",
+            "  'EDG builds compiler front ends.',\n",
+            "  'Unrelated lunch menu.',\n",
+            "  'EDG released its compiler under Apache 2.0.',\n",
+            "}, { max_chars = 200 })\n",
+            "assert(ex:find('...', 1, true) ~= nil and ex:find('lunch', 1, true) == nil)\n",
+            "local docs = {\n",
+            "  'The C++ Alliance (EIN 82-2439331) files Form 990-PF as a private operating foundation.',\n",
+            "  'Edison Design Group released its compiler under Apache 2.0 on September 30, 2026.',\n",
+            "  'IRS Form 990-PF for EIN 82-2439331 lists The C++ Alliance as a private operating foundation.',\n",
+            "}\n",
+            "local pairs_found = lexical.similar_pairs(docs, { threshold = 0.25 })\n",
+            "assert(#pairs_found == 1 and pairs_found[1].i == 1 and pairs_found[1].j == 3)\n",
+            "local clusters = lexical.cluster(docs, { threshold = 0.25 })\n",
+            "return norm .. '|' .. json.encode(clusters)\n",
+            "```\n",
+        ),
+    )
+    .unwrap();
+
+    let out = bin()
+        .arg(&prompt)
+        .arg("--offline")
+        .arg("--no-user-plugins")
+        .arg("--no-system-plugins")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(stdout, "Rene - 2026|[[1,3]]\n");
 
     fs::remove_dir_all(dir).unwrap();
 }

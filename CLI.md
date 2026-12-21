@@ -115,7 +115,7 @@ Direct cloud providers synthesize a single-model catalog entry (`context = 200,0
 
 ### Plugins & Web Search
 
-Built-in linked packs enabled by default: `runvil/std`, `runvil/web`, `runvil/urls`, `runvil/bash`. `web/search` runs either directly against Brave Search when `BRAVE_API_KEY` or `--brave-key` is set in direct provider mode (paced at `1.0` req/s by default, configurable via `--search-rps` / `RUNVIL_SEARCH_RPS`) or through a Runvil Gateway (keyed or keyless loopback; unpaced unless `--search-rps` / `RUNVIL_SEARCH_RPS` is set). `--offline` disables `web/search`.
+Built-in linked packs enabled by default: `runvil/std`, `runvil/web`, `runvil/urls`, `runvil/lexical`, `runvil/bash`. `web/search` runs either directly against Brave Search when `BRAVE_API_KEY` or `--brave-key` is set in direct provider mode (paced at `1.0` req/s by default, configurable via `--search-rps` / `RUNVIL_SEARCH_RPS`) or through a Runvil Gateway (keyed or keyless loopback; unpaced unless `--search-rps` / `RUNVIL_SEARCH_RPS` is set). `--offline` disables `web/search`.
 
 | Flag | Meaning |
 |---|---|

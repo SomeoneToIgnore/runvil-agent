@@ -6,7 +6,7 @@ Standalone CLI Host for running, checking, recording, replaying, and debugging [
 
 - Runs Markdown + Lua 5.5 Runvil prompts directly from the command line, with static offline validation (`--check`).
 - Routes model inference to `--offline`, direct cloud providers (`--model <provider>/<model>` with standard API key env vars), an explicit Runvil Gateway (`--gateway-url`), or a local Gateway (`~/.runvil/run/gateway.json`).
-- Ships four built-in Packs (`runvil/std`, `runvil/web`, `runvil/urls`, `runvil/bash`) and discovers external C-ABI plugins.
+- Ships five built-in Packs (`runvil/std`, `runvil/web`, `runvil/urls`, `runvil/lexical`, `runvil/bash`) and discovers external C-ABI plugins.
 - Supports direct Brave Search (`BRAVE_API_KEY` / `--brave-key`) or Gateway-backed `web/search` with configurable rate limiting (`--search-rps`).
 - Records every model round, tool call, timer, `store`, and VFS side effect in a local SQLite journal (`.runvil/journal.db`), enabling section/effect breakpoints, time-travel inspection (`runs`, `inspect`), store dumps (`--dump-store`), and zero-re-execution prefix replay (`replay`, `step`, `continue`).
 - Streams secret-redacted JSONL traces (`--trace`) and structured JSON diagnostics (`--error-format json`).
