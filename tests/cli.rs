@@ -1291,15 +1291,13 @@ impl MockBraveServer {
     }
 }
 
-fn handle_mock_brave_http(mut stream: TcpStream, last: &Mutex<(String, String)>) {
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
-        let Ok(n) = stream.read(&mut chunk) else {
-            return;
-        };
+        let n = stream.read(&mut chunk).ok()?;
         if n == 0 {
-            return;
+            return None;
         }
         buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -1308,6 +1306,31 @@ fn handle_mock_brave_http(mut stream: TcpStream, last: &Mutex<(String, String)>)
     };
 
     let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let content_length = header_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+
+    while buf.len() < header_end + content_length {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body_end = buf.len().min(header_end + content_length);
+    Some((header_str, buf[header_end..body_end].to_vec()))
+}
+
+fn handle_mock_brave_http(mut stream: TcpStream, last: &Mutex<(String, String)>) {
+    let Some((header_str, _)) = read_http_request(&mut stream) else {
+        return;
+    };
     let first_line = header_str.lines().next().unwrap_or("");
     let path = first_line
         .split_whitespace()
@@ -1417,45 +1440,10 @@ impl MockGateway {
 }
 
 fn handle_mock_http(mut stream: TcpStream, chats: &AtomicUsize, searches: &AtomicUsize) {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let header_end = loop {
-        let Ok(n) = stream.read(&mut chunk) else {
-            return;
-        };
-        if n == 0 {
-            return;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
+    let Some((header_str, body)) = read_http_request(&mut stream) else {
+        return;
     };
-
-    let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
     let first_line = header_str.lines().next().unwrap_or("");
-    let content_length = header_str
-        .lines()
-        .find_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            if k.eq_ignore_ascii_case("content-length") {
-                v.trim().parse::<usize>().ok()
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0);
-
-    while buf.len() < header_end + content_length {
-        let Ok(n) = stream.read(&mut chunk) else {
-            return;
-        };
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    let body = &buf[header_end..buf.len().min(header_end + content_length)];
 
     if first_line.starts_with("GET /v1/models") {
         let json_body = json!({
@@ -1481,7 +1469,7 @@ fn handle_mock_http(mut stream: TcpStream, chats: &AtomicUsize, searches: &Atomi
 
     if first_line.starts_with("POST /v1/tools/web_search") {
         searches.fetch_add(1, Ordering::SeqCst);
-        let req_json = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+        let req_json = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
         let query = req_json["query"].as_str().unwrap_or("unknown");
         let json_body = json!({
             "query": query,
@@ -1503,7 +1491,7 @@ fn handle_mock_http(mut stream: TcpStream, chats: &AtomicUsize, searches: &Atomi
 
     if first_line.starts_with("POST /v1/chat/completions") {
         let call_num = chats.fetch_add(1, Ordering::SeqCst) + 1;
-        let req_json = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+        let req_json = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
         let last_msg = req_json["messages"].as_array().and_then(|msgs| msgs.last());
         let last_role = last_msg.and_then(|m| m["role"].as_str()).unwrap_or("");
         let last_text = last_msg.and_then(|m| m["content"].as_str()).unwrap_or("");

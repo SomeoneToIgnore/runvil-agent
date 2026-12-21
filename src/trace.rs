@@ -40,6 +40,39 @@ enum TraceSink {
     File(File),
 }
 
+struct EntryMeta<'a> {
+    timestamp: Timestamp,
+    run_id: Option<i64>,
+    kind: &'a str,
+    task: Option<&'a str>,
+    task_seq: Option<u32>,
+    effect: Option<u64>,
+}
+
+impl<'a> EntryMeta<'a> {
+    fn host(timestamp: Timestamp, run_id: Option<i64>, kind: &'a str) -> Self {
+        Self {
+            timestamp,
+            run_id,
+            kind,
+            task: None,
+            task_seq: None,
+            effect: None,
+        }
+    }
+
+    fn record(timestamp: Timestamp, run: RunId, kind: &'a str, record: &'a Record) -> Self {
+        Self {
+            timestamp,
+            run_id: Some(run.get()),
+            kind,
+            task: Some(&record.task_id),
+            task_seq: Some(record.task_seq),
+            effect: record.effect_id,
+        }
+    }
+}
+
 struct TraceState {
     sink: TraceSink,
     seq: u64,
@@ -164,14 +197,18 @@ impl TraceRecorder {
         let _ = write_entry(
             &mut state,
             &self.redactor,
-            TokioTimer.now(),
-            run_id,
-            "run_end",
-            None,
-            None,
-            None,
+            EntryMeta::host(TokioTimer.now(), run_id, "run_end"),
             payload,
         );
+    }
+
+    fn run_start_payload(&self) -> Value {
+        json!({
+            "prompt": self.header.prompt,
+            "gateway_url": self.header.gateway_url,
+            "offline": self.header.offline,
+            "plugins": self.header.plugins,
+        })
     }
 
     fn write_host_event(&self, kind: &str, payload: Value) -> io::Result<()> {
@@ -180,12 +217,7 @@ impl TraceRecorder {
         write_entry(
             &mut state,
             &self.redactor,
-            TokioTimer.now(),
-            run_id,
-            kind,
-            None,
-            None,
-            None,
+            EntryMeta::host(TokioTimer.now(), run_id, kind),
             payload,
         )
     }
@@ -204,42 +236,27 @@ impl RunRecorder for TraceRecorder {
             state.active_run_id = Some(id);
             state.ended = false;
 
-            let payload = json!({
-                "prompt": self.header.prompt,
-                "gateway_url": self.header.gateway_url,
-                "offline": self.header.offline,
-                "plugins": self.header.plugins,
-            });
             write_entry(
                 &mut state,
                 &self.redactor,
-                meta.started_at,
-                Some(id.get()),
-                "run_start",
-                None,
-                None,
-                None,
-                payload,
+                EntryMeta::host(meta.started_at, Some(id.get()), "run_start"),
+                self.run_start_payload(),
             )
             .map_err(make_recorder_error)?;
             Ok(id)
         })
     }
 
-    fn append(&self, run: RunId, record: Record) -> BoxFuture<'_, Result<(), Error>> {
+    fn append(&self, run: RunId, mut record: Record) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
             let kind = classify_record_kind(&record);
+            let payload = std::mem::take(&mut record.payload);
             let mut state = self.lock();
             write_entry(
                 &mut state,
                 &self.redactor,
-                TokioTimer.now(),
-                Some(run.get()),
-                kind,
-                Some(&record.task_id),
-                Some(record.task_seq),
-                record.effect_id,
-                record.payload,
+                EntryMeta::record(TokioTimer.now(), run, kind, &record),
+                payload,
             )
             .map_err(make_recorder_error)
         })
@@ -248,22 +265,18 @@ impl RunRecorder for TraceRecorder {
     fn append_event<'a>(
         &'a self,
         run: RunId,
-        record: Record,
+        mut record: Record,
         event: &'a Event,
     ) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             let kind = classify_event_kind(event);
+            let payload = std::mem::take(&mut record.payload);
             let mut state = self.lock();
             write_entry(
                 &mut state,
                 &self.redactor,
-                TokioTimer.now(),
-                Some(run.get()),
-                kind,
-                Some(&record.task_id),
-                Some(record.task_seq),
-                record.effect_id,
-                record.payload,
+                EntryMeta::record(TokioTimer.now(), run, kind, &record),
+                payload,
             )
             .map_err(make_recorder_error)
         })
@@ -281,12 +294,7 @@ impl RunRecorder for TraceRecorder {
             write_entry(
                 &mut state,
                 &self.redactor,
-                TokioTimer.now(),
-                Some(run.get()),
-                "stop_note",
-                None,
-                None,
-                None,
+                EntryMeta::host(TokioTimer.now(), Some(run.get()), "stop_note"),
                 payload,
             )
             .map_err(make_recorder_error)
@@ -301,32 +309,11 @@ impl RunRecorder for TraceRecorder {
         Box::pin(async move {
             let mut state = self.lock();
             state.ended = true;
-            let payload = match result {
-                Ok(output) => json!({
-                    "status": "succeeded",
-                    "output_bytes": output.len(),
-                }),
-                Err(error) if error.is_canceled() => json!({
-                    "status": "canceled",
-                    "code": error.code.tag(),
-                    "message": error.message,
-                }),
-                Err(error) => json!({
-                    "status": "failed",
-                    "code": error.code.tag(),
-                    "message": error.message,
-                }),
-            };
             write_entry(
                 &mut state,
                 &self.redactor,
-                TokioTimer.now(),
-                Some(run.get()),
-                "run_end",
-                None,
-                None,
-                None,
-                payload,
+                EntryMeta::host(TokioTimer.now(), Some(run.get()), "run_end"),
+                run_end_payload(&result),
             )
             .map_err(make_recorder_error)
         })
@@ -338,22 +325,11 @@ impl RecordObserver for TraceRecorder {
         let mut state = self.lock();
         state.active_run_id = Some(run);
         state.ended = false;
-        let payload = json!({
-            "prompt": self.header.prompt,
-            "gateway_url": self.header.gateway_url,
-            "offline": self.header.offline,
-            "plugins": self.header.plugins,
-        });
         let _ = write_entry(
             &mut state,
             &self.redactor,
-            meta.started_at,
-            Some(run.get()),
-            "run_start",
-            None,
-            None,
-            None,
-            payload,
+            EntryMeta::host(meta.started_at, Some(run.get()), "run_start"),
+            self.run_start_payload(),
         );
     }
 
@@ -381,12 +357,7 @@ impl RecordObserver for TraceRecorder {
         let _ = write_entry(
             &mut state,
             &self.redactor,
-            TokioTimer.now(),
-            Some(run.get()),
-            kind,
-            Some(&record.task_id),
-            Some(record.task_seq),
-            record.effect_id,
+            EntryMeta::record(TokioTimer.now(), run, kind, record),
             payload,
         );
     }
@@ -394,32 +365,11 @@ impl RecordObserver for TraceRecorder {
     fn on_run_end(&self, run: RunId, result: &Result<String, Error>) {
         let mut state = self.lock();
         state.ended = true;
-        let payload = match result {
-            Ok(output) => json!({
-                "status": "succeeded",
-                "output_bytes": output.len(),
-            }),
-            Err(error) if error.is_canceled() => json!({
-                "status": "canceled",
-                "code": error.code.tag(),
-                "message": error.message,
-            }),
-            Err(error) => json!({
-                "status": "failed",
-                "code": error.code.tag(),
-                "message": error.message,
-            }),
-        };
         let _ = write_entry(
             &mut state,
             &self.redactor,
-            TokioTimer.now(),
-            Some(run.get()),
-            "run_end",
-            None,
-            None,
-            None,
-            payload,
+            EntryMeta::host(TokioTimer.now(), Some(run.get()), "run_end"),
+            run_end_payload(result),
         );
     }
 }
@@ -489,34 +439,50 @@ fn classify_event_kind(event: &Event) -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn run_end_payload(result: &Result<String, Error>) -> Value {
+    match result {
+        Ok(output) => json!({
+            "status": "succeeded",
+            "output_bytes": output.len(),
+        }),
+        Err(error) if error.is_canceled() => json!({
+            "status": "canceled",
+            "code": error.code.tag(),
+            "message": error.message,
+        }),
+        Err(error) => json!({
+            "status": "failed",
+            "code": error.code.tag(),
+            "message": error.message,
+        }),
+    }
+}
+
 fn write_entry(
     state: &mut TraceState,
     redactor: &Redactor,
-    timestamp: Timestamp,
-    run_id: Option<i64>,
-    kind: &str,
-    task: Option<&str>,
-    task_seq: Option<u32>,
-    effect: Option<u64>,
+    meta: EntryMeta<'_>,
     payload: Value,
 ) -> io::Result<()> {
     state.seq += 1;
     let mut entry = Map::new();
     entry.insert(String::from("seq"), Value::from(state.seq));
-    entry.insert(String::from("ts"), Value::String(timestamp.to_rfc3339()));
+    entry.insert(
+        String::from("ts"),
+        Value::String(meta.timestamp.to_rfc3339()),
+    );
     entry.insert(
         String::from("run_id"),
-        run_id.map_or(Value::Null, Value::from),
+        meta.run_id.map_or(Value::Null, Value::from),
     );
-    entry.insert(String::from("kind"), Value::String(String::from(kind)));
-    if let Some(task) = task {
+    entry.insert(String::from("kind"), Value::String(String::from(meta.kind)));
+    if let Some(task) = meta.task {
         entry.insert(String::from("task"), Value::String(task.to_owned()));
     }
-    if let Some(task_seq) = task_seq {
+    if let Some(task_seq) = meta.task_seq {
         entry.insert(String::from("task_seq"), Value::from(task_seq));
     }
-    if let Some(effect) = effect {
+    if let Some(effect) = meta.effect {
         entry.insert(String::from("effect"), Value::from(effect));
     }
     entry.insert(String::from("payload"), payload);

@@ -28,7 +28,7 @@ use runvil_journal::{
 use serde_json::Value;
 
 use crate::args;
-use crate::cli::{InputArg, PluginArg, StopArg, TraceTarget};
+use crate::cli::{CommonRunArgs, InputArg, SearchRpsError, StopArg, validate_search_rps};
 use crate::diagnostics::{
     Diagnostic, EXIT_CANCELED, EXIT_GATEWAY, EXIT_PLUGIN, EXIT_RUNTIME, EXIT_USAGE_OR_CHECK,
     ErrorContext, ErrorStage,
@@ -57,27 +57,8 @@ pub struct ReplaySource {
 
 pub struct RunConfig {
     pub prompt: PathBuf,
-    pub input: Option<InputArg>,
-    pub output: Option<PathBuf>,
-    pub include_dirs: Vec<PathBuf>,
-    pub plugins: Vec<PluginArg>,
-    pub no_user_plugins: bool,
-    pub no_system_plugins: bool,
-    pub no_default_plugins: bool,
     pub check: bool,
-    pub offline: bool,
-    pub trace: Option<TraceTarget>,
-    pub workdir: Option<PathBuf>,
-    pub gateway_url: Option<String>,
-    pub gateway_key: Option<String>,
-    pub brave_key: Option<String>,
-    pub search_rps: Option<f64>,
-    pub model: Option<String>,
-    pub timeout_secs: Option<u64>,
-    pub journal: Option<PathBuf>,
-    pub stop: Option<StopArg>,
-    pub task_id: Option<String>,
-    pub dump_store: Option<PathBuf>,
+    pub common: CommonRunArgs,
     pub replay: Option<ReplaySource>,
 }
 
@@ -131,38 +112,70 @@ struct LoadedPluginInfo {
     source: PluginSource,
 }
 
-pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
-    let mut redactor = initial_redactor(config.gateway_key.as_deref(), config.brave_key.as_deref());
-    let search_rps = resolve_search_rps(config.search_rps).map_err(|diagnostic| RunFailure {
-        diagnostic,
-        redactor: redactor.clone(),
-    })?;
+pub fn resolve_journal_path(explicit: Option<&PathBuf>) -> PathBuf {
+    explicit_journal_path(explicit).unwrap_or_else(|| PathBuf::from(DEFAULT_JOURNAL_PATH))
+}
 
-    let discovery = AgentPromptFinder::discover(&config.prompt, &config.include_dirs).map_err(
-        |diagnostic| RunFailure {
+fn explicit_journal_path(explicit: Option<&PathBuf>) -> Option<PathBuf> {
+    explicit
+        .cloned()
+        .or_else(|| non_empty_env("RUNVIL_JOURNAL").map(PathBuf::from))
+}
+
+struct OpenedJournal {
+    journal: Journal,
+    session: Session,
+    resolved_args: String,
+    warnings: Vec<String>,
+}
+
+struct BrokerResolution {
+    broker: Arc<dyn InferenceBroker>,
+    selected_model: Option<ModelId>,
+    gateway_url: Option<String>,
+}
+
+struct HostRunContext {
+    config: RunConfig,
+    discovery: PromptDiscovery,
+    step_tiers: Vec<Option<PluginTier>>,
+    searched_plugin_dirs: Vec<PathBuf>,
+    warnings: Vec<String>,
+    raw_model: Option<String>,
+    search_rps: Option<f64>,
+    journal_handle: Option<Journal>,
+    journal_session: Option<Session>,
+    pre_resolved_args: Option<String>,
+    web_search_cell: Arc<OnceLock<WebSearchResource>>,
+    redactor: Redactor,
+}
+
+pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
+    let redactor = initial_redactor(
+        config.common.gateway_key.as_deref(),
+        config.common.brave_key.as_deref(),
+    );
+    let search_rps =
+        resolve_search_rps(config.common.search_rps).map_err(|diagnostic| RunFailure {
             diagnostic,
             redactor: redactor.clone(),
-        },
-    )?;
+        })?;
 
-    let mut cli_plugin_dirs = Vec::new();
-    let mut cli_plugin_files = Vec::new();
-    for plugin in &config.plugins {
-        match plugin {
-            PluginArg::Dir(dir) => cli_plugin_dirs.push(dir.clone()),
-            PluginArg::File(path) => cli_plugin_files.push(path.clone()),
-        }
-    }
+    let discovery = AgentPromptFinder::discover(&config.prompt, &config.common.include_dirs)
+        .map_err(|diagnostic| RunFailure {
+            diagnostic,
+            redactor: redactor.clone(),
+        })?;
 
     let discovered_plugins = PluginFinder::new(PluginSearchConfig {
         prompt_dir: discovery.prompt_dir.clone(),
-        cli_dirs: cli_plugin_dirs,
-        cli_files: cli_plugin_files,
+        cli_dirs: config.common.plugin_dirs.clone(),
+        cli_files: config.common.plugin_files.clone(),
         user_dir: default_user_plugin_dir(),
         system_dir: default_system_plugin_dir(),
-        allow_user_dir: !config.no_user_plugins && !config.no_default_plugins,
-        allow_system_dir: !config.no_system_plugins && !config.no_default_plugins,
-        allow_builtins: !config.no_default_plugins,
+        allow_user_dir: !config.common.no_user_plugins && !config.common.no_default_plugins,
+        allow_system_dir: !config.common.no_system_plugins && !config.common.no_default_plugins,
+        allow_builtins: !config.common.no_default_plugins,
     })
     .discover()
     .map_err(|diagnostic| RunFailure {
@@ -173,112 +186,49 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
     let mut warnings = discovery.warnings.clone();
     warnings.extend(discovered_plugins.warnings.clone());
 
-    let explicit_journal = config
-        .journal
-        .clone()
-        .or_else(|| non_empty_env("RUNVIL_JOURNAL").map(PathBuf::from));
-    let stop_condition = build_stop_condition(config.stop.as_ref(), config.task_id.as_deref());
+    let explicit_journal = explicit_journal_path(config.common.journal.as_ref());
+    let stop_condition = build_stop_condition(
+        config.common.stop.as_ref(),
+        config.common.task_id.as_deref(),
+    );
     let needs_journal = !config.check
         && (explicit_journal.is_some()
             || stop_condition.is_some()
-            || config.dump_store.is_some()
+            || config.common.dump_store.is_some()
             || config.replay.is_some());
     let journal_path = needs_journal
         .then(|| explicit_journal.unwrap_or_else(|| PathBuf::from(DEFAULT_JOURNAL_PATH)));
 
-    let raw_model = config.model.or_else(|| non_empty_env("RUNVIL_MODEL"));
+    let raw_model = config
+        .common
+        .model
+        .clone()
+        .or_else(|| non_empty_env("RUNVIL_MODEL"));
 
-    let mut journal_handle: Option<Journal> = None;
-    let mut journal_session: Option<Session> = None;
-    let mut pre_resolved_args: Option<String> = None;
-
-    if let Some(ref jpath) = journal_path {
-        let prompt_paths = discovery.finder.prompt_paths();
-        let pre_parsed =
-            Prompt::parse(&*discovery.finder, &discovery.entry_name).map_err(|error| {
-                let ctx = ErrorContext {
-                    prompt_display: discovery.prompt_display.clone(),
-                    prompt_paths: &prompt_paths,
-                    searched_dirs: &discovery.searched_dirs,
-                    searched_plugin_dirs: &discovered_plugins.searched_dirs,
-                    installed_packs: &[],
-                    offline: config.offline,
-                    stage: ErrorStage::Parse,
-                };
-                RunFailure {
-                    diagnostic: Diagnostic::from_runvil_error(&error, &ctx),
-                    redactor: redactor.clone(),
-                }
-            })?;
-        let resolved_args = resolve_run_args(
-            &pre_parsed,
-            config.input.as_ref(),
-            config
-                .replay
-                .as_ref()
-                .and_then(|r| r.fallback_args.as_deref()),
-            true,
+    let (journal_handle, journal_session, pre_resolved_args) = if let Some(ref jpath) = journal_path
+    {
+        let opened = open_journal_session(
+            jpath,
+            &discovery,
+            &discovered_plugins.searched_dirs,
+            &config,
+            raw_model.as_deref(),
+            stop_condition,
         )
+        .await
         .map_err(|diagnostic| RunFailure {
             diagnostic,
             redactor: redactor.clone(),
         })?;
-        pre_resolved_args = Some(resolved_args.clone());
-
-        let journal = open_journal(jpath).await.map_err(|diagnostic| RunFailure {
-            diagnostic,
-            redactor: redactor.clone(),
-        })?;
-        let launch = Launch {
-            prompt: discovery.prompt_display.clone(),
-            args: resolved_args,
-            model: raw_model.clone(),
-        };
-        let session = if let Some(ref replay) = config.replay {
-            journal
-                .fork(
-                    replay.parent_run_id,
-                    replay.fork_point.clone(),
-                    Some(launch),
-                )
-                .await
-                .map_err(|error| RunFailure {
-                    diagnostic: journal_diagnostic("journal.fork_failed", &error),
-                    redactor: redactor.clone(),
-                })?
-        } else {
-            if let Some((stale_id, _)) = journal.unfinished().await.map_err(|error| RunFailure {
-                diagnostic: journal_diagnostic("journal.read_failed", &error),
-                redactor: redactor.clone(),
-            })? {
-                match journal
-                    .abandon(
-                        stale_id,
-                        "abandoned unfinished run from a prior interrupted invocation",
-                    )
-                    .await
-                {
-                    Ok(()) => warnings.push(format!(
-                        "abandoned unfinished run {} from a prior interrupted invocation",
-                        stale_id.get()
-                    )),
-                    Err(runvil_journal::JournalError::RunEnded(_)) => {}
-                    Err(error) => {
-                        return Err(RunFailure {
-                            diagnostic: journal_diagnostic("journal.abandon_failed", &error),
-                            redactor: redactor.clone(),
-                        });
-                    }
-                }
-            }
-            journal.start(launch)
-        };
-        if let Some(condition) = stop_condition {
-            session.set_stop_condition(condition);
-        }
-        journal_handle = Some(journal);
-        journal_session = Some(session);
-    }
+        warnings.extend(opened.warnings);
+        (
+            Some(opened.journal),
+            Some(opened.session),
+            Some(opened.resolved_args),
+        )
+    } else {
+        (None, None, None)
+    };
 
     let web_search_cell = Arc::new(OnceLock::<WebSearchResource>::new());
     let resources =
@@ -314,322 +264,263 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
         redactor: redactor.clone(),
     })?;
 
-    let (active_plugins, shadow_warnings) = match inspect_plugin_reports(
-        &host,
-        &step_tiers,
-        &discovery,
-        &searched_plugin_dirs,
-        config.offline,
-    ) {
-        Ok(result) => result,
-        Err(diagnostic) => {
-            let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-            return Err(RunFailure {
+    let run_ctx = HostRunContext {
+        config,
+        discovery,
+        step_tiers,
+        searched_plugin_dirs,
+        warnings,
+        raw_model,
+        search_rps,
+        journal_handle,
+        journal_session,
+        pre_resolved_args,
+        web_search_cell,
+        redactor,
+    };
+    let (result, graceful_drop) = execute_with_host(&host, run_ctx).await;
+    if graceful_drop {
+        let _ = tokio::task::spawn_blocking(move || drop(host)).await;
+    } else {
+        let _ = tokio::time::timeout(
+            DROP_GRACE_WINDOW,
+            tokio::task::spawn_blocking(move || drop(host)),
+        )
+        .await;
+    }
+    result
+}
+
+async fn open_journal_session(
+    jpath: &Path,
+    discovery: &PromptDiscovery,
+    searched_plugin_dirs: &[PathBuf],
+    config: &RunConfig,
+    raw_model: Option<&str>,
+    stop_condition: Option<StopCondition>,
+) -> Result<OpenedJournal, Diagnostic> {
+    let prompt_paths = discovery.finder.prompt_paths();
+    let pre_parsed = Prompt::parse(&*discovery.finder, &discovery.entry_name).map_err(|error| {
+        let ctx = error_context(
+            discovery,
+            &prompt_paths,
+            searched_plugin_dirs,
+            &[],
+            config.common.offline,
+            ErrorStage::Parse,
+        );
+        Diagnostic::from_runvil_error(&error, &ctx)
+    })?;
+    let resolved_args = resolve_run_args(
+        &pre_parsed,
+        config.common.input.as_ref(),
+        config
+            .replay
+            .as_ref()
+            .and_then(|r| r.fallback_args.as_deref()),
+        true,
+    )?;
+
+    let journal = open_journal(jpath).await?;
+    let launch = Launch {
+        prompt: discovery.prompt_display.clone(),
+        args: resolved_args.clone(),
+        model: raw_model.map(str::to_owned),
+    };
+    let mut warnings = Vec::new();
+    let session = if let Some(ref replay) = config.replay {
+        journal
+            .fork(
+                replay.parent_run_id,
+                replay.fork_point.clone(),
+                Some(launch),
+            )
+            .await
+            .map_err(|error| journal_diagnostic("journal.fork_failed", &error))?
+    } else {
+        if let Some((stale_id, _)) = journal
+            .unfinished()
+            .await
+            .map_err(|error| journal_diagnostic("journal.read_failed", &error))?
+        {
+            match journal
+                .abandon(
+                    stale_id,
+                    "abandoned unfinished run from a prior interrupted invocation",
+                )
+                .await
+            {
+                Ok(()) => warnings.push(format!(
+                    "abandoned unfinished run {} from a prior interrupted invocation",
+                    stale_id.get()
+                )),
+                Err(runvil_journal::JournalError::RunEnded(_)) => {}
+                Err(error) => {
+                    return Err(journal_diagnostic("journal.abandon_failed", &error));
+                }
+            }
+        }
+        journal.start(launch)
+    };
+    if let Some(condition) = stop_condition {
+        session.set_stop_condition(condition);
+    }
+    Ok(OpenedJournal {
+        journal,
+        session,
+        resolved_args,
+        warnings,
+    })
+}
+
+async fn execute_with_host(
+    host: &Arc<Host>,
+    mut ctx: HostRunContext,
+) -> (Result<RunOutcome, RunFailure>, bool) {
+    let fail = |diagnostic: Diagnostic, redactor: Redactor| {
+        (
+            Err(RunFailure {
                 diagnostic,
                 redactor,
-            });
-        }
+            }),
+            true,
+        )
     };
-    warnings.extend(shadow_warnings);
 
-    let installed_packs = collect_pack_fqns(&host);
-    let parse_host = Arc::clone(&host);
-    let parse_name = discovery.entry_name.clone();
-    let parsed_result = tokio::task::spawn_blocking(move || parse_host.parse(&parse_name))
-        .await
-        .map_err(|error| RunFailure {
-            diagnostic: Diagnostic::new(
-                EXIT_RUNTIME,
-                "host.parse_failed",
-                format!("prompt parse task failed: {error}"),
-                "Re-run with `--check` to inspect prompt parse diagnostics.",
-            ),
-            redactor: redactor.clone(),
-        })?;
+    let (active_plugins, shadow_warnings) = match inspect_plugin_reports(
+        host,
+        &ctx.step_tiers,
+        &ctx.discovery,
+        &ctx.searched_plugin_dirs,
+        ctx.config.common.offline,
+    ) {
+        Ok(result) => result,
+        Err(diagnostic) => return fail(diagnostic, ctx.redactor),
+    };
+    ctx.warnings.extend(shadow_warnings);
 
-    let prompt_paths = discovery.finder.prompt_paths();
+    let installed_packs = collect_pack_fqns(host);
+    let parse_host = Arc::clone(host);
+    let parse_name = ctx.discovery.entry_name.clone();
+    let parsed_result =
+        match tokio::task::spawn_blocking(move || parse_host.parse(&parse_name)).await {
+            Ok(result) => result,
+            Err(error) => {
+                return fail(
+                    Diagnostic::new(
+                        EXIT_RUNTIME,
+                        "host.parse_failed",
+                        format!("prompt parse task failed: {error}"),
+                        "Re-run with `--check` to inspect prompt parse diagnostics.",
+                    ),
+                    ctx.redactor,
+                );
+            }
+        };
+
+    let prompt_paths = ctx.discovery.finder.prompt_paths();
     let parsed = match parsed_result {
         Ok(prompt) => prompt,
         Err(error) => {
-            let ctx = ErrorContext {
-                prompt_display: discovery.prompt_display.clone(),
-                prompt_paths: &prompt_paths,
-                searched_dirs: &discovery.searched_dirs,
-                searched_plugin_dirs: &searched_plugin_dirs,
-                installed_packs: &installed_packs,
-                offline: config.offline,
-                stage: ErrorStage::Parse,
-            };
-            let diagnostic = Diagnostic::from_runvil_error(&error, &ctx);
-            let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-            return Err(RunFailure {
-                diagnostic,
-                redactor,
-            });
+            let err_ctx = error_context(
+                &ctx.discovery,
+                &prompt_paths,
+                &ctx.searched_plugin_dirs,
+                &installed_packs,
+                ctx.config.common.offline,
+                ErrorStage::Parse,
+            );
+            return fail(
+                Diagnostic::from_runvil_error(&error, &err_ctx),
+                ctx.redactor,
+            );
         }
     };
 
     let included_prompts = parsed.linked().count();
     let plugins_loaded = active_plugins.len();
 
-    let validate_when_omitted = !config.check;
-    let args_json = if let Some(resolved) = pre_resolved_args {
+    let args_json = if let Some(resolved) = ctx.pre_resolved_args.take() {
         resolved
     } else {
         match resolve_run_args(
             &parsed,
-            config.input.as_ref(),
-            config
+            ctx.config.common.input.as_ref(),
+            ctx.config
                 .replay
                 .as_ref()
                 .and_then(|r| r.fallback_args.as_deref()),
-            validate_when_omitted,
+            !ctx.config.check,
         ) {
             Ok(args_json) => args_json,
-            Err(diagnostic) => {
-                let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-                return Err(RunFailure {
-                    diagnostic,
-                    redactor,
-                });
-            }
+            Err(diagnostic) => return fail(diagnostic, ctx.redactor),
         }
     };
 
-    if config.check {
-        let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-        return Ok(RunOutcome::CheckPassed {
-            prompt_name: discovery.entry_name,
-            included_prompts,
-            plugins_loaded,
-            warnings,
-        });
+    if ctx.config.check {
+        return (
+            Ok(RunOutcome::CheckPassed {
+                prompt_name: ctx.discovery.entry_name,
+                included_prompts,
+                plugins_loaded,
+                warnings: ctx.warnings,
+            }),
+            true,
+        );
     }
 
-    let vfs = match build_vfs(config.workdir.as_deref()) {
+    let vfs = match build_vfs(ctx.config.common.workdir.as_deref()) {
         Ok(vfs) => vfs,
-        Err(diagnostic) => {
-            let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-            return Err(RunFailure {
-                diagnostic,
-                redactor,
-            });
-        }
+        Err(diagnostic) => return fail(diagnostic, ctx.redactor),
     };
 
-    let explicit_gateway_url = config
-        .gateway_url
-        .as_deref()
-        .is_some_and(|value| !value.is_empty())
-        || non_empty_env("RUNVIL_GATEWAY_URL").is_some();
-
-    let (broker, selected_model, gateway_url) = if config.offline {
-        let selected = match raw_model {
-            Some(model_name) => match ModelId::gateway(model_name) {
-                Ok(id) => Some(id),
-                Err(error) => {
-                    let ctx = ErrorContext {
-                        prompt_display: discovery.prompt_display.clone(),
-                        prompt_paths: &prompt_paths,
-                        searched_dirs: &discovery.searched_dirs,
-                        searched_plugin_dirs: &searched_plugin_dirs,
-                        installed_packs: &installed_packs,
-                        offline: config.offline,
-                        stage: ErrorStage::Parse,
-                    };
-                    let diagnostic = Diagnostic::from_runvil_error(&error, &ctx);
-                    let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-                    return Err(RunFailure {
-                        diagnostic,
-                        redactor,
-                    });
-                }
-            },
-            None => None,
-        };
-        (
-            Arc::new(runvil::harness::OfflineBroker) as Arc<dyn InferenceBroker>,
-            selected,
-            None,
-        )
-    } else if !explicit_gateway_url
-        && let Some(slug) = raw_model.as_deref()
-        && let Some((spec, upstream)) = resolve_model_slug(slug)
+    let parse_err_ctx = error_context(
+        &ctx.discovery,
+        &prompt_paths,
+        &ctx.searched_plugin_dirs,
+        &installed_packs,
+        ctx.config.common.offline,
+        ErrorStage::Parse,
+    );
+    let broker_res = match resolve_broker(
+        &ctx.config.common,
+        ctx.raw_model.take(),
+        ctx.search_rps,
+        &ctx.web_search_cell,
+        &mut ctx.redactor,
+        &parse_err_ctx,
+    )
+    .await
     {
-        let client = match resolve_direct_provider(spec, upstream, slug) {
-            Ok(client) => client,
-            Err(diagnostic) => {
-                let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-                return Err(RunFailure {
-                    diagnostic,
-                    redactor,
-                });
-            }
-        };
-        let brave_resource = match resolve_brave_web_search(
-            config.brave_key.as_deref(),
-            search_rps,
-            &mut redactor,
-        ) {
-            Ok(resource) => resource,
-            Err(diagnostic) => {
-                let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-                return Err(RunFailure {
-                    diagnostic,
-                    redactor,
-                });
-            }
-        };
-        if let Some(resource) = brave_resource {
-            let _ = web_search_cell.set(resource);
-        }
-        let model_id = client.model_id().clone();
-        let broker: Arc<dyn InferenceBroker> = Arc::new(DirectBroker::new(client));
-        (broker, Some(model_id), Some(spec.base_url.to_owned()))
-    } else {
-        let selected = match raw_model {
-            Some(model_name) => match ModelId::gateway(model_name) {
-                Ok(id) => Some(id),
-                Err(error) => {
-                    let ctx = ErrorContext {
-                        prompt_display: discovery.prompt_display.clone(),
-                        prompt_paths: &prompt_paths,
-                        searched_dirs: &discovery.searched_dirs,
-                        searched_plugin_dirs: &searched_plugin_dirs,
-                        installed_packs: &installed_packs,
-                        offline: config.offline,
-                        stage: ErrorStage::Parse,
-                    };
-                    let diagnostic = Diagnostic::from_runvil_error(&error, &ctx);
-                    let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-                    return Err(RunFailure {
-                        diagnostic,
-                        redactor,
-                    });
-                }
-            },
-            None => None,
-        };
-        let resolved =
-            match resolve_gateway(config.gateway_url.as_deref(), config.gateway_key.as_deref())
-                .await
-            {
-                Ok(resolved) => resolved,
-                Err(diagnostic) => {
-                    let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-                    return Err(RunFailure {
-                        diagnostic,
-                        redactor,
-                    });
-                }
-            };
-        if let Some(key) = &resolved.api_key {
-            redactor.add_secret(key.expose_secret());
-        }
-        let mut search_resource =
-            WebSearchResource::gateway(&resolved.endpoint, resolved.api_key.clone());
-        if let Some(rps) = search_rps {
-            search_resource = match search_resource.with_max_rps(rps) {
-                Ok(resource) => resource,
-                Err(error) => {
-                    let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-                    return Err(RunFailure {
-                        diagnostic: Diagnostic::new(
-                            EXIT_USAGE_OR_CHECK,
-                            "cli.usage",
-                            error.message,
-                            "Pass a positive finite number of requests per second via `--search-rps` or `RUNVIL_SEARCH_RPS`.",
-                        ),
-                        redactor,
-                    });
-                }
-            };
-        }
-        let _ = web_search_cell.set(search_resource);
-        let url = resolved.endpoint.url().to_owned();
-        let broker: Arc<dyn InferenceBroker> = match &resolved.api_key {
-            Some(key) => Arc::new(GatewayBroker::new(resolved.endpoint.clone(), key.clone())),
-            None => Arc::new(KeylessGatewayBroker(GatewayClient::keyless(
-                resolved.endpoint.clone(),
-            ))),
-        };
-        (broker, selected, Some(url))
+        Ok(resolved) => resolved,
+        Err(diagnostic) => return fail(diagnostic, ctx.redactor),
     };
 
-    let plugin_labels = active_plugins
-        .iter()
-        .map(|plugin| format!("{}@{}", plugin.name, plugin.version))
-        .collect::<Vec<_>>();
-    let trace_recorder = match &config.trace {
-        Some(target) => {
-            let header = TraceRunHeader {
-                prompt: discovery.prompt_display.clone(),
-                gateway_url,
-                offline: config.offline,
-                plugins: plugin_labels,
-            };
-            let recorder = match TraceRecorder::open(target, redactor.clone(), header) {
-                Ok(recorder) => recorder,
-                Err(diagnostic) => {
-                    let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-                    return Err(RunFailure {
-                        diagnostic,
-                        redactor,
-                    });
-                }
-            };
-            for plugin in &active_plugins {
-                if let Err(diagnostic) =
-                    recorder.emit_plugin_loaded(&plugin.name, &plugin.version, &plugin.source)
-                {
-                    let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-                    return Err(RunFailure {
-                        diagnostic,
-                        redactor,
-                    });
-                }
-            }
-            if let Err(diagnostic) = recorder.emit_prompt_parsed(
-                &discovery.prompt_display,
-                parsed.frontmatter().name(),
-                included_prompts,
-            ) {
-                let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-                return Err(RunFailure {
-                    diagnostic,
-                    redactor,
-                });
-            }
-            Some(Arc::new(recorder))
-        }
-        None => None,
+    let trace_recorder = match open_trace_recorder(
+        &ctx,
+        &parsed,
+        included_prompts,
+        broker_res.gateway_url,
+        &active_plugins,
+    ) {
+        Ok(recorder) => recorder,
+        Err(diagnostic) => return fail(diagnostic, ctx.redactor),
     };
 
-    let setup = if let Some(ref session) = journal_session {
+    let setup = if let Some(ref session) = ctx.journal_session {
         if let Some(ref recorder) = trace_recorder {
             session.set_observer(Arc::clone(recorder) as Arc<dyn RecordObserver>);
         }
-        let mut setup = match session.setup(broker, Arc::new(TokioTimer)) {
+        let mut setup = match session.setup(broker_res.broker, Arc::new(TokioTimer)) {
             Ok(setup) => setup.args(args_json).vfs(vfs),
             Err(error) => {
-                let ctx = ErrorContext {
-                    prompt_display: discovery.prompt_display.clone(),
-                    prompt_paths: &prompt_paths,
-                    searched_dirs: &discovery.searched_dirs,
-                    searched_plugin_dirs: &searched_plugin_dirs,
-                    installed_packs: &installed_packs,
-                    offline: config.offline,
-                    stage: ErrorStage::Parse,
-                };
-                let diagnostic = Diagnostic::from_runvil_error(&error, &ctx);
-                let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-                return Err(RunFailure {
-                    diagnostic,
-                    redactor,
-                });
+                return fail(
+                    Diagnostic::from_runvil_error(&error, &parse_err_ctx),
+                    ctx.redactor,
+                );
             }
         };
-        if let Some(model_id) = selected_model {
+        if let Some(model_id) = broker_res.selected_model {
             setup = setup.selected_model(model_id);
         }
         setup
@@ -638,37 +529,36 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
             Some(recorder) => Arc::clone(recorder) as Arc<dyn RunRecorder>,
             None => Arc::new(NoopRecorder::new()),
         };
-        let mut setup = RunSetup::new(recorder, broker, TokioTimer)
+        let mut setup = RunSetup::new(recorder, broker_res.broker, TokioTimer)
             .args(args_json)
             .vfs(vfs);
-        if let Some(model_id) = selected_model {
+        if let Some(model_id) = broker_res.selected_model {
             setup = setup.selected_model(model_id);
         }
         setup
     };
 
-    let harness = Harness::new(Arc::clone(&host), parsed, setup);
+    let harness = Harness::new(Arc::clone(host), parsed, setup);
     let control = harness.control();
-    if let Some(ref session) = journal_session
+    if let Some(ref session) = ctx.journal_session
         && let Err(error) = session.bind_control(control.clone())
     {
-        let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-        return Err(RunFailure {
-            diagnostic: Diagnostic::new(
+        return fail(
+            Diagnostic::new(
                 EXIT_RUNTIME,
                 "journal.bind_failed",
                 error.message,
                 "Retry the command with a fresh journal session.",
             ),
-            redactor,
-        });
+            ctx.redactor,
+        );
     }
     let mut run_future = Box::pin(harness.run());
 
     let cancel_cause = drive_with_limits(
         &mut run_future,
         &control,
-        config.timeout_secs.map(Duration::from_secs),
+        ctx.config.common.timeout_secs.map(Duration::from_secs),
     )
     .await;
 
@@ -687,77 +577,68 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
             let diagnostic = cancel_diagnostic(cause);
             if !matches!(grace, Ok(Ok(_)))
                 && let (Some(journal), Some(run_id)) = (
-                    journal_handle.as_ref(),
-                    journal_session.as_ref().and_then(Session::run_id),
+                    ctx.journal_handle.as_ref(),
+                    ctx.journal_session.as_ref().and_then(Session::run_id),
                 )
             {
                 let _ = journal.abandon(run_id, diagnostic.message()).await;
             }
-            if grace.is_ok() {
-                let _ = tokio::task::spawn_blocking(move || drop(host)).await;
-            } else {
-                let _ = tokio::time::timeout(
-                    DROP_GRACE_WINDOW,
-                    tokio::task::spawn_blocking(move || drop(host)),
-                )
-                .await;
-            }
-            return Err(RunFailure {
-                diagnostic,
-                redactor,
-            });
+            return (
+                Err(RunFailure {
+                    diagnostic,
+                    redactor: ctx.redactor,
+                }),
+                grace.is_ok(),
+            );
         }
     };
-
     drop(run_future);
-    let _ = tokio::task::spawn_blocking(move || drop(host)).await;
 
-    let runtime_ctx = ErrorContext {
-        prompt_display: discovery.prompt_display,
-        prompt_paths: &prompt_paths,
-        searched_dirs: &discovery.searched_dirs,
-        searched_plugin_dirs: &searched_plugin_dirs,
-        installed_packs: &installed_packs,
-        offline: config.offline,
-        stage: ErrorStage::Runtime,
-    };
+    let runtime_ctx = error_context(
+        &ctx.discovery,
+        &prompt_paths,
+        &ctx.searched_plugin_dirs,
+        &installed_packs,
+        ctx.config.common.offline,
+        ErrorStage::Runtime,
+    );
 
     let report = match report_result {
         Ok(report) => report,
         Err(error) => {
             if let (Some(journal), Some(run_id)) = (
-                journal_handle.as_ref(),
-                journal_session.as_ref().and_then(Session::run_id),
+                ctx.journal_handle.as_ref(),
+                ctx.journal_session.as_ref().and_then(Session::run_id),
             ) {
-                let reason = redactor.redact_str(&error.message);
+                let reason = ctx.redactor.redact_str(&error.message);
                 let _ = journal.abandon(run_id, &reason).await;
             }
-            return Err(RunFailure {
-                diagnostic: Diagnostic::from_runvil_error(&error, &runtime_ctx),
-                redactor: redactor.clone(),
-            });
+            return fail(
+                Diagnostic::from_runvil_error(&error, &runtime_ctx),
+                ctx.redactor,
+            );
         }
     };
 
-    let recorded_run_id = journal_session.as_ref().and_then(Session::run_id);
+    let recorded_run_id = ctx.journal_session.as_ref().and_then(Session::run_id);
 
-    if let Some(ref session) = journal_session
+    if let Some(ref session) = ctx.journal_session
         && let Some(hit) = session.breakpoint_hit()
     {
         let run_id = report.run_id;
         let pause_cutoff = usize::try_from(hit.pause_seq).ok();
-        let (dumped_dir, dumped_files) = maybe_dump_store(
-            journal_handle.as_ref(),
+        let (dumped_dir, dumped_files) = match maybe_dump_store(
+            ctx.journal_handle.as_ref(),
             run_id,
             pause_cutoff,
-            config.dump_store.as_deref(),
+            ctx.config.common.dump_store.as_deref(),
         )
         .await
-        .map_err(|diagnostic| RunFailure {
-            diagnostic,
-            redactor: redactor.clone(),
-        })?;
-        let (parent_run_id, replayed_records) = if let Some(ref journal) = journal_handle {
+        {
+            Ok(dumped) => dumped,
+            Err(diagnostic) => return fail(diagnostic, ctx.redactor),
+        };
+        let (parent_run_id, replayed_records) = if let Some(ref journal) = ctx.journal_handle {
             match journal.run_info(run_id).await {
                 Ok(info) => (info.parent_run_id, info.replayed_records),
                 Err(_) => (None, 0),
@@ -765,15 +646,18 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
         } else {
             (None, 0)
         };
-        return Ok(RunOutcome::Paused {
-            run_id,
-            parent_run_id,
-            replayed_records,
-            hit,
-            dumped_dir,
-            dumped_files,
-            warnings,
-        });
+        return (
+            Ok(RunOutcome::Paused {
+                run_id,
+                parent_run_id,
+                replayed_records,
+                hit,
+                dumped_dir,
+                dumped_files,
+                warnings: ctx.warnings,
+            }),
+            true,
+        );
     }
 
     let output = match report.result {
@@ -781,57 +665,198 @@ pub async fn execute(config: RunConfig) -> Result<RunOutcome, RunFailure> {
         Err(error) => {
             if let Some(run_id) = recorded_run_id {
                 let _ = maybe_dump_store(
-                    journal_handle.as_ref(),
+                    ctx.journal_handle.as_ref(),
                     run_id,
                     None,
-                    config.dump_store.as_deref(),
+                    ctx.config.common.dump_store.as_deref(),
                 )
                 .await;
             }
-            return Err(RunFailure {
-                diagnostic: Diagnostic::from_runvil_error(&error, &runtime_ctx),
-                redactor: redactor.clone(),
-            });
+            return fail(
+                Diagnostic::from_runvil_error(&error, &runtime_ctx),
+                ctx.redactor,
+            );
         }
     };
 
     let (dumped_dir, dumped_files) = if let Some(run_id) = recorded_run_id {
-        maybe_dump_store(
-            journal_handle.as_ref(),
+        match maybe_dump_store(
+            ctx.journal_handle.as_ref(),
             run_id,
             None,
-            config.dump_store.as_deref(),
+            ctx.config.common.dump_store.as_deref(),
         )
         .await
-        .map_err(|diagnostic| RunFailure {
-            diagnostic,
-            redactor: redactor.clone(),
-        })?
+        {
+            Ok(dumped) => dumped,
+            Err(diagnostic) => return fail(diagnostic, ctx.redactor),
+        }
     } else {
         (None, 0)
     };
 
-    if let Some(output_path) = &config.output {
-        write_output_atomic(output_path, &output).map_err(|diagnostic| RunFailure {
-            diagnostic,
-            redactor: redactor.clone(),
-        })?;
-        return Ok(RunOutcome::Completed {
-            output: None,
+    if let Some(output_path) = &ctx.config.common.output {
+        if let Err(diagnostic) = write_output_atomic(output_path, &output) {
+            return fail(diagnostic, ctx.redactor);
+        }
+        return (
+            Ok(RunOutcome::Completed {
+                output: None,
+                run_id: recorded_run_id,
+                dumped_dir,
+                dumped_files,
+                warnings: ctx.warnings,
+            }),
+            true,
+        );
+    }
+
+    (
+        Ok(RunOutcome::Completed {
+            output: Some(output),
             run_id: recorded_run_id,
             dumped_dir,
             dumped_files,
-            warnings,
+            warnings: ctx.warnings,
+        }),
+        true,
+    )
+}
+
+async fn resolve_broker(
+    common: &CommonRunArgs,
+    raw_model: Option<String>,
+    search_rps: Option<f64>,
+    web_search_cell: &OnceLock<WebSearchResource>,
+    redactor: &mut Redactor,
+    parse_err_ctx: &ErrorContext<'_>,
+) -> Result<BrokerResolution, Diagnostic> {
+    let explicit_gateway_url = common
+        .gateway_url
+        .as_deref()
+        .is_some_and(|value| !value.is_empty())
+        || non_empty_env("RUNVIL_GATEWAY_URL").is_some();
+
+    if common.offline {
+        let selected_model = parse_gateway_model_id(raw_model, parse_err_ctx)?;
+        return Ok(BrokerResolution {
+            broker: Arc::new(runvil::harness::OfflineBroker) as Arc<dyn InferenceBroker>,
+            selected_model,
+            gateway_url: None,
         });
     }
 
-    Ok(RunOutcome::Completed {
-        output: Some(output),
-        run_id: recorded_run_id,
-        dumped_dir,
-        dumped_files,
-        warnings,
+    if !explicit_gateway_url
+        && let Some(slug) = raw_model.as_deref()
+        && let Some((spec, upstream)) = resolve_model_slug(slug)
+    {
+        let client = resolve_direct_provider(spec, upstream, slug)?;
+        if let Some(resource) =
+            resolve_brave_web_search(common.brave_key.as_deref(), search_rps, redactor)?
+        {
+            let _ = web_search_cell.set(resource);
+        }
+        let model_id = client.model_id().clone();
+        return Ok(BrokerResolution {
+            broker: Arc::new(DirectBroker::new(client)),
+            selected_model: Some(model_id),
+            gateway_url: Some(spec.base_url.to_owned()),
+        });
+    }
+
+    let selected_model = parse_gateway_model_id(raw_model, parse_err_ctx)?;
+    let resolved =
+        resolve_gateway(common.gateway_url.as_deref(), common.gateway_key.as_deref()).await?;
+    if let Some(key) = &resolved.api_key {
+        redactor.add_secret(key.expose_secret());
+    }
+    let mut search_resource =
+        WebSearchResource::gateway(&resolved.endpoint, resolved.api_key.clone());
+    if let Some(rps) = search_rps {
+        search_resource = search_resource.with_max_rps(rps).map_err(|error| {
+            Diagnostic::new(
+                EXIT_USAGE_OR_CHECK,
+                "cli.usage",
+                error.message,
+                "Pass a positive finite number of requests per second via `--search-rps` or `RUNVIL_SEARCH_RPS`.",
+            )
+        })?;
+    }
+    let _ = web_search_cell.set(search_resource);
+    let url = resolved.endpoint.url().to_owned();
+    let broker: Arc<dyn InferenceBroker> = match &resolved.api_key {
+        Some(key) => Arc::new(GatewayBroker::new(resolved.endpoint.clone(), key.clone())),
+        None => Arc::new(KeylessGatewayBroker(GatewayClient::keyless(
+            resolved.endpoint.clone(),
+        ))),
+    };
+    Ok(BrokerResolution {
+        broker,
+        selected_model,
+        gateway_url: Some(url),
     })
+}
+
+fn parse_gateway_model_id(
+    raw_model: Option<String>,
+    ctx: &ErrorContext<'_>,
+) -> Result<Option<ModelId>, Diagnostic> {
+    raw_model
+        .map(|name| {
+            ModelId::gateway(name).map_err(|error| Diagnostic::from_runvil_error(&error, ctx))
+        })
+        .transpose()
+}
+
+fn open_trace_recorder(
+    ctx: &HostRunContext,
+    parsed: &Prompt,
+    included_prompts: usize,
+    gateway_url: Option<String>,
+    active_plugins: &[LoadedPluginInfo],
+) -> Result<Option<Arc<TraceRecorder>>, Diagnostic> {
+    let Some(target) = ctx.config.common.trace.as_ref() else {
+        return Ok(None);
+    };
+    let plugins = active_plugins
+        .iter()
+        .map(|plugin| format!("{}@{}", plugin.name, plugin.version))
+        .collect::<Vec<_>>();
+    let header = TraceRunHeader {
+        prompt: ctx.discovery.prompt_display.clone(),
+        gateway_url,
+        offline: ctx.config.common.offline,
+        plugins,
+    };
+    let recorder = TraceRecorder::open(target, ctx.redactor.clone(), header)?;
+    for plugin in active_plugins {
+        recorder.emit_plugin_loaded(&plugin.name, &plugin.version, &plugin.source)?;
+    }
+    recorder.emit_prompt_parsed(
+        &ctx.discovery.prompt_display,
+        parsed.frontmatter().name(),
+        included_prompts,
+    )?;
+    Ok(Some(Arc::new(recorder)))
+}
+
+fn error_context<'a>(
+    discovery: &'a PromptDiscovery,
+    prompt_paths: &'a BTreeMap<String, PathBuf>,
+    searched_plugin_dirs: &'a [PathBuf],
+    installed_packs: &'a [String],
+    offline: bool,
+    stage: ErrorStage,
+) -> ErrorContext<'a> {
+    ErrorContext {
+        prompt_display: discovery.prompt_display.clone(),
+        prompt_paths,
+        searched_dirs: &discovery.searched_dirs,
+        searched_plugin_dirs,
+        installed_packs,
+        offline,
+        stage,
+    }
 }
 
 impl InferenceBroker for KeylessGatewayBroker {
@@ -951,28 +976,20 @@ fn resolve_search_rps_with(
     let Some(raw) = get_env("RUNVIL_SEARCH_RPS") else {
         return Ok(None);
     };
-    let parsed = raw.parse::<f64>().ok().filter(|rps| rps.is_finite());
-    let Some(rps) = parsed else {
-        return Err(Diagnostic::new(
-            EXIT_USAGE_OR_CHECK,
-            "cli.invalid_env",
-            format!("invalid RUNVIL_SEARCH_RPS value: {raw:?} (must be a positive finite number)"),
-            "Set `RUNVIL_SEARCH_RPS` to a positive finite number such as `1` or `0.5`, pass `--search-rps <RPS>` to override it, or unset `RUNVIL_SEARCH_RPS`.",
-        ));
-    };
-    if rps <= 0.0 {
-        return Err(Diagnostic::new(
-            EXIT_USAGE_OR_CHECK,
-            "cli.invalid_env",
-            format!("RUNVIL_SEARCH_RPS must be greater than 0, got {raw:?}"),
-            "Set `RUNVIL_SEARCH_RPS` to a positive finite number such as `1` or `0.5`, pass `--search-rps <RPS>` to override it, or unset `RUNVIL_SEARCH_RPS`.",
-        ));
-    }
-    RateLimit::per_second(rps).map_err(|_| {
+    let rps = validate_search_rps(&raw).map_err(|kind| {
+        let message = match kind {
+            SearchRpsError::Invalid => {
+                format!("invalid RUNVIL_SEARCH_RPS value: {raw:?} (must be a positive finite number)")
+            }
+            SearchRpsError::NonPositive => {
+                format!("RUNVIL_SEARCH_RPS must be greater than 0, got {raw:?}")
+            }
+            SearchRpsError::OutOfRange => format!("RUNVIL_SEARCH_RPS value out of range: {raw:?}"),
+        };
         Diagnostic::new(
             EXIT_USAGE_OR_CHECK,
             "cli.invalid_env",
-            format!("RUNVIL_SEARCH_RPS value out of range: {raw:?}"),
+            message,
             "Set `RUNVIL_SEARCH_RPS` to a positive finite number such as `1` or `0.5`, pass `--search-rps <RPS>` to override it, or unset `RUNVIL_SEARCH_RPS`.",
         )
     })?;
@@ -1314,15 +1331,14 @@ fn inspect_plugin_reports(
 
     let prompt_paths = discovery.finder.prompt_paths();
     let installed_packs = collect_pack_fqns(host);
-    let ctx = ErrorContext {
-        prompt_display: discovery.prompt_display.clone(),
-        prompt_paths: &prompt_paths,
-        searched_dirs: &discovery.searched_dirs,
+    let ctx = error_context(
+        discovery,
+        &prompt_paths,
         searched_plugin_dirs,
-        installed_packs: &installed_packs,
+        &installed_packs,
         offline,
-        stage: ErrorStage::Plugin,
-    };
+        ErrorStage::Plugin,
+    );
     let mut diagnostic = Diagnostic::from_runvil_error(first, &ctx);
     if let Some(path) = first.facts.get(&ErrorFact::Path).and_then(Value::as_str) {
         diagnostic = diagnostic.with_note("plugin", path);
@@ -1516,6 +1532,8 @@ mod tests {
 
     use serde_json::json;
 
+    use crate::cli::{ErrorFormat, TraceTarget};
+
     use super::*;
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -1530,33 +1548,10 @@ mod tests {
         )
         .unwrap();
 
-        let checked = execute(RunConfig {
-            prompt: prompt.clone(),
-            input: Some(InputArg::Inline(String::from("Alphabet Inc."))),
-            output: None,
-            include_dirs: Vec::new(),
-            plugins: Vec::new(),
-            no_user_plugins: true,
-            no_system_plugins: true,
-            no_default_plugins: false,
-            check: true,
-            offline: false,
-            trace: None,
-            workdir: None,
-            gateway_url: None,
-            gateway_key: None,
-            brave_key: None,
-            search_rps: None,
-            model: None,
-            timeout_secs: None,
-            journal: None,
-            stop: None,
-            task_id: None,
-            dump_store: None,
-            replay: None,
-        })
-        .await
-        .unwrap();
+        let mut check_cfg = test_config(prompt.clone());
+        check_cfg.check = true;
+        check_cfg.common.input = Some(InputArg::Inline(String::from("Alphabet Inc.")));
+        let checked = execute(check_cfg).await.unwrap();
 
         assert_eq!(
             checked,
@@ -1568,33 +1563,10 @@ mod tests {
             }
         );
 
-        let ran = execute(RunConfig {
-            prompt,
-            input: Some(InputArg::Inline(String::from("Alphabet Inc."))),
-            output: None,
-            include_dirs: Vec::new(),
-            plugins: Vec::new(),
-            no_user_plugins: true,
-            no_system_plugins: true,
-            no_default_plugins: false,
-            check: false,
-            offline: true,
-            trace: None,
-            workdir: None,
-            gateway_url: None,
-            gateway_key: None,
-            brave_key: None,
-            search_rps: None,
-            model: None,
-            timeout_secs: None,
-            journal: None,
-            stop: None,
-            task_id: None,
-            dump_store: None,
-            replay: None,
-        })
-        .await
-        .unwrap();
+        let mut run_cfg = test_config(prompt);
+        run_cfg.common.offline = true;
+        run_cfg.common.input = Some(InputArg::Inline(String::from("Alphabet Inc.")));
+        let ran = execute(run_cfg).await.unwrap();
 
         assert_eq!(
             ran,
@@ -1637,33 +1609,10 @@ mod tests {
         )
         .unwrap();
 
-        let outcome = execute(RunConfig {
-            prompt: main,
-            input: None,
-            output: None,
-            include_dirs: vec![first_inc.clone(), second_inc.clone()],
-            plugins: Vec::new(),
-            no_user_plugins: true,
-            no_system_plugins: true,
-            no_default_plugins: false,
-            check: false,
-            offline: true,
-            trace: None,
-            workdir: None,
-            gateway_url: None,
-            gateway_key: None,
-            brave_key: None,
-            search_rps: None,
-            model: None,
-            timeout_secs: None,
-            journal: None,
-            stop: None,
-            task_id: None,
-            dump_store: None,
-            replay: None,
-        })
-        .await
-        .unwrap();
+        let mut cfg = test_config(main);
+        cfg.common.offline = true;
+        cfg.common.include_dirs = vec![first_inc.clone(), second_inc.clone()];
+        let outcome = execute(cfg).await.unwrap();
 
         let RunOutcome::Completed {
             output, warnings, ..
@@ -1701,33 +1650,13 @@ mod tests {
         let out_path = dir.join("out/report.md");
         let trace_path = dir.join("traces/run.jsonl");
 
-        let outcome = execute(RunConfig {
-            prompt,
-            input: None,
-            output: Some(out_path.clone()),
-            include_dirs: Vec::new(),
-            plugins: Vec::new(),
-            no_user_plugins: true,
-            no_system_plugins: true,
-            no_default_plugins: false,
-            check: false,
-            offline: true,
-            trace: Some(TraceTarget::File(trace_path.clone())),
-            workdir: Some(workdir),
-            gateway_url: None,
-            gateway_key: Some(String::from("super-secret-key-xyz")),
-            brave_key: None,
-            search_rps: None,
-            model: None,
-            timeout_secs: None,
-            journal: None,
-            stop: None,
-            task_id: None,
-            dump_store: None,
-            replay: None,
-        })
-        .await
-        .unwrap();
+        let mut cfg = test_config(prompt);
+        cfg.common.offline = true;
+        cfg.common.output = Some(out_path.clone());
+        cfg.common.trace = Some(TraceTarget::File(trace_path.clone()));
+        cfg.common.workdir = Some(workdir);
+        cfg.common.gateway_key = Some(String::from("super-secret-key-xyz"));
+        let outcome = execute(cfg).await.unwrap();
 
         assert_eq!(
             outcome,
@@ -1771,34 +1700,10 @@ mod tests {
         )
         .unwrap();
 
-        let err = execute(RunConfig {
-            prompt,
-            input: None,
-            output: None,
-            include_dirs: Vec::new(),
-            plugins: vec![PluginArg::File(dir.join("missing_plugin.dylib"))],
-            no_user_plugins: true,
-            no_system_plugins: true,
-            no_default_plugins: false,
-            check: true,
-            offline: false,
-            trace: None,
-            workdir: None,
-            gateway_url: None,
-            gateway_key: None,
-            brave_key: None,
-            search_rps: None,
-            model: None,
-            timeout_secs: None,
-            journal: None,
-            stop: None,
-            task_id: None,
-            dump_store: None,
-            replay: None,
-        })
-        .await
-        .err()
-        .unwrap();
+        let mut cfg = test_config(prompt);
+        cfg.check = true;
+        cfg.common.plugin_files = vec![dir.join("missing_plugin.dylib")];
+        let err = execute(cfg).await.err().unwrap();
 
         assert_eq!(err.diagnostic.exit_code(), EXIT_PLUGIN);
         assert_eq!(err.diagnostic.code(), "plugin.load_failed");
@@ -1843,34 +1748,12 @@ mod tests {
         )
         .unwrap();
 
-        // Pause after Step2 and dump store snapshot.
-        let paused = execute(RunConfig {
-            prompt: prompt.clone(),
-            input: None,
-            output: None,
-            include_dirs: Vec::new(),
-            plugins: Vec::new(),
-            no_user_plugins: true,
-            no_system_plugins: true,
-            no_default_plugins: false,
-            check: false,
-            offline: true,
-            trace: None,
-            workdir: None,
-            gateway_url: None,
-            gateway_key: None,
-            brave_key: None,
-            search_rps: None,
-            model: None,
-            timeout_secs: None,
-            journal: Some(journal_path.clone()),
-            stop: Some(StopArg::AfterSection(String::from("Step2"))),
-            task_id: None,
-            dump_store: Some(dump_dir.clone()),
-            replay: None,
-        })
-        .await
-        .unwrap();
+        let mut pause_cfg = test_config(prompt.clone());
+        pause_cfg.common.offline = true;
+        pause_cfg.common.journal = Some(journal_path.clone());
+        pause_cfg.common.stop = Some(StopArg::AfterSection(String::from("Step2")));
+        pause_cfg.common.dump_store = Some(dump_dir.clone());
+        let paused = execute(pause_cfg).await.unwrap();
 
         let RunOutcome::Paused {
             run_id,
@@ -1893,7 +1776,6 @@ mod tests {
         );
         assert!(!dump_dir.join("store/0/s3.md").exists());
 
-        // Edit Step3 and replay from PauseOrEnd.
         fs::write(
             &prompt,
             "---\nname: pipe\ndescription: Pipeline\nrunvil: 0\n---\n\n\
@@ -1903,37 +1785,16 @@ mod tests {
         )
         .unwrap();
 
-        let completed = execute(RunConfig {
-            prompt,
-            input: None,
-            output: None,
-            include_dirs: Vec::new(),
-            plugins: Vec::new(),
-            no_user_plugins: true,
-            no_system_plugins: true,
-            no_default_plugins: false,
-            check: false,
-            offline: true,
-            trace: None,
-            workdir: None,
-            gateway_url: None,
-            gateway_key: None,
-            brave_key: None,
-            search_rps: None,
-            model: None,
-            timeout_secs: None,
-            journal: Some(journal_path),
-            stop: None,
-            task_id: None,
-            dump_store: Some(dump_dir.clone()),
-            replay: Some(ReplaySource {
-                parent_run_id: run_id,
-                fork_point: ForkPoint::PauseOrEnd,
-                fallback_args: None,
-            }),
-        })
-        .await
-        .unwrap();
+        let mut replay_cfg = test_config(prompt);
+        replay_cfg.common.offline = true;
+        replay_cfg.common.journal = Some(journal_path);
+        replay_cfg.common.dump_store = Some(dump_dir.clone());
+        replay_cfg.replay = Some(ReplaySource {
+            parent_run_id: run_id,
+            fork_point: ForkPoint::PauseOrEnd,
+            fallback_args: None,
+        });
+        let completed = execute(replay_cfg).await.unwrap();
 
         let RunOutcome::Completed {
             output,
@@ -2058,33 +1919,12 @@ mod tests {
         )
         .unwrap();
 
-        let outcome = execute(RunConfig {
-            prompt,
-            input: None,
-            output: None,
-            include_dirs: Vec::new(),
-            plugins: Vec::new(),
-            no_user_plugins: true,
-            no_system_plugins: true,
-            no_default_plugins: false,
-            check: false,
-            offline: true,
-            trace: Some(TraceTarget::File(trace_path.clone())),
-            workdir: None,
-            gateway_url: None,
-            gateway_key: None,
-            brave_key: Some(String::from(secret)),
-            search_rps: Some(5.0),
-            model: None,
-            timeout_secs: None,
-            journal: None,
-            stop: None,
-            task_id: None,
-            dump_store: None,
-            replay: None,
-        })
-        .await
-        .unwrap();
+        let mut cfg = test_config(prompt);
+        cfg.common.offline = true;
+        cfg.common.trace = Some(TraceTarget::File(trace_path.clone()));
+        cfg.common.brave_key = Some(String::from(secret));
+        cfg.common.search_rps = Some(5.0);
+        let outcome = execute(cfg).await.unwrap();
 
         let RunOutcome::Completed { output, .. } = outcome else {
             panic!("expected Completed");
@@ -2098,6 +1938,38 @@ mod tests {
         assert!(!trace_text.contains(secret), "{trace_text}");
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn test_config(prompt: PathBuf) -> RunConfig {
+        RunConfig {
+            prompt,
+            check: false,
+            common: CommonRunArgs {
+                input: None,
+                output: None,
+                include_dirs: Vec::new(),
+                plugin_dirs: Vec::new(),
+                plugin_files: Vec::new(),
+                no_user_plugins: true,
+                no_system_plugins: true,
+                no_default_plugins: false,
+                offline: false,
+                trace: None,
+                workdir: None,
+                gateway_url: None,
+                gateway_key: None,
+                brave_key: None,
+                search_rps: None,
+                model: None,
+                timeout_secs: None,
+                journal: None,
+                stop: None,
+                task_id: None,
+                dump_store: None,
+                error_format: ErrorFormat::Text,
+            },
+            replay: None,
+        }
     }
 
     fn temp_dir(label: &str) -> PathBuf {

@@ -1,4 +1,3 @@
-use std::env;
 use std::path::PathBuf;
 
 use runvil::harness::{Record, RecordKind, RunId};
@@ -10,19 +9,7 @@ use serde_json::{Map, Value, json};
 use crate::cli::{InspectArgs, RunsArgs};
 use crate::diagnostics::{Diagnostic, EXIT_RUNTIME, EXIT_USAGE_OR_CHECK};
 use crate::redact::Redactor;
-use crate::runner::{DEFAULT_JOURNAL_PATH, journal_diagnostic};
-
-pub fn resolve_journal_path(explicit: Option<&PathBuf>) -> PathBuf {
-    explicit
-        .cloned()
-        .or_else(|| {
-            env::var("RUNVIL_JOURNAL")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_JOURNAL_PATH))
-}
+use crate::runner::{journal_diagnostic, resolve_journal_path};
 
 pub async fn run_list(args: RunsArgs, redactor: &Redactor) -> Result<String, Diagnostic> {
     let path = resolve_journal_path(args.journal.as_ref());
@@ -411,17 +398,7 @@ fn render_inspect_text(
         } else {
             for (chain, entries) in &files.stores {
                 for (path, bytes) in entries {
-                    out.push_str(&format!(
-                        "\n--- store/{chain}/{path} ({} bytes) ---\n",
-                        bytes.len()
-                    ));
-                    match std::str::from_utf8(bytes) {
-                        Ok(text) => out.push_str(text),
-                        Err(_) => out.push_str(&format!("<binary {} bytes>", bytes.len())),
-                    }
-                    if !out.ends_with('\n') {
-                        out.push('\n');
-                    }
+                    append_file_dump(&mut out, &format!("store/{chain}"), path, bytes);
                 }
             }
         }
@@ -433,14 +410,7 @@ fn render_inspect_text(
             out.push_str("\n  (empty)");
         } else {
             for (path, bytes) in &files.vfs {
-                out.push_str(&format!("\n--- vfs/{path} ({} bytes) ---\n", bytes.len()));
-                match std::str::from_utf8(bytes) {
-                    Ok(text) => out.push_str(text),
-                    Err(_) => out.push_str(&format!("<binary {} bytes>", bytes.len())),
-                }
-                if !out.ends_with('\n') {
-                    out.push('\n');
-                }
+                append_file_dump(&mut out, "vfs", path, bytes);
             }
         }
     }
@@ -476,6 +446,20 @@ fn file_bytes_json(bytes: &[u8]) -> Value {
 
 fn task_matches(filter: Option<&str>, actual: &str) -> bool {
     filter.is_none_or(|expected| expected == actual)
+}
+
+fn append_file_dump(out: &mut String, prefix: &str, path: &str, bytes: &[u8]) {
+    out.push_str(&format!(
+        "\n--- {prefix}/{path} ({} bytes) ---\n",
+        bytes.len()
+    ));
+    match std::str::from_utf8(bytes) {
+        Ok(text) => out.push_str(text),
+        Err(_) => out.push_str(&format!("<binary {} bytes>", bytes.len())),
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
 }
 
 fn truncate_preview(text: &str, max_chars: usize) -> String {

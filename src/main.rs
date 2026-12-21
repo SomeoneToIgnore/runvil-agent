@@ -16,7 +16,7 @@ use std::process::ExitCode;
 use runvil::harness::RunId;
 use runvil_journal::ForkPoint;
 
-use crate::cli::{ErrorFormat, ForkCutoff, ParseOutcome, ReplayArgs, USAGE};
+use crate::cli::{ErrorFormat, ForkCutoff, ParseOutcome, ReplayArgs};
 use crate::diagnostics::{Diagnostic, EXIT_RUNTIME, EXIT_USAGE_OR_CHECK};
 use crate::redact::Redactor;
 use crate::runner::{ReplaySource, RunConfig, RunOutcome};
@@ -30,15 +30,15 @@ async fn main() -> ExitCode {
             let diag = Diagnostic::from_cli_error(&error);
             eprintln!("{}", diag.render(error.error_format, &redactor));
             if error.error_format == ErrorFormat::Text {
-                eprintln!("\n{USAGE}");
+                eprintln!("\n{}", cli::usage());
             }
             return ExitCode::from(EXIT_USAGE_OR_CHECK);
         }
     };
 
     match outcome {
-        ParseOutcome::Help => {
-            println!("{USAGE}");
+        ParseOutcome::Help(text) => {
+            print!("{text}");
             ExitCode::SUCCESS
         }
         ParseOutcome::Runs(args) => {
@@ -65,30 +65,11 @@ async fn main() -> ExitCode {
         }
         ParseOutcome::Replay(args) => run_replay(*args).await,
         ParseOutcome::Run(cli_args) => {
-            let error_format = cli_args.error_format;
+            let error_format = cli_args.common.error_format;
             let config = RunConfig {
                 prompt: cli_args.prompt,
-                input: cli_args.input,
-                output: cli_args.output,
-                include_dirs: cli_args.include_dirs,
-                plugins: cli_args.plugins,
-                no_user_plugins: cli_args.no_user_plugins,
-                no_system_plugins: cli_args.no_system_plugins,
-                no_default_plugins: cli_args.no_default_plugins,
                 check: cli_args.check,
-                offline: cli_args.offline,
-                trace: cli_args.trace,
-                workdir: cli_args.workdir,
-                gateway_url: cli_args.gateway_url,
-                gateway_key: cli_args.gateway_key,
-                brave_key: cli_args.brave_key,
-                search_rps: cli_args.search_rps,
-                model: cli_args.model,
-                timeout_secs: cli_args.timeout_secs,
-                journal: cli_args.journal,
-                stop: cli_args.stop,
-                task_id: cli_args.task_id,
-                dump_store: cli_args.dump_store,
+                common: cli_args.common,
                 replay: None,
             };
             finish_run(runner::execute(config).await, error_format)
@@ -96,10 +77,13 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run_replay(args: ReplayArgs) -> ExitCode {
-    let error_format = args.error_format;
-    let redactor = runner::env_redactor(args.gateway_key.as_deref(), args.brave_key.as_deref());
-    let journal_path = inspect::resolve_journal_path(args.journal.as_ref());
+async fn run_replay(mut args: ReplayArgs) -> ExitCode {
+    let error_format = args.common.error_format;
+    let redactor = runner::env_redactor(
+        args.common.gateway_key.as_deref(),
+        args.common.brave_key.as_deref(),
+    );
+    let journal_path = runner::resolve_journal_path(args.common.journal.as_ref());
 
     let journal = match runvil_journal::Journal::open_existing(&journal_path).await {
         Ok(Some(journal)) => journal,
@@ -134,8 +118,13 @@ async fn run_replay(args: ReplayArgs) -> ExitCode {
     let prompt = args
         .prompt_override
         .unwrap_or_else(|| PathBuf::from(&parent_info.launch.prompt));
-    let model = args.model.or(parent_info.launch.model);
-    let fallback_args = args.input.is_none().then_some(parent_info.launch.args);
+    args.common.model = args.common.model.or(parent_info.launch.model);
+    args.common.journal = Some(journal_path);
+    let fallback_args = args
+        .common
+        .input
+        .is_none()
+        .then_some(parent_info.launch.args);
 
     let fork_point = match args.cutoff {
         ForkCutoff::PauseOrEnd => ForkPoint::PauseOrEnd,
@@ -162,27 +151,8 @@ async fn run_replay(args: ReplayArgs) -> ExitCode {
 
     let config = RunConfig {
         prompt,
-        input: args.input,
-        output: args.output,
-        include_dirs: args.include_dirs,
-        plugins: args.plugins,
-        no_user_plugins: args.no_user_plugins,
-        no_system_plugins: args.no_system_plugins,
-        no_default_plugins: args.no_default_plugins,
         check: false,
-        offline: args.offline,
-        trace: args.trace,
-        workdir: args.workdir,
-        gateway_url: args.gateway_url,
-        gateway_key: args.gateway_key,
-        brave_key: args.brave_key,
-        search_rps: args.search_rps,
-        model,
-        timeout_secs: args.timeout_secs,
-        journal: Some(journal_path),
-        stop: args.stop,
-        task_id: args.task_id,
-        dump_store: args.dump_store,
+        common: args.common,
         replay: Some(ReplaySource {
             parent_run_id: parent_id,
             fork_point,

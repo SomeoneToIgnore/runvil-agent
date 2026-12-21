@@ -94,22 +94,14 @@ impl PluginFinder {
                 Err(error) => return Err(plugin_dir_error(&dir, tier, &error)),
             };
 
-            for path in listed {
-                let Some(file_name) = path.file_name().map(OsStr::to_os_string) else {
-                    continue;
-                };
-                if let Some(winner) = seen_file_names.get(&file_name) {
-                    warnings.push(format!(
-                        "duplicate plugin {} found in {}; using {}",
-                        file_name.to_string_lossy(),
-                        dir.to_string_lossy(),
-                        winner.to_string_lossy(),
-                    ));
-                    continue;
-                }
-                seen_file_names.insert(file_name, path.clone());
-                files.push(DiscoveredPluginFile { path, tier });
-            }
+            collect_dir_plugins(
+                &dir,
+                tier,
+                listed,
+                &mut seen_file_names,
+                &mut files,
+                &mut warnings,
+            );
         }
 
         Ok(DiscoveredPlugins {
@@ -147,25 +139,14 @@ impl PluginFinder {
             searched_dirs.push(dir.clone());
             let listed = list_plugin_files(dir)
                 .map_err(|error| plugin_dir_error(dir, PluginTier::CliDir, &error))?;
-            for path in listed {
-                let Some(file_name) = path.file_name().map(OsStr::to_os_string) else {
-                    continue;
-                };
-                if let Some(winner) = seen_file_names.get(&file_name) {
-                    warnings.push(format!(
-                        "duplicate plugin {} found in {}; using {}",
-                        file_name.to_string_lossy(),
-                        dir.to_string_lossy(),
-                        winner.to_string_lossy(),
-                    ));
-                    continue;
-                }
-                seen_file_names.insert(file_name, path.clone());
-                files.push(DiscoveredPluginFile {
-                    path,
-                    tier: PluginTier::CliDir,
-                });
-            }
+            collect_dir_plugins(
+                dir,
+                PluginTier::CliDir,
+                listed,
+                &mut seen_file_names,
+                &mut files,
+                &mut warnings,
+            );
         }
 
         Ok(DiscoveredPlugins {
@@ -174,6 +155,32 @@ impl PluginFinder {
             warnings,
             load_builtins: false,
         })
+    }
+}
+
+fn collect_dir_plugins(
+    dir: &Path,
+    tier: PluginTier,
+    listed: Vec<PathBuf>,
+    seen_file_names: &mut BTreeMap<OsString, PathBuf>,
+    files: &mut Vec<DiscoveredPluginFile>,
+    warnings: &mut Vec<String>,
+) {
+    for path in listed {
+        let Some(file_name) = path.file_name().map(OsStr::to_os_string) else {
+            continue;
+        };
+        if let Some(winner) = seen_file_names.get(&file_name) {
+            warnings.push(format!(
+                "duplicate plugin {} found in {}; using {}",
+                file_name.to_string_lossy(),
+                dir.to_string_lossy(),
+                winner.to_string_lossy(),
+            ));
+            continue;
+        }
+        seen_file_names.insert(file_name, path.clone());
+        files.push(DiscoveredPluginFile { path, tier });
     }
 }
 

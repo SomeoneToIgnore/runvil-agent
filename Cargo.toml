@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 bashkit-plugin = { package = "plugin-bashkit", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-bashkit", rev = "5dc451f6239daeca060602e09f42faa9efed89bc", default-features = false }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 harness-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "9a1e583be10773de51eaaf591c32a8384104eb96" }
 runvil = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "9a1e583be10773de51eaaf591c32a8384104eb96" }
 runvil-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "9a1e583be10773de51eaaf591c32a8384104eb96" }
