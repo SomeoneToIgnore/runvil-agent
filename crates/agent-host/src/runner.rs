@@ -12,11 +12,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use harness_client::{TokioTimer, WebSearchResource};
-use runvil::harness::{HostResources, Plugin, RunId, RunRecorder};
+use runvil::harness::{HostResources, Plugin, PromptSet, RunId, RunRecorder};
 use runvil::vfs::{RealBackend, VfsRef};
 use runvil::{
-    Error, ErrorCode, ErrorFact, Harness, Host, Prompt, PromptFinder, RunControl, RunReport,
-    RunSetup,
+    Error, ErrorCode, ErrorFact, Harness, HelpScope, Host, Prompt, PromptFinder, RunControl,
+    RunReport, RunSetup,
 };
 use runvil_client::{make_failure_error, with_fact};
 use runvil_journal::{
@@ -263,6 +263,69 @@ struct ExecEnv {
     assets: PreparedAssets,
     jstate: JournalState,
     redactor: Redactor,
+}
+
+/// Renders Markdown documentation for `topics` (defaulting an empty slice to
+/// [`HelpScope::Index`]) over the Plugins configured by `plugins`.
+///
+/// # Errors
+/// Returns [`HostFailure`] if plugin discovery fails or any requested help
+/// scope is unknown or unavailable.
+pub fn render_help(plugins: &PluginOptions, topics: &[String]) -> Result<String, HostFailure> {
+    let redactor = Redactor::from_env(None, None);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let discovered = discover_plugins(&PluginSearchConfig {
+        prompt_dir: cwd,
+        cli_dirs: plugins.dirs.clone(),
+        cli_files: plugins.files.clone(),
+        user_dir: default_user_plugin_dir(),
+        system_dir: sys::default_system_plugin_dir(),
+        allow_user_dir: !plugins.no_user && !plugins.no_default,
+        allow_system_dir: !plugins.no_system && !plugins.no_default,
+        allow_builtins: !plugins.no_default,
+    })
+    .map_err(|error| {
+        HostFailure::new(
+            HostError::Plugin {
+                error: Box::new(error),
+                notes: Vec::new(),
+                extra_facts: Vec::new(),
+            },
+            redactor.clone(),
+            String::new(),
+            true,
+        )
+    })?;
+    let mut builder = Host::builder(Arc::new(PromptSet::new()));
+    for file in &discovered.files {
+        builder = builder.with_plugin_file(&file.path);
+    }
+    if discovered.load_builtins {
+        builder = builder
+            .with_plugin(runvil_plugin_sdk::entry::<std_plugin::Std>)
+            .with_plugin(runvil_plugin_sdk::entry::<web_plugin::Web>)
+            .with_plugin(runvil_plugin_sdk::entry::<urls_plugin::Urls>)
+            .with_plugin(runvil_plugin_sdk::entry::<lexical_plugin::Lexical>);
+    }
+    let host = builder.build();
+    let scopes: Vec<HelpScope<'_>> = topics.iter().map(|t| HelpScope::from(t.as_str())).collect();
+    host.help(&scopes).map_err(|error| {
+        let error = if error.code == ErrorCode::InvalidValue {
+            with_fact(error, ErrorFact::Reason, "help_scope")
+        } else {
+            error
+        };
+        HostFailure::new(
+            HostError::Parse {
+                error: Box::new(error),
+                notes: Vec::new(),
+                extra_facts: Vec::new(),
+            },
+            redactor,
+            String::new(),
+            true,
+        )
+    })
 }
 
 /// Executes, checks, or replays a Runvil prompt according to `request`.
@@ -1086,8 +1149,8 @@ fn build_host(
             .with_plugin(runvil_plugin_sdk::entry::<std_plugin::Std>)
             .with_plugin(runvil_plugin_sdk::entry::<web_plugin::Web>)
             .with_plugin(runvil_plugin_sdk::entry::<urls_plugin::Urls>)
-            .with_plugin(runvil_plugin_sdk::entry::<lexical_plugin::Lexical>)
-            // .with_plugin(runvil_plugin_sdk::entry::<bashkit_plugin::Bashkit>);
+            .with_plugin(runvil_plugin_sdk::entry::<lexical_plugin::Lexical>);
+        // .with_plugin(runvil_plugin_sdk::entry::<bashkit_plugin::Bashkit>);
     }
     if let Some(session) = session.cloned() {
         builder = builder.with_rust_plugin(move |registry| session.wrap_packs(registry));
@@ -1392,7 +1455,7 @@ mod tests {
             RunOutcome::CheckPassed {
                 prompt_name: String::from("diligence.md"),
                 included_prompts: 0,
-                plugins_loaded: 5,
+                plugins_loaded: 4,
                 warnings: Vec::new(),
             }
         );
@@ -1473,7 +1536,7 @@ mod tests {
         let prompt = dir.join("main.md");
         fs::write(
             &prompt,
-            "---\nname: main\ndescription: Uses plugins\nrunvil: 0\nuses: [std, urls, lexical, bash]\n---\n\n## Run\n\n```lua\nlocal parsed = urls.parse('https://abc.xyz/investor')\nassert(lexical.normalize('  a\u{2014}b  ') == 'a - b')\nlocal text = tools.call('std/read', { path = '/note.txt' })\nlocal sh = tools.call('bash/shell', { command = 'printf super-secret-key-xyz' })\nreturn parsed.host .. '|' .. text .. '|' .. (sh:find('super-secret', 1, true) and 'ok' or 'no')\n```\n",
+            "---\nname: main\ndescription: Uses plugins\nrunvil: 0\nuses: [std, urls, lexical]\n---\n\n## Run\n\n```lua\nlocal parsed = urls.parse('https://abc.xyz/investor')\nassert(lexical.normalize('  a\u{2014}b  ') == 'a - b')\nlocal text = tools.call('std/read', { path = '/note.txt' })\ntools.call('std/write', { path = '/secret.txt', contents = 'super-secret-key-xyz' })\nlocal sec = tools.call('std/read', { path = '/secret.txt' })\nreturn parsed.host .. '|' .. text .. '|' .. (sec:find('super-secret', 1, true) and 'ok' or 'no')\n```\n",
         )
         .unwrap();
 

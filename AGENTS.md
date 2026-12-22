@@ -4,6 +4,7 @@ Standalone CLI Host workspace for running, checking, recording, replaying, and d
 
 - For reading, writing, and debugging Runvil `.md` prompts (frontmatter, sections, Lua 5.5 sandbox, `models`/`messages`/`tools`/`store`/`tasks`, built-in Packs, and errors), load `LANGUAGE.md`.
 - For operating `runvil-agent` (all subcommands, flags, breakpoints, prefix replay, store inspection, exit codes, and debugging workflows), load `CLI.md`.
+- Documentation sync rule: whenever CLI flags, subcommands, exit codes, or workflows change in `crates/runvil-agent`, update `CLI.md` and the `--help-model` workflow card (`MODEL_WORKFLOW_CARD` in `crates/runvil-agent/src/main.rs`) in the same change.
 
 ## Workspace Structure & Rules
 

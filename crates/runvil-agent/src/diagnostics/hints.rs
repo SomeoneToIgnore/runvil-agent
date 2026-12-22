@@ -63,6 +63,11 @@ fn classify_special_reason(
             String::from("cli.invalid_path"),
             String::from("Pass a local UTF-8 `.md` file path as `<PROMPT_FILE>`."),
         )),
+        "help_scope" => Some((
+            ExitKind::UsageOrCheck,
+            String::from("cli.unknown_help_scope"),
+            String::from("Run `runvil-agent doc` to list valid help scopes."),
+        )),
         "include_dir" => Some((
             ExitKind::UsageOrCheck,
             String::from("cli.include_dir_invalid"),

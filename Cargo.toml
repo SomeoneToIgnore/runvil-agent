@@ -11,24 +11,24 @@ repository = "https://github.com/cppalliance/runvil-agent"
 
 [workspace.dependencies]
 agent-host = { path = "crates/agent-host", version = "0.0.0" }
-bashkit-plugin = { package = "plugin-bashkit", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-bashkit", rev = "5dc451f6239daeca060602e09f42faa9efed89bc", default-features = false }
+bashkit-plugin = { package = "plugin-bashkit", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-bashkit", rev = "f6b2a3a485efe6384a458953a40826fd59595abe", default-features = false }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
-harness-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "4758c3d247b358f10b945327b994427205830166" }
-lexical-plugin = { package = "plugin-lexical", version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "4758c3d247b358f10b945327b994427205830166", default-features = false }
+harness-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "7e8ad6d4132ed24173131dc9158e7d6710d7b34f" }
+lexical-plugin = { package = "plugin-lexical", version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "7e8ad6d4132ed24173131dc9158e7d6710d7b34f", default-features = false }
 proc-macro2 = { version = "1", features = ["span-locations"] }
-runvil = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "4758c3d247b358f10b945327b994427205830166" }
-runvil-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "4758c3d247b358f10b945327b994427205830166" }
-runvil-journal = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "4758c3d247b358f10b945327b994427205830166" }
-runvil-plugin-sdk = { version = "0.10.0", git = "https://github.com/cppalliance/runvil-plugin-api", rev = "626bd548706a1ab05b4eea5d218a5ad3723642ed" }
+runvil = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "7e8ad6d4132ed24173131dc9158e7d6710d7b34f" }
+runvil-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "7e8ad6d4132ed24173131dc9158e7d6710d7b34f" }
+runvil-journal = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "7e8ad6d4132ed24173131dc9158e7d6710d7b34f" }
+runvil-plugin-sdk = { version = "0.11.0", git = "https://github.com/cppalliance/runvil-plugin-api", rev = "f962f49bb090d786df985c78e51b75c67770a9b1" }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-std-plugin = { package = "plugin-std", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-std", rev = "a0a1e3f7388ad60131d7ed35afff0cc970a25a36", default-features = false }
+std-plugin = { package = "plugin-std", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-std", rev = "555254a284bedf68eeaee61ef3b72f9f63eccb02", default-features = false }
 syn = { version = "3", features = ["full"] }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "signal", "time"] }
 toml = "1"
-urls-plugin = { package = "plugin-urls", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-urls", rev = "7d06cff85f7c571589707614628a5b4514842a6d", default-features = false }
-web-plugin = { package = "plugin-web", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-web", rev = "b6ee439227a80ed1f41698d14b566916e2d1433d", default-features = false }
+urls-plugin = { package = "plugin-urls", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-urls", rev = "be067ee3e8ed158517a8e1210d7c531b9afeb8ea", default-features = false }
+web-plugin = { package = "plugin-web", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-web", rev = "c0bcdeb75bec32695f78ae5c64a68ae813552808", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

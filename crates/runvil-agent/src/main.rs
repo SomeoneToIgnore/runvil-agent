@@ -16,11 +16,25 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use agent_host::{HostFailure, Redactor, RunOutcome};
+use agent_host::{HostFailure, PluginOptions, Redactor, RunOutcome};
 use runvil::ErrorCode;
 
 use crate::cli::ParseOutcome;
 use crate::diagnostics::{Diagnostic, ErrorFormat, ExitKind};
+
+const MODEL_WORKFLOW_CARD: &str = "\
+# Operating `runvil-agent` (Model Entry Card)
+
+Core commands:
+- Static check (offline, instant): `runvil-agent <PROMPT_FILE> --check --error-format json`
+- Run with journal + breakpoint: `runvil-agent <PROMPT_FILE> --journal .runvil/journal.db --stop-after <Section> --dump-store ./snap`
+- Inspect recorded run: `runvil-agent inspect <RUN_ID> --effects --events --json`
+- Replay earlier stages from SQLite: `runvil-agent replay <RUN_ID> --until-before <Section>`
+- Read language, Pack, and tool docs: `runvil-agent doc <scope> [scope ...]` (for example `runvil-agent doc all`, `runvil-agent doc engine web urls`, or `runvil-agent doc std/read`)
+
+---
+
+";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -42,6 +56,17 @@ async fn main() -> ExitCode {
         ParseOutcome::Help(text) => {
             print!("{text}");
             ExitCode::SUCCESS
+        }
+        ParseOutcome::HelpModel => match agent_host::render_help(&PluginOptions::default(), &[]) {
+            Ok(index) => emit_stdout(&format!("{MODEL_WORKFLOW_CARD}{index}"), ErrorFormat::Text),
+            Err(failure) => finish_run(Err(failure), ErrorFormat::Text),
+        },
+        ParseOutcome::Doc(args) => {
+            let plugins = args.plugin_options();
+            match agent_host::render_help(&plugins, &args.topics) {
+                Ok(markdown) => emit_stdout(&markdown, args.error_format),
+                Err(failure) => finish_run(Err(failure), args.error_format),
+            }
         }
         ParseOutcome::Runs(args) => {
             let redactor = Redactor::from_env(None, None);

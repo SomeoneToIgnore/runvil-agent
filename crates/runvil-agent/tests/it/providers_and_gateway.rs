@@ -56,7 +56,7 @@ fn timeout_cancels_run_flushes_trace_and_exits_with_code_4() {
     let prompt = dir.join("slow.md");
     fs::write(
         &prompt,
-        "---\nname: slow\ndescription: Sleeps\nrunvil: 0\nuses: [bash]\n---\n\n## Run\n\n```lua\nreturn tools.call('bash/shell', { command = 'sleep 5' })\n```\n",
+        "---\nname: slow\ndescription: Sleeps\nrunvil: 0\n---\n\n## Run\n\n```lua\nlocal t = tasks.spawn('Wait')\ntasks.join_any({ t }, { timeout = 5 })\ntasks.cancel(t)\nreturn 'done'\n```\n\n### Wait\n\n```lua\nreturn tasks.receive()\n```\n",
     )
     .unwrap();
     let trace_path = dir.join("timeout.jsonl");

@@ -97,7 +97,7 @@ fn check_and_run_multi_file_includes_and_missing_include_diagnostic() {
     assert_eq!(String::from_utf8(ok_check.stdout).unwrap(), "");
     assert_eq!(
         String::from_utf8(ok_check.stderr).unwrap().trim(),
-        "ok: main.md (1 included prompt, 5 plugins loaded)"
+        "ok: main.md (1 included prompt, 4 plugins loaded)"
     );
 
     let ok_run = bin()
@@ -421,4 +421,68 @@ fn shipped_briefer_prompt_passes_static_check() {
         .unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.status.code(), Some(0), "{stderr}");
+}
+
+#[test]
+fn help_model_and_doc_subcommand_render_index_full_and_subsets() {
+    let model = bin().arg("--help-model").output().unwrap();
+    let model_out = String::from_utf8(model.stdout).unwrap();
+    let model_err = String::from_utf8(model.stderr).unwrap();
+    assert_eq!(model.status.code(), Some(0), "{model_err}");
+    assert!(model_out.contains("# Operating `runvil-agent` (Model Entry Card)"));
+    assert!(model_out.contains("# Runvil Help Index"));
+    assert!(model_out.contains("`runvil/std` (`uses: std`"));
+    assert!(model_out.contains("`runvil/urls` (`uses: urls`"));
+    assert!(model_out.contains("`runvil/lexical` (`uses: lexical`"));
+    assert!(model_out.contains("`runvil/web` (`uses: web`"));
+
+    let index = bin()
+        .args(["doc", "--no-user-plugins", "--no-system-plugins"])
+        .output()
+        .unwrap();
+    assert_eq!(index.status.code(), Some(0));
+    let index_out = String::from_utf8(index.stdout).unwrap();
+    assert!(index_out.starts_with("# Runvil Help Index"));
+
+    let subset = bin()
+        .args([
+            "doc",
+            "engine",
+            "urls",
+            "std/read",
+            "--no-user-plugins",
+            "--no-system-plugins",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(subset.status.code(), Some(0));
+    let subset_out = String::from_utf8(subset.stdout).unwrap();
+    assert!(subset_out.contains("# Runvil Prompt Language Reference"));
+    assert!(subset_out.contains("# `runvil/urls` (`uses: urls`)"));
+    assert!(subset_out.contains("urls.parse"));
+    assert!(subset_out.contains("# `std/read` (wire name: `Read`)"));
+    assert!(subset_out.contains("\"required\""));
+
+    let full = bin()
+        .args(["doc", "all", "--no-user-plugins", "--no-system-plugins"])
+        .output()
+        .unwrap();
+    assert_eq!(full.status.code(), Some(0));
+    let full_out = String::from_utf8(full.stdout).unwrap();
+    assert!(full_out.contains("lexical.bm25"));
+    assert!(full_out.contains("`web/fetch`"));
+    assert!(full_out.contains("`web/search`"));
+
+    let bad = bin()
+        .args([
+            "doc",
+            "no-such-scope",
+            "--no-user-plugins",
+            "--no-system-plugins",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    let bad_err = String::from_utf8(bad.stderr).unwrap();
+    assert!(bad_err.contains("no-such-scope"));
 }

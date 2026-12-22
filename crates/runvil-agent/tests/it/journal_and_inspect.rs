@@ -228,11 +228,15 @@ fn end_to_end_step_and_continue_loop_across_processes() {
     let snap = dir.join("snap");
     let prompt = dir.join("steps.md");
 
+    let workdir = dir.join("work");
+    fs::create_dir_all(&workdir).unwrap();
+    fs::write(workdir.join("one.txt"), "one").unwrap();
+    fs::write(workdir.join("two.txt"), "two").unwrap();
     fs::write(
         &prompt,
-        "---\nname: steps\ndescription: Multi-step offline with bash plugin\nrunvil: 0\nuses: [bash]\n---\n\n\
-         ## Step1\n\n```lua\nlocal a = tools.call('bash/shell', { command = 'printf one' })\nstore.write('a.md', a)\nvar.a = a\n```\n\n\
-         ## Step2\n\n```lua\nlocal b = tools.call('bash/shell', { command = 'printf two' })\nstore.write('b.md', var.a .. '+' .. b)\nvar.b = store.read('b.md')\n```\n\n\
+        "---\nname: steps\ndescription: Multi-step offline with std plugin\nrunvil: 0\nuses: [std]\n---\n\n\
+         ## Step1\n\n```lua\nlocal a = tools.call('std/read', { path = '/one.txt' })\nstore.write('a.md', a)\nvar.a = a\n```\n\n\
+         ## Step2\n\n```lua\nlocal b = tools.call('std/read', { path = '/two.txt' })\nstore.write('b.md', var.a .. '+' .. b)\nvar.b = store.read('b.md')\n```\n\n\
          ## Step3\n\n```lua\nstore.write('c.md', var.b .. '+three')\nreturn store.read('c.md')\n```\n",
     )
     .unwrap();
@@ -242,6 +246,8 @@ fn end_to_end_step_and_continue_loop_across_processes() {
         .arg("run")
         .arg(&prompt)
         .arg("--offline")
+        .arg("--workdir")
+        .arg(&workdir)
         .arg("--journal")
         .arg(&journal)
         .arg("--step-section")
@@ -259,6 +265,8 @@ fn end_to_end_step_and_continue_loop_across_processes() {
         .arg("step")
         .arg("1")
         .arg("--offline")
+        .arg("--workdir")
+        .arg(&workdir)
         .arg("--journal")
         .arg(&journal)
         .arg("--no-user-plugins")
@@ -278,6 +286,8 @@ fn end_to_end_step_and_continue_loop_across_processes() {
         .arg("continue")
         .arg("2")
         .arg("--offline")
+        .arg("--workdir")
+        .arg(&workdir)
         .arg("--journal")
         .arg(&journal)
         .arg("--dump-store")
@@ -521,7 +531,7 @@ fn stale_unfinished_run_and_forced_timeout_keep_journal_ready_while_live_lock_su
     .unwrap();
     fs::write(
         &slow_prompt,
-        "---\nname: slow\ndescription: Forced timeout prompt\nrunvil: 0\nuses: [bash]\n---\n\n## Run\n\n```lua\nreturn tools.call('bash/shell', { command = 'sleep 5' })\n```\n",
+        "---\nname: slow\ndescription: Forced timeout prompt\nrunvil: 0\n---\n\n## Run\n\n```lua\nlocal t = tasks.spawn('Wait')\ntasks.join_any({ t }, { timeout = 5 })\ntasks.cancel(t)\nreturn 'done'\n```\n\n### Wait\n\n```lua\nreturn tasks.receive()\n```\n",
     )
     .unwrap();
 

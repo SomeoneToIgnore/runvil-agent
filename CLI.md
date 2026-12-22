@@ -19,9 +19,13 @@ runvil-agent step <RUN_ID> [PROMPT_FILE] [--effect] [OPTIONS]
 runvil-agent continue <RUN_ID> [PROMPT_FILE] [OPTIONS]
 runvil-agent runs [--journal <PATH>] [--json]
 runvil-agent inspect <RUN_ID> [INSPECT_OPTIONS]
+runvil-agent --help-model
+runvil-agent doc [TOPIC...] [PLUGIN_OPTIONS]
 ```
 
 - `run` is optional; bare `runvil-agent <PROMPT_FILE> [OPTIONS]` is identical to `runvil-agent run <PROMPT_FILE> [OPTIONS]`.
+- `--help-model` prints a compact model entry card combining core CLI commands with the Host's live help scope index (installed Packs, tool IDs, prelude availability, and approximate sizes).
+- `doc [TOPIC...]` renders Markdown documentation directly from `runvil::Host::help`: omit topics for `index`, pass `all` for the full manual (Engine reference, every installed Pack's full tool JSON schemas, authoring notes, and prelude docs), or pass one or more scopes such as `engine`, `web`, `urls`, `lexical`, `runvil/std`, or `std/read`.
 - `replay`, `step`, and `continue` read `<RUN_ID>`'s saved prompt path, arguments, and model from the journal. Pass `[PROMPT_FILE]`, `--input`, `--input-file`, or `--model` only to override them. Each creates a new self-contained child run (`parent_run_id = <RUN_ID>`) and leaves the parent run untouched.
 
 ## Recommended AI Prompt-Authoring & Debug Loop

@@ -19,12 +19,69 @@ use crate::diagnostics::ErrorFormat;
 #[derive(Debug, PartialEq)]
 pub(crate) enum ParseOutcome {
     Help(String),
+    HelpModel,
+    Doc(Box<DocArgs>),
     Run {
         request: Box<RunRequest>,
         error_format: ErrorFormat,
     },
     Runs(RunsArgs),
     Inspect(Box<InspectArgs>),
+}
+
+#[derive(Debug, PartialEq, Eq, Args)]
+pub(crate) struct DocArgs {
+    #[arg(
+        value_name = "TOPIC",
+        help = "Help scopes (`index`, `all`, `engine`, `<pack>`, `<vendor>/<pack>`, or `<pack>/<tool>`); omit for index"
+    )]
+    pub(crate) topics: Vec<String>,
+    #[arg(
+        long = "plugins-dir",
+        value_name = "DIR",
+        value_parser = parse_non_empty_path,
+        help = "Additional directory to search for shared-library plugins"
+    )]
+    pub(crate) plugin_dirs: Vec<PathBuf>,
+    #[arg(
+        long = "plugin",
+        value_name = "PATH",
+        value_parser = parse_non_empty_path,
+        help = "Explicit plugin library path (disables implicit discovery)"
+    )]
+    pub(crate) plugin_files: Vec<PathBuf>,
+    #[arg(long = "no-user-plugins", help = "Skip ~/.runvil/plugins")]
+    pub(crate) no_user_plugins: bool,
+    #[arg(
+        long = "no-system-plugins",
+        help = "Skip the platform system plugins directory"
+    )]
+    pub(crate) no_system_plugins: bool,
+    #[arg(
+        long = "no-default-plugins",
+        help = "Skip user, system, and built-in linked plugins"
+    )]
+    pub(crate) no_default_plugins: bool,
+    #[arg(
+        long = "error-format",
+        value_enum,
+        default_value_t = ErrorFormat::Text,
+        value_name = "FMT",
+        help = "Diagnostic format on stderr: text (default) or json"
+    )]
+    pub(crate) error_format: ErrorFormat,
+}
+
+impl DocArgs {
+    pub(crate) fn plugin_options(&self) -> PluginOptions {
+        PluginOptions {
+            dirs: self.plugin_dirs.clone(),
+            files: self.plugin_files.clone(),
+            no_user: self.no_user_plugins,
+            no_system: self.no_system_plugins,
+            no_default: self.no_default_plugins,
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -250,6 +307,9 @@ where
     S: Into<String>,
 {
     let raw_args: Vec<String> = arguments.into_iter().map(Into::into).collect();
+    if raw_args.len() == 1 && raw_args[0] == "--help-model" {
+        return Ok(ParseOutcome::HelpModel);
+    }
     let (argv, hint_format) = prepare_argv(raw_args);
 
     let parsed = match RawCli::try_parse_from(argv) {
@@ -266,7 +326,9 @@ where
 fn prepare_argv(raw_args: Vec<String>) -> (Vec<String>, ErrorFormat) {
     let sub_name = match raw_args.first().map(String::as_str) {
         Some("-h" | "--help" | "help") => None,
-        Some(sub @ ("run" | "replay" | "step" | "continue" | "runs" | "inspect")) => Some((sub, 1)),
+        Some(sub @ ("run" | "replay" | "step" | "continue" | "runs" | "inspect" | "doc")) => {
+            Some((sub, 1))
+        }
         _ => Some(("run", 0)),
     };
 
@@ -352,13 +414,14 @@ fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
         }
         RawCommand::Runs(runs) => Ok(ParseOutcome::Runs(runs)),
         RawCommand::Inspect(inspect) => Ok(ParseOutcome::Inspect(inspect)),
+        RawCommand::Doc(doc) => Ok(ParseOutcome::Doc(doc)),
     }
 }
 
 #[derive(Parser)]
 #[command(
     name = "runvil-agent",
-    about = "Standalone CLI Host for running, checking, recording, replaying, and debugging Runvil .md prompts",
+    about = "Standalone CLI Host for running, checking, recording, replaying, and debugging Runvil .md prompts (use `--help-model` for a model entry card)",
     disable_version_flag = true
 )]
 struct RawCli {
@@ -382,6 +445,10 @@ enum RawCommand {
         about = "Inspect metadata, timeline, usage, events, effects, and stores of a recorded run"
     )]
     Inspect(Box<InspectArgs>),
+    #[command(
+        about = "Print Markdown language, Pack, and tool documentation (`index`, `all`, `engine`, `<pack>`, `<pack>/<tool>`)"
+    )]
+    Doc(Box<DocArgs>),
 }
 
 #[derive(Args)]
