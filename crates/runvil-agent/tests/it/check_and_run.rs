@@ -431,6 +431,9 @@ fn help_model_and_doc_subcommand_render_index_full_and_subsets() {
     assert_eq!(model.status.code(), Some(0), "{model_err}");
     assert!(model_out.contains("# Operating `runvil-agent` (Model Entry Card)"));
     assert!(model_out.contains("# Runvil Help Index"));
+    assert!(model_out.contains("`runvil/engine` (request `engine`"));
+    assert!(model_out.contains("`engine/language`"));
+    assert!(model_out.contains("`engine/tools`"));
     assert!(model_out.contains("`runvil/std` (`uses: std`"));
     assert!(model_out.contains("`runvil/urls` (`uses: urls`"));
     assert!(model_out.contains("`runvil/lexical` (`uses: lexical`"));
@@ -447,7 +450,9 @@ fn help_model_and_doc_subcommand_render_index_full_and_subsets() {
     let subset = bin()
         .args([
             "doc",
-            "engine",
+            "engine/language",
+            "engine/tools",
+            "engine/var",
             "urls",
             "std/read",
             "--no-user-plugins",
@@ -457,11 +462,31 @@ fn help_model_and_doc_subcommand_render_index_full_and_subsets() {
         .unwrap();
     assert_eq!(subset.status.code(), Some(0));
     let subset_out = String::from_utf8(subset.stdout).unwrap();
-    assert!(subset_out.contains("# Runvil Prompt Language Reference"));
+    assert!(subset_out.contains("# `engine/language`"));
+    assert!(subset_out.contains("## Runvil Prompt Language Reference"));
+    assert!(subset_out.contains("# `engine/tools`"));
+    assert!(subset_out.contains("tools.offer"));
+    assert!(subset_out.contains("# `engine/var`"));
     assert!(subset_out.contains("# `runvil/urls` (`uses: urls`)"));
     assert!(subset_out.contains("urls.parse"));
     assert!(subset_out.contains("# `std/read` (wire name: `Read`)"));
     assert!(subset_out.contains("\"required\""));
+
+    let engine_dedup = bin()
+        .args([
+            "doc",
+            "engine/var",
+            "engine",
+            "--no-user-plugins",
+            "--no-system-plugins",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(engine_dedup.status.code(), Some(0));
+    let engine_dedup_out = String::from_utf8(engine_dedup.stdout).unwrap();
+    assert!(engine_dedup_out.contains("### Runvil Prompt Language Reference"));
+    assert_eq!(engine_dedup_out.matches("## `engine/var`").count(), 1);
+    assert!(!engine_dedup_out.starts_with("# `engine/var`"));
 
     let full = bin()
         .args(["doc", "all", "--no-user-plugins", "--no-system-plugins"])
@@ -469,20 +494,18 @@ fn help_model_and_doc_subcommand_render_index_full_and_subsets() {
         .unwrap();
     assert_eq!(full.status.code(), Some(0));
     let full_out = String::from_utf8(full.stdout).unwrap();
+    assert!(full_out.contains("tools.offer"));
     assert!(full_out.contains("lexical.bm25"));
     assert!(full_out.contains("`web/fetch`"));
     assert!(full_out.contains("`web/search`"));
 
-    let bad = bin()
-        .args([
-            "doc",
-            "no-such-scope",
-            "--no-user-plugins",
-            "--no-system-plugins",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(bad.status.code(), Some(2));
-    let bad_err = String::from_utf8(bad.stderr).unwrap();
-    assert!(bad_err.contains("no-such-scope"));
+    for unknown in ["no-such-scope", "engine/no-such-global"] {
+        let bad = bin()
+            .args(["doc", unknown, "--no-user-plugins", "--no-system-plugins"])
+            .output()
+            .unwrap();
+        assert_eq!(bad.status.code(), Some(2));
+        let bad_err = String::from_utf8(bad.stderr).unwrap();
+        assert!(bad_err.contains(unknown));
+    }
 }

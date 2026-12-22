@@ -24,7 +24,7 @@ Strips one leading UTF-8 BOM and normalizes `\r\n` and bare `\r` to `\n`. Frontm
 | `title` | no | non-empty 1-line string (no control chars, U+2028/U+2029, or outer whitespace) | Unset (`null` = unset). Host display title; Engine ignores. |
 | `runvil` | `0` to run | int `0..=4294967295` | Only `0` runs; checked on root and all linked `prompts:`. |
 | `max_tool_iterations` | no | int `1..=1000` | `24` (Engine `RunLimits` default; `null` = unset), clamped to `tool_iterations_ceiling` (`1000`). |
-| `uses` | no | list of `<id>` or `<vendor>/<id>` (`[a-z0-9._-]+`) | `[]`. Bare `<id>` = `runvil/<id>`. Pack ids unique across vendors; `adhoc`/`dynamic` forbidden. |
+| `uses` | no | list of `<id>` or `<vendor>/<id>` (`[a-z0-9._-]+`) | `[]`. Bare `<id>` = `runvil/<id>`. Pack ids unique across vendors; `adhoc`/`dynamic`/`engine` forbidden. |
 | `args` | no | JSON Schema subset (root `type: object`) | Closed object with one optional string field `text`. |
 | `models` | no | role -> `{ min_context?: 1..=4294967295, thinking?: bool }` | `{}`. Unique roles in `default`, `strong`, `small`, `fast`, `creative`. `thinking` also toggles thinking on requests for that role (rejects `Never`/`Always`/unknown). |
 | `prompts` | no | list of unique non-empty prompt names | `[]`. Direct `execute` whitelist; parsed transitively (cycles/self allowed). Non-transitive. |

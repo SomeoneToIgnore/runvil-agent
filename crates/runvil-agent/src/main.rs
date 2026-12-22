@@ -30,7 +30,7 @@ Core commands:
 - Run with journal + breakpoint: `runvil-agent <PROMPT_FILE> --journal .runvil/journal.db --stop-after <Section> --dump-store ./snap`
 - Inspect recorded run: `runvil-agent inspect <RUN_ID> --effects --events --json`
 - Replay earlier stages from SQLite: `runvil-agent replay <RUN_ID> --until-before <Section>`
-- Read language, Pack, and tool docs: `runvil-agent doc <scope> [scope ...]` (for example `runvil-agent doc all`, `runvil-agent doc engine web urls`, or `runvil-agent doc std/read`)
+- Read language, Pack, and tool docs: `runvil-agent doc <scope> [scope ...]` (for example `runvil-agent doc all`, `runvil-agent doc engine/language engine/tools urls`, or `runvil-agent doc std/read`)
 
 ---
 

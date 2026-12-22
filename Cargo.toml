@@ -13,12 +13,12 @@ repository = "https://github.com/cppalliance/runvil-agent"
 agent-host = { path = "crates/agent-host", version = "0.0.0" }
 # bashkit-plugin = { package = "plugin-bashkit", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-bashkit", rev = "87750707f83c74953a373a6c5e1aa1faa4d36cf1", default-features = false }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
-harness-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "d5ebdd70529fcf98edf446cfde218e8ad92c64f8" }
-lexical-plugin = { package = "plugin-lexical", version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "d5ebdd70529fcf98edf446cfde218e8ad92c64f8", default-features = false }
+harness-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "e1641091876dd1b8dd6a32a112727cb444444548" }
+lexical-plugin = { package = "plugin-lexical", version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "e1641091876dd1b8dd6a32a112727cb444444548", default-features = false }
 proc-macro2 = { version = "1", features = ["span-locations"] }
-runvil = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "d5ebdd70529fcf98edf446cfde218e8ad92c64f8" }
-runvil-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "d5ebdd70529fcf98edf446cfde218e8ad92c64f8" }
-runvil-journal = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "d5ebdd70529fcf98edf446cfde218e8ad92c64f8" }
+runvil = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "e1641091876dd1b8dd6a32a112727cb444444548" }
+runvil-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "e1641091876dd1b8dd6a32a112727cb444444548" }
+runvil-journal = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "e1641091876dd1b8dd6a32a112727cb444444548" }
 runvil-plugin-sdk = { version = "0.11.0", git = "https://github.com/cppalliance/runvil-plugin-api", rev = "f962f49bb090d786df985c78e51b75c67770a9b1" }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 std-plugin = { package = "plugin-std", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-std", rev = "bbf7eb38deacd29060f953259c3572c5f0e202c6", default-features = false }
