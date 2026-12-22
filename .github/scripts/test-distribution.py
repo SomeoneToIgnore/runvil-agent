@@ -56,7 +56,7 @@ def run_smoke(args: argparse.Namespace) -> None:
     is_windows = args.ext == "zip"
     built_bin = repo_root / "target" / "debug" / bin_name
     assert built_bin.is_file(), f"missing binary {built_bin}"
-    archive_name = f"runvil-agent-{args.target}.{args.ext}"
+    archive_name = f"runvil-{args.target}.{args.ext}"
 
     latest_dir = fixture_root / "download" / "v0.0.0-latest"
     pinned_dir = fixture_root / "download" / "v0.0.0-test"
@@ -128,7 +128,7 @@ def run_smoke(args: argparse.Namespace) -> None:
                 assert run_installer("latest", dir_b, extra_env=rc_env, modify_path=True).returncode == 0
                 assert run_installer("0.0.0-test", dir_a, extra_env=rc_env, modify_path=True).returncode == 0
                 probe = subprocess.run(
-                    ["sh", "-c", f'FAKE_GUARD=1; . "{fake_home / ".profile"}" && command -v runvil-agent'],
+                    ["sh", "-c", f'FAKE_GUARD=1; . "{fake_home / ".profile"}" && command -v runvil'],
                     env={"PATH": "/usr/bin:/bin", "HOME": str(fake_home)},
                     capture_output=True,
                     text=True,

@@ -170,7 +170,7 @@ impl Diagnostic {
                 "journal.in_use",
                 error.to_string(),
                 "Another session is currently writing to this run journal.",
-                "Wait for the active `runvil-agent` session using this journal to finish, or pass a separate `--journal <PATH>`.",
+                "Wait for the active `runvil` session using this journal to finish, or pass a separate `--journal <PATH>`.",
             );
         }
         Self::new(
@@ -178,7 +178,7 @@ impl Diagnostic {
             code,
             error.to_string(),
             "The run journal operation failed.",
-            "Verify the `--journal` file path, run id, and cutoff point (`runvil-agent runs` lists available runs).",
+            "Verify the `--journal` file path, run id, and cutoff point (`runvil runs` lists available runs).",
         )
     }
 
@@ -519,7 +519,7 @@ mod tests {
             "lua.compile",
             "unexpected symbol near 'then' with secret-token-123",
             "The Lua code does not compile. Fix the syntax at this location.",
-            "Check line 42 and re-run `runvil-agent prompts/diligence.md --check`.",
+            "Check line 42 and re-run `runvil prompts/diligence.md --check`.",
         )
         .with_span(SourceSpan {
             file: String::from("prompts/diligence.md"),
@@ -545,7 +545,7 @@ mod tests {
                 "   |                  ^^^^ Lua parse error in section \"Validate Input\"\n",
                 "   |\n",
                 "   = prose: The Lua code does not compile. Fix the syntax at this location.\n",
-                "   = fix: Check line 42 and re-run `runvil-agent prompts/diligence.md --check`.",
+                "   = fix: Check line 42 and re-run `runvil prompts/diligence.md --check`.",
             )
         );
     }

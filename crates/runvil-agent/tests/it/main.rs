@@ -1,4 +1,4 @@
-//! End-to-end integration test suite for the `runvil-agent` CLI binary.
+//! End-to-end integration test suite for the `runvil` CLI binary.
 
 #![expect(
     clippy::unwrap_used,

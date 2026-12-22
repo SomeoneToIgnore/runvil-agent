@@ -88,28 +88,28 @@ jobs:
             os: ubuntu-24.04
             container: ubuntu:22.04
             ext: tar.gz
-            bin: runvil-agent
+            bin: runvil
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             container: ubuntu:22.04
             ext: tar.gz
-            bin: runvil-agent
+            bin: runvil
           - target: aarch64-apple-darwin
             os: macos-latest
             ext: tar.gz
-            bin: runvil-agent
+            bin: runvil
           - target: x86_64-apple-darwin
             os: macos-15-intel
             ext: tar.gz
-            bin: runvil-agent
+            bin: runvil
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             ext: zip
-            bin: runvil-agent.exe
+            bin: runvil.exe
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
             ext: zip
-            bin: runvil-agent.exe
+            bin: runvil.exe
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container || null }}
     steps:
@@ -136,7 +136,7 @@ jobs:
       - name: Build release binary
         env:
           RUSTFLAGS: ${{ matrix.ext == 'zip' && '-C target-feature=+crt-static' || '' }}
-        run: cargo build --locked --release -p runvil-agent --bin runvil-agent --target ${{ matrix.target }}
+        run: cargo build --locked --release -p runvil-agent --bin runvil --target ${{ matrix.target }}
 
       - name: Package archive (Unix)
         if: matrix.ext == 'tar.gz'
@@ -146,7 +146,7 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
           chmod +x "dist/${{ matrix.bin }}"
-          tar -C dist -czf "runvil-agent-${{ matrix.target }}.tar.gz" "${{ matrix.bin }}"
+          tar -C dist -czf "runvil-${{ matrix.target }}.tar.gz" "${{ matrix.bin }}"
 
       - name: Package archive (Windows)
         if: matrix.ext == 'zip'
@@ -155,7 +155,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
-          Compress-Archive -Path "dist/${{ matrix.bin }}" -DestinationPath "runvil-agent-${{ matrix.target }}.zip" -Force
+          Compress-Archive -Path "dist/${{ matrix.bin }}" -DestinationPath "runvil-${{ matrix.target }}.zip" -Force
 
       - name: Smoke test packaged archive (Unix)
         if: matrix.ext == 'tar.gz'
@@ -167,7 +167,7 @@ jobs:
           set -euo pipefail
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
-          tar -xzf "runvil-agent-${TARGET}.tar.gz" -C "$tmp"
+          tar -xzf "runvil-${TARGET}.tar.gz" -C "$tmp"
           test -x "${tmp}/${BIN}"
           cat > "${tmp}/smoke.md" <<'EOF'
           ---
@@ -197,7 +197,7 @@ jobs:
           $tmp = Join-Path $env:RUNNER_TEMP "smoke-$env:TARGET"
           New-Item -ItemType Directory -Force -Path $tmp | Out-Null
           try {
-            Expand-Archive -Path "runvil-agent-$env:TARGET.zip" -DestinationPath $tmp -Force
+            Expand-Archive -Path "runvil-$env:TARGET.zip" -DestinationPath $tmp -Force
             $exe = Join-Path $tmp $env:BIN
             $objdump = Get-Command llvm-objdump -ErrorAction SilentlyContinue
             if (-not $objdump -and (Test-Path -LiteralPath 'C:\Program Files\LLVM\bin\llvm-objdump.exe')) {
@@ -235,7 +235,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: asset-${{ matrix.target }}
-          path: runvil-agent-${{ matrix.target }}.${{ matrix.ext }}
+          path: runvil-${{ matrix.target }}.${{ matrix.ext }}
           if-no-files-found: error
 
   publish:
@@ -268,12 +268,12 @@ jobs:
           cp install.sh install.ps1 release-assets/
           printf '%s\n' "$COMMIT" > release-assets/BUILD_COMMIT
           expected_assets=(
-            runvil-agent-x86_64-unknown-linux-gnu.tar.gz
-            runvil-agent-aarch64-unknown-linux-gnu.tar.gz
-            runvil-agent-aarch64-apple-darwin.tar.gz
-            runvil-agent-x86_64-apple-darwin.tar.gz
-            runvil-agent-x86_64-pc-windows-msvc.zip
-            runvil-agent-aarch64-pc-windows-msvc.zip
+            runvil-x86_64-unknown-linux-gnu.tar.gz
+            runvil-aarch64-unknown-linux-gnu.tar.gz
+            runvil-aarch64-apple-darwin.tar.gz
+            runvil-x86_64-apple-darwin.tar.gz
+            runvil-x86_64-pc-windows-msvc.zip
+            runvil-aarch64-pc-windows-msvc.zip
             install.sh
             install.ps1
             BUILD_COMMIT
@@ -327,12 +327,12 @@ jobs:
             fi
           fi
           expected_published_assets=(
-            runvil-agent-x86_64-unknown-linux-gnu.tar.gz
-            runvil-agent-aarch64-unknown-linux-gnu.tar.gz
-            runvil-agent-aarch64-apple-darwin.tar.gz
-            runvil-agent-x86_64-apple-darwin.tar.gz
-            runvil-agent-x86_64-pc-windows-msvc.zip
-            runvil-agent-aarch64-pc-windows-msvc.zip
+            runvil-x86_64-unknown-linux-gnu.tar.gz
+            runvil-aarch64-unknown-linux-gnu.tar.gz
+            runvil-aarch64-apple-darwin.tar.gz
+            runvil-x86_64-apple-darwin.tar.gz
+            runvil-x86_64-pc-windows-msvc.zip
+            runvil-aarch64-pc-windows-msvc.zip
             install.sh
             install.ps1
             BUILD_COMMIT
@@ -379,10 +379,10 @@ jobs:
                 for f in "${expected_published_assets[@]}"; do
                   [ -s "$f" ] || { echo "published asset ${f} is missing or empty" >&2; exit 1; }
                 done
-                for f in runvil-agent-*.tar.gz; do
+                for f in runvil-*.tar.gz; do
                   tar -tzf "$f" >/dev/null
                 done
-                for f in runvil-agent-*.zip; do
+                for f in runvil-*.zip; do
                   unzip -tq "$f" >/dev/null
                 done
                 expected_sum_files="$(printf '%s\n' "${expected_published_assets[@]}" | grep -vx 'SHA256SUMS' | sort)"
@@ -400,7 +400,7 @@ jobs:
             gh release create "$TAG" release-assets/* \
               --draft \
               --verify-tag \
-              --title "runvil-agent $TAG" \
+              --title "runvil $TAG" \
               --generate-notes \
               "${prerelease_args[@]}"
             verify_tag_commit

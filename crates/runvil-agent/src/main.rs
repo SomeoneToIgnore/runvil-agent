@@ -1,4 +1,4 @@
-//! Standalone CLI entry point for `runvil-agent`.
+//! Standalone CLI entry point for `runvil`.
 //!
 //! ## Invariants
 //!
@@ -23,14 +23,14 @@ use crate::cli::ParseOutcome;
 use crate::diagnostics::{Diagnostic, ErrorFormat, ExitKind};
 
 const MODEL_WORKFLOW_CARD: &str = "\
-# Operating `runvil-agent` (Model Entry Card)
+# Operating `runvil` (Model Entry Card)
 
 Core commands:
-- Static check (offline, instant): `runvil-agent <PROMPT_FILE> --check --error-format json`
-- Run with journal + breakpoint: `runvil-agent <PROMPT_FILE> --journal .runvil/journal.db --stop-after <Section> --dump-store ./snap`
-- Inspect recorded run: `runvil-agent inspect <RUN_ID> --effects --events --json`
-- Replay earlier stages from SQLite: `runvil-agent replay <RUN_ID> --until-before <Section>`
-- Read language, Pack, and tool docs: `runvil-agent doc <scope> [scope ...]` (for example `runvil-agent doc all`, `runvil-agent doc engine/language engine/tools urls`, or `runvil-agent doc std/read`)
+- Static check (offline, instant): `runvil <PROMPT_FILE> --check --error-format json`
+- Run with journal + breakpoint: `runvil <PROMPT_FILE> --journal .runvil/journal.db --stop-after <Section> --dump-store ./snap`
+- Inspect recorded run: `runvil inspect <RUN_ID> --effects --events --json`
+- Replay earlier stages from SQLite: `runvil replay <RUN_ID> --until-before <Section>`
+- Read language, Pack, and tool docs: `runvil doc <scope> [scope ...]` (for example `runvil doc all`, `runvil doc engine/language engine/tools urls`, or `runvil doc std/read`)
 
 ---
 

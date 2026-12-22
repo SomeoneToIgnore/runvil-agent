@@ -162,10 +162,10 @@ try {
         Invoke-Download -Uri "$BaseUrl/SHA256SUMS" -OutFile $SumsPath
         $SumsLines = Get-Content -LiteralPath $SumsPath
 
-        $Archive = "runvil-agent-$Target.zip"
+        $Archive = "runvil-$Target.zip"
         $ExpectedLine = $SumsLines | Where-Object { $_ -match ("\s+\*?" + [regex]::Escape($Archive) + "$") } | Select-Object -First 1
         if (-not $ExpectedLine -and -not $ExplicitTarget -and $Target -eq "aarch64-pc-windows-msvc") {
-            $FallbackArchive = "runvil-agent-x86_64-pc-windows-msvc.zip"
+            $FallbackArchive = "runvil-x86_64-pc-windows-msvc.zip"
             $FallbackLine = $SumsLines | Where-Object { $_ -match ("\s+\*?" + [regex]::Escape($FallbackArchive) + "$") } | Select-Object -First 1
             if ($FallbackLine) {
                 Write-Host "No ARM64 archive in SHA256SUMS; falling back to $FallbackArchive."
@@ -201,13 +201,13 @@ try {
     if ($InstallDir.Contains(";") -or $InstallDir -match '[\r\n]') {
         throw "Install directory must not contain ';' or newlines: $InstallDir"
     }
-    $DestExe = [System.IO.Path]::Combine($InstallDir, "runvil-agent.exe")
+    $DestExe = [System.IO.Path]::Combine($InstallDir, "runvil.exe")
     if (Test-Path -LiteralPath $DestExe -PathType Container) {
         throw "Install destination is a directory: $DestExe"
     }
 
-    $ExtractedExe = [System.IO.Path]::Combine($TempDir, "runvil-agent.exe")
-    $StagedExe = [System.IO.Path]::Combine($InstallDir, ".runvil-agent-" + [System.Guid]::NewGuid().ToString("N") + ".exe")
+    $ExtractedExe = [System.IO.Path]::Combine($TempDir, "runvil.exe")
+    $StagedExe = [System.IO.Path]::Combine($InstallDir, ".runvil-" + [System.Guid]::NewGuid().ToString("N") + ".exe")
     Copy-Item -LiteralPath $ExtractedExe -Destination $StagedExe -Force
     & $StagedExe --help *> $null
     if ($LASTEXITCODE -ne 0) {
@@ -274,7 +274,7 @@ public static class RunvilNativeMethods {
         }
     }
 
-    Write-Host "Installed runvil-agent.exe to $DestExe"
+    Write-Host "Installed runvil.exe to $DestExe"
 
     if (-not $NoModifyPath) {
         try {
@@ -289,7 +289,7 @@ public static class RunvilNativeMethods {
                 try {
                     $Trimmed = $Entry.Trim()
                     if (-not $Trimmed) { continue }
-                    $Candidate = [System.IO.Path]::Combine($Trimmed, "runvil-agent.exe")
+                    $Candidate = [System.IO.Path]::Combine($Trimmed, "runvil.exe")
                     if (Test-Path -LiteralPath $Candidate -PathType Leaf) {
                         $ResolvedCandidate = (Resolve-Path -LiteralPath $Candidate).ProviderPath
                         if ($ResolvedCandidate -ine $DestExe) {
@@ -302,7 +302,7 @@ public static class RunvilNativeMethods {
                 }
             }
             if (-not $ShadowPath) {
-                $ExistingCmd = Get-Command runvil-agent -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+                $ExistingCmd = Get-Command runvil -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
                 if ($ExistingCmd -and $ExistingCmd.Source) {
                     $ResolvedCmd = (Resolve-Path -LiteralPath $ExistingCmd.Source).ProviderPath
                     if ($ResolvedCmd -ine $DestExe) {
@@ -311,7 +311,7 @@ public static class RunvilNativeMethods {
                 }
             }
             if ($ShadowPath) {
-                Write-Warning "'runvil-agent' in your PATH resolves to $ShadowPath, which shadows $DestExe. Remove or update $ShadowPath, or place $InstallDir earlier in your PATH."
+                Write-Warning "'runvil' in your PATH resolves to $ShadowPath, which shadows $DestExe. Remove or update $ShadowPath, or place $InstallDir earlier in your PATH."
             }
         } catch {}
     }

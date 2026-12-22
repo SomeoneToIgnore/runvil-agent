@@ -10,7 +10,7 @@ readme = "../../README.md"
 publish = false
 
 [[bin]]
-name = "runvil-agent"
+name = "runvil"
 path = "src/main.rs"
 
 [dependencies]

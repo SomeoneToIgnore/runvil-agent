@@ -1,6 +1,6 @@
-# Operating `runvil-agent` (Agent Reference)
+# Operating `runvil` (Agent Reference)
 
-Load this file when running, debugging, stepping, or replaying Runvil `.md` prompts with `runvil-agent`. For Runvil prompt syntax, Lua APIs, built-in Pack tools, and error semantics, load `LANGUAGE.md`.
+Load this file when running, debugging, stepping, or replaying Runvil `.md` prompts with `runvil`. For Runvil prompt syntax, Lua APIs, built-in Pack tools, and error semantics, load `LANGUAGE.md`.
 
 ## Mental Model
 
@@ -13,62 +13,62 @@ Load this file when running, debugging, stepping, or replaying Runvil `.md` prom
 ## Subcommands
 
 ```text
-runvil-agent [run] <PROMPT_FILE> [OPTIONS]
-runvil-agent replay <RUN_ID> [PROMPT_FILE] [CUTOFF] [OPTIONS]
-runvil-agent step <RUN_ID> [PROMPT_FILE] [--effect] [OPTIONS]
-runvil-agent continue <RUN_ID> [PROMPT_FILE] [OPTIONS]
-runvil-agent runs [--journal <PATH>] [--json]
-runvil-agent inspect <RUN_ID> [INSPECT_OPTIONS]
-runvil-agent --help-model
-runvil-agent doc [TOPIC...] [PLUGIN_OPTIONS]
+runvil [run] <PROMPT_FILE> [OPTIONS]
+runvil replay <RUN_ID> [PROMPT_FILE] [CUTOFF] [OPTIONS]
+runvil step <RUN_ID> [PROMPT_FILE] [--effect] [OPTIONS]
+runvil continue <RUN_ID> [PROMPT_FILE] [OPTIONS]
+runvil runs [--journal <PATH>] [--json]
+runvil inspect <RUN_ID> [INSPECT_OPTIONS]
+runvil --help-model
+runvil doc [TOPIC...] [PLUGIN_OPTIONS]
 ```
 
-- `run` is optional; bare `runvil-agent <PROMPT_FILE> [OPTIONS]` is identical to `runvil-agent run <PROMPT_FILE> [OPTIONS]`.
+- `run` is optional; bare `runvil <PROMPT_FILE> [OPTIONS]` is identical to `runvil run <PROMPT_FILE> [OPTIONS]`.
 - `--help-model` prints a compact model entry card combining core CLI commands with the Host's live help scope index (installed Packs, tool IDs, prelude availability, and approximate sizes).
 - `doc [TOPIC...]` renders Markdown documentation directly from `runvil::Host::help`: omit topics for `index`, pass `all` for the full manual (Engine reference, every installed Pack's full tool JSON schemas, authoring notes, and prelude docs), or pass one or more scopes such as `engine`, `engine/language`, `engine/tools`, `engine/var`, `web`, `urls`, `lexical`, `runvil/std`, or `std/read`.
 - `replay`, `step`, and `continue` read `<RUN_ID>`'s saved prompt path, arguments, and model from the journal. Pass `[PROMPT_FILE]`, `--input`, `--input-file`, or `--model` only to override them. Each creates a new self-contained child run (`parent_run_id = <RUN_ID>`) and leaves the parent run untouched.
 
 ## Recommended AI Prompt-Authoring & Debug Loop
 
-**Always test mid-pipeline changes via `replay` on the real prompt file - never build synthetic or standalone harness `.md` files.** Copying sections into ad-hoc test prompts risks paraphrasing drift, mocked `var`/`store` mismatches, and broken relative paths, whereas `runvil-agent replay <RUN_ID> <PROMPT_FILE> --until-before <Section>` replays earlier stages out of SQLite in milliseconds and runs the exact section in situ.
+**Always test mid-pipeline changes via `replay` on the real prompt file - never build synthetic or standalone harness `.md` files.** Copying sections into ad-hoc test prompts risks paraphrasing drift, mocked `var`/`store` mismatches, and broken relative paths, whereas `runvil replay <RUN_ID> <PROMPT_FILE> --until-before <Section>` replays earlier stages out of SQLite in milliseconds and runs the exact section in situ.
 
 1. **Static check first (offline, instant, zero LLM calls):**
    ```text
-   runvil-agent <PROMPT_FILE> --check --error-format json
+   runvil <PROMPT_FILE> --check --error-format json
    ```
    Checks YAML front matter, markdown heading hierarchy, Lua syntax, `prompts:` includes, `uses:` plugins, and any supplied `--input` / `--input-file` schema.
 
 2. **Run to a breakpoint and dump intermediate `store` + VFS files:**
    ```text
-   runvil-agent <PROMPT_FILE> --journal .runvil/journal.db --stop-after Step3 --dump-store ./snap
+   runvil <PROMPT_FILE> --journal .runvil/journal.db --stop-after Step3 --dump-store ./snap
    ```
    Runs Steps 1-3 live, stops before Step 4 starts any effect, exits `0`, prints `paused: run 1 - ...` on stderr, and writes every store file to `./snap/store/<chain_id>/...` and tool VFS file to `./snap/vfs/...`.
 
 3. **Audit what happened (timeline, events, effects, store files):**
    ```text
-   runvil-agent inspect 1 --journal .runvil/journal.db --json
-   runvil-agent inspect 1 --journal .runvil/journal.db --effects --events --json
-   runvil-agent inspect 1 --journal .runvil/journal.db --store
+   runvil inspect 1 --journal .runvil/journal.db --json
+   runvil inspect 1 --journal .runvil/journal.db --effects --events --json
+   runvil inspect 1 --journal .runvil/journal.db --store
    ```
    Read `./snap/store/0/...` directly with file tools or inspect with `--store`, `--vfs`, `--task <TASK_ID>`, and `--at <SEQ>` (time-travel snapshot at any record offset).
 
 4. **Edit the failing section (e.g. `## Step3`) and replay only earlier steps:**
    ```text
-   runvil-agent replay 1 --journal .runvil/journal.db --until-after Step2 --dump-store ./snap
+   runvil replay 1 --journal .runvil/journal.db --until-after Step2 --dump-store ./snap
    ```
    Replays Steps 1-2 from SQLite with zero LLM or tool re-execution, rebuilds `var` and `store` identically, and executes edited Step 3 onward live as `run 2`.
 
 5. **Step one section or effect at a time, or continue to the end:**
    ```text
-   runvil-agent step 1 --journal .runvil/journal.db --dump-store ./snap
-   runvil-agent step 1 --effect --journal .runvil/journal.db
-   runvil-agent continue 2 --journal .runvil/journal.db --dump-store ./snap
+   runvil step 1 --journal .runvil/journal.db --dump-store ./snap
+   runvil step 1 --effect --journal .runvil/journal.db
+   runvil continue 2 --journal .runvil/journal.db --dump-store ./snap
    ```
 
 6. **Debug one concurrent `tasks.fanout` arm:**
    ```text
-   runvil-agent <PROMPT_FILE> --journal .runvil/journal.db --stop-before Worker --task 0.1 --dump-store ./snap
-   runvil-agent inspect 1 --journal .runvil/journal.db --task 0.1 --events --effects --json
+   runvil <PROMPT_FILE> --journal .runvil/journal.db --stop-before Worker --task 0.1 --dump-store ./snap
+   runvil inspect 1 --journal .runvil/journal.db --task 0.1 --events --effects --json
    ```
 
 ## Options Reference
@@ -217,5 +217,5 @@ With `--error-format json`, stderr emits one JSON object (including `prose`, the
 
 - **Keep stdout clean:** Final prompt text goes to stdout; `recorded: run <ID> (...)` (with compact call, uncached/cached input, output/reasoning token, and model-time totals when LLM calls occurred), `paused: run <ID> ...`, `dumped: <N> files to <DIR>` (on `run`/`replay`/`step`/`continue`; `inspect --dump-store` prints `dumped:` in its stdout report), warnings, and errors go to stderr.
 - **Replay divergence:** If you edit a section *before* your `--until-*` cutoff, replay stops immediately with `replay diverged at record <N>` naming what the journal held vs. what the prompt produced, and marks the forked child run `failed` in `runs` (keeping the parent run intact) so subsequent `run` or `replay` commands proceed immediately. Move the cutoff earlier (before the edited section) and re-run `replay`.
-- **Journal self-healing & forced-cancel cleanup:** Starting a new `run` checks `unfinished()` first and abandons any leftover `running` row from a prior interrupted invocation (printing a warning on stderr, or returning `journal.in_use` if another live `runvil-agent` session holds `<journal>-lck`). Forced `--timeout`/signal aborts and recorder errors also mark the active run `failed` in SQLite so `journal.db` stays usable across interrupted or diverged runs.
+- **Journal self-healing & forced-cancel cleanup:** Starting a new `run` checks `unfinished()` first and abandons any leftover `running` row from a prior interrupted invocation (printing a warning on stderr, or returning `journal.in_use` if another live `runvil` session holds `<journal>-lck`). Forced `--timeout`/signal aborts and recorder errors also mark the active run `failed` in SQLite so `journal.db` stays usable across interrupted or diverged runs.
 - **Secrets are redacted everywhere:** Gateway keys, Brave Search keys, provider API keys, `Authorization` headers, `Bearer` tokens, and common API-key prefixes are scrubbed from stderr diagnostics, `--trace`, `runs`, and `inspect` output.

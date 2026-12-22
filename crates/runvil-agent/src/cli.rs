@@ -187,7 +187,7 @@ pub(crate) struct InspectArgs {
         value_name = "RUN_ID",
         allow_negative_numbers = true,
         value_parser = parse_run_id,
-        help = "Recorded run id from `runvil-agent runs`"
+        help = "Recorded run id from `runvil runs`"
     )]
     pub(crate) run_id: RunId,
     #[arg(
@@ -335,7 +335,7 @@ fn prepare_argv(raw_args: Vec<String>) -> (Vec<String>, ErrorFormat) {
     let cmd = RawCli::command();
     let Some((name, offset)) = sub_name else {
         let mut argv = Vec::with_capacity(raw_args.len() + 1);
-        argv.push(String::from("runvil-agent"));
+        argv.push(String::from("runvil"));
         argv.extend(raw_args);
         return (argv, ErrorFormat::Text);
     };
@@ -343,14 +343,14 @@ fn prepare_argv(raw_args: Vec<String>) -> (Vec<String>, ErrorFormat) {
     let sub_slice = &raw_args[offset..];
     let Some(sub_cmd) = cmd.find_subcommand(name) else {
         let mut argv = Vec::with_capacity(raw_args.len() + 1);
-        argv.push(String::from("runvil-agent"));
+        argv.push(String::from("runvil"));
         argv.extend(raw_args);
         return (argv, ErrorFormat::Text);
     };
 
     let hint_format = detect_error_format(sub_cmd, sub_slice);
     let mut argv = Vec::with_capacity(sub_slice.len() + 2);
-    argv.push(String::from("runvil-agent"));
+    argv.push(String::from("runvil"));
     argv.push(String::from(name));
     if matches!(name, "run" | "replay" | "step" | "continue") {
         argv.extend(normalize_trace_args(sub_cmd, sub_slice));
@@ -368,7 +368,7 @@ fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
                 return Err(CliError {
                     message: String::from("missing required prompt file"),
                     fix: String::from(
-                        "Pass a Runvil prompt path: `runvil-agent <PROMPT_FILE> [OPTIONS]`.",
+                        "Pass a Runvil prompt path: `runvil <PROMPT_FILE> [OPTIONS]`.",
                     ),
                     error_format: common.error_format,
                 });
@@ -420,7 +420,7 @@ fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
 
 #[derive(Parser)]
 #[command(
-    name = "runvil-agent",
+    name = "runvil",
     about = "Standalone CLI Host for running, checking, recording, replaying, and debugging Runvil .md prompts (use `--help-model` for a model entry card)",
     disable_version_flag = true
 )]
@@ -494,7 +494,7 @@ struct RawReplayArgs {
         value_name = "RUN_ID",
         allow_negative_numbers = true,
         value_parser = parse_run_id,
-        help = "Recorded parent run id from `runvil-agent runs`"
+        help = "Recorded parent run id from `runvil runs`"
     )]
     run_id: RunId,
     #[command(flatten)]
@@ -910,7 +910,7 @@ fn map_clap_error(error: &clap::Error, error_format: ErrorFormat) -> CliError {
         .to_owned();
     CliError {
         message,
-        fix: String::from("Run `runvil-agent --help` to see valid options."),
+        fix: String::from("Run `runvil --help` to see valid options."),
         error_format,
     }
 }

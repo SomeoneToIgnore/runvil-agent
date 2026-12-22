@@ -429,7 +429,7 @@ fn help_model_and_doc_subcommand_render_index_full_and_subsets() {
     let model_out = String::from_utf8(model.stdout).unwrap();
     let model_err = String::from_utf8(model.stderr).unwrap();
     assert_eq!(model.status.code(), Some(0), "{model_err}");
-    assert!(model_out.contains("# Operating `runvil-agent` (Model Entry Card)"));
+    assert!(model_out.contains("# Operating `runvil` (Model Entry Card)"));
     assert!(model_out.contains("# Runvil Help Index"));
     assert!(model_out.contains("`runvil/engine` (request `engine`"));
     assert!(model_out.contains("`engine/language`"));

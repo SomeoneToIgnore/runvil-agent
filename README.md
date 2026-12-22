@@ -123,7 +123,7 @@ jobs:
             exit 0
           fi
           jq -Rs '{diff: .}' < "$diff_file" | \
-            runvil-agent "$prompt_file" \
+            runvil "$prompt_file" \
               --model "${RUNVIL_MODEL}" \
               --input-file - \
               -o "${work_dir}/result.md"
@@ -146,27 +146,27 @@ Requires a Rust toolchain supporting Rust 2024 edition.
 cargo build --locked --release
 ```
 
-The compiled binary is written to `target/release/runvil-agent`.
+The compiled binary is written to `target/release/runvil` (`target/release/runvil.exe` on Windows).
 
 ## Quick Start
 
 Validate a prompt offline (checks front matter, headings, Lua syntax, includes, plugins, and optional input schema):
 
 ```sh
-runvil-agent prompts/briefer.md --check
+runvil prompts/briefer.md --check
 ```
 
 Run a model-free prompt offline:
 
 ```sh
-runvil-agent my-prompt.md --offline --input "hello"
+runvil my-prompt.md --offline --input "hello"
 ```
 
 Run against a direct cloud provider (for example Anthropic, OpenAI, Gemini, OpenRouter, xAI, DeepSeek, Groq, Mistral, Cohere, Qwen, Moonshot, MiniMax, NVIDIA, or StepFun):
 
 ```sh
 export ANTHROPIC_API_KEY=...
-runvil-agent prompts/briefer.md \
+runvil prompts/briefer.md \
   --model anthropic/claude-sonnet-4-6 \
   --input "Alphabet Inc." \
   -o report.md
@@ -176,7 +176,7 @@ Add direct Brave Search when running without a Gateway:
 
 ```sh
 export BRAVE_API_KEY=...
-runvil-agent prompts/briefer.md \
+runvil prompts/briefer.md \
   --model anthropic/claude-sonnet-4-6 \
   --search-rps 1 \
   --input "Alphabet Inc."
@@ -185,7 +185,7 @@ runvil-agent prompts/briefer.md \
 Run through an explicit Runvil Gateway (or omit `--gateway-url` to auto-discover `~/.runvil/run/gateway.json`):
 
 ```sh
-runvil-agent prompts/briefer.md \
+runvil prompts/briefer.md \
   --gateway-url http://127.0.0.1:8080 \
   --input "Alphabet Inc."
 ```
@@ -195,7 +195,7 @@ runvil-agent prompts/briefer.md \
 Record a run and pause after a section while exporting intermediate `store` and VFS files:
 
 ```sh
-runvil-agent prompts/briefer.md \
+runvil prompts/briefer.md \
   --journal .runvil/journal.db \
   --stop-after Step2 \
   --dump-store ./snap
@@ -204,17 +204,17 @@ runvil-agent prompts/briefer.md \
 List recorded runs and inspect timeline, events, effects, or materialized files:
 
 ```sh
-runvil-agent runs --journal .runvil/journal.db
-runvil-agent inspect 1 --journal .runvil/journal.db --effects --events --json
-runvil-agent inspect 1 --journal .runvil/journal.db --store
+runvil runs --journal .runvil/journal.db
+runvil inspect 1 --journal .runvil/journal.db --effects --events --json
+runvil inspect 1 --journal .runvil/journal.db --store
 ```
 
 Edit a later section of the prompt, then replay earlier records from SQLite without re-calling the LLM or tools:
 
 ```sh
-runvil-agent replay 1 --journal .runvil/journal.db --until-after Step2 --dump-store ./snap
-runvil-agent step 1 --journal .runvil/journal.db
-runvil-agent continue 2 --journal .runvil/journal.db
+runvil replay 1 --journal .runvil/journal.db --until-after Step2 --dump-store ./snap
+runvil step 1 --journal .runvil/journal.db
+runvil continue 2 --journal .runvil/journal.db
 ```
 
 ## Exit Codes

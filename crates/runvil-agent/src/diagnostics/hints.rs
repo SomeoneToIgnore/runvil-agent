@@ -66,7 +66,7 @@ fn classify_special_reason(
         "help_scope" => Some((
             ExitKind::UsageOrCheck,
             String::from("cli.unknown_help_scope"),
-            String::from("Run `runvil-agent doc` to list valid help scopes."),
+            String::from("Run `runvil doc` to list valid help scopes."),
         )),
         "include_dir" => Some((
             ExitKind::UsageOrCheck,
@@ -410,13 +410,13 @@ fn build_fix_hint(error: &Error, offline: bool, prompt_cmd: &str, missing_includ
 
     match error.code {
         ErrorCode::FrontmatterInvalid => format!(
-            "Ensure the file starts and ends its YAML front matter with `---`, declares required `name` and `description` keys, and uses only supported front-matter keys (`name`, `title`, `description`, `runvil`, `max_tool_iterations`, `uses`, `args`, `models`, `prompts`, `annotations`), then re-run `runvil-agent {prompt_cmd} --check`."
+            "Ensure the file starts and ends its YAML front matter with `---`, declares required `name` and `description` keys, and uses only supported front-matter keys (`name`, `title`, `description`, `runvil`, `max_tool_iterations`, `uses`, `args`, `models`, `prompts`, `annotations`), then re-run `runvil {prompt_cmd} --check`."
         ),
         ErrorCode::StructureInvalid => format!(
-            "Fix the markdown heading hierarchy so every section has a non-empty name unique among its siblings, no heading is shallower than the first heading, and child headings step down by one level at a time, then re-run `runvil-agent {prompt_cmd} --check`."
+            "Fix the markdown heading hierarchy so every section has a non-empty name unique among its siblings, no heading is shallower than the first heading, and child headings step down by one level at a time, then re-run `runvil {prompt_cmd} --check`."
         ),
         ErrorCode::FenceInvalid => format!(
-            "Open every Lua code block with an exact ```` ```lua ```` fence and close it with an exact ```` ``` ```` fence, then re-run `runvil-agent {prompt_cmd} --check`."
+            "Open every Lua code block with an exact ```` ```lua ```` fence and close it with an exact ```` ``` ```` fence, then re-run `runvil {prompt_cmd} --check`."
         ),
         ErrorCode::UnsupportedVersion => {
             String::from("Set `runvil: 0` in the prompt front matter to match this Engine build.")
@@ -427,7 +427,7 @@ fn build_fix_hint(error: &Error, offline: bool, prompt_cmd: &str, missing_includ
                 .as_ref()
                 .map_or_else(String::new, |at| format!(" around line {}", at.start_line));
             format!(
-                "Check the Lua code{line_hint} for an unclosed string, missing `end`, or invalid syntax, then re-run `runvil-agent {prompt_cmd} --check`."
+                "Check the Lua code{line_hint} for an unclosed string, missing `end`, or invalid syntax, then re-run `runvil {prompt_cmd} --check`."
             )
         }
         ErrorCode::LuaRuntime => String::from(

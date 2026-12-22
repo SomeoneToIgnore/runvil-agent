@@ -66,27 +66,27 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
             ext: tar.gz
-            bin: runvil-agent
+            bin: runvil
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             ext: tar.gz
-            bin: runvil-agent
+            bin: runvil
           - target: aarch64-apple-darwin
             os: macos-latest
             ext: tar.gz
-            bin: runvil-agent
+            bin: runvil
           - target: x86_64-apple-darwin
             os: macos-15-intel
             ext: tar.gz
-            bin: runvil-agent
+            bin: runvil
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             ext: zip
-            bin: runvil-agent.exe
+            bin: runvil.exe
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
             ext: zip
-            bin: runvil-agent.exe
+            bin: runvil.exe
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -99,10 +99,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: installer-smoke-${{ matrix.target }}
-      - name: Build runvil-agent binary
+      - name: Build runvil binary
         env:
           RUSTFLAGS: ${{ matrix.ext == 'zip' && '-C target-feature=+crt-static' || '' }}
-        run: cargo build --locked -p runvil-agent --bin runvil-agent
+        run: cargo build --locked -p runvil-agent --bin runvil
       - name: Verify static CRT imports (Windows)
         if: matrix.ext == 'zip'
         shell: pwsh
@@ -113,7 +113,7 @@ jobs:
             $objdump = Get-Command 'C:\Program Files\LLVM\bin\llvm-objdump.exe'
           }
           if (-not $objdump) { throw 'llvm-objdump not found; cannot verify static CRT linkage' }
-          $imports = (& $objdump.Source -p target/debug/runvil-agent.exe | Select-String 'DLL Name:') -join "`n"
+          $imports = (& $objdump.Source -p target/debug/runvil.exe | Select-String 'DLL Name:') -join "`n"
           if (-not $imports) { throw 'failed to inspect PE imports' }
           if ($imports -match '(?i)(vcruntime|msvcp|ucrtbase|api-ms-win-crt)') {
             throw "unexpected dynamic MSVC CRT import:`n$imports"
@@ -148,8 +148,8 @@ jobs:
           PINNED_BINARY_PATH: ${{ steps.setup-pinned.outputs.binary-path }}
         run: |
           set -euo pipefail
-          [ "$(command -v runvil-agent)" = "$PINNED_BINARY_PATH" ]
-          [ "$(runvil-agent --help)" = "pinned-v0.0.0-test" ]
+          [ "$(command -v runvil)" = "$PINNED_BINARY_PATH" ]
+          [ "$(runvil --help)" = "pinned-v0.0.0-test" ]
       - name: Verify pinned binary on PATH (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -157,9 +157,9 @@ jobs:
           PINNED_BINARY_PATH: ${{ steps.setup-pinned.outputs.binary-path }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $cmd = (Get-Command runvil-agent -CommandType Application | Select-Object -First 1).Source
+          $cmd = (Get-Command runvil -CommandType Application | Select-Object -First 1).Source
           if ($cmd -ine $env:PINNED_BINARY_PATH) { throw "expected $env:PINNED_BINARY_PATH, got $cmd" }
-          if (((runvil-agent --help) -join "`n").Trim() -ne 'pinned-v0.0.0-test') { throw 'wrong pinned output' }
+          if (((runvil --help) -join "`n").Trim() -ne 'pinned-v0.0.0-test') { throw 'wrong pinned output' }
       - name: Run composite action (latest)
         id: setup
         uses: ./
@@ -175,8 +175,8 @@ jobs:
           set -euo pipefail
           [ "$FIRST_BINARY_PATH" != "$BINARY_PATH" ]
           [ "$("$FIRST_BINARY_PATH" --help)" = "pinned-v0.0.0-test" ]
-          [ "$(command -v runvil-agent)" = "$BINARY_PATH" ]
-          runvil-agent prompts/briefer.md --check
+          [ "$(command -v runvil)" = "$BINARY_PATH" ]
+          runvil prompts/briefer.md --check
       - name: Verify candidate binary on PATH (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -187,9 +187,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           if ($env:FIRST_BINARY_PATH -eq $env:BINARY_PATH) { throw 'binary paths collided' }
           if (((& $env:FIRST_BINARY_PATH --help) -join "`n").Trim() -ne 'pinned-v0.0.0-test') { throw 'first binary overwritten' }
-          $cmd = (Get-Command runvil-agent -CommandType Application | Select-Object -First 1).Source
+          $cmd = (Get-Command runvil -CommandType Application | Select-Object -First 1).Source
           if ($cmd -ine $env:BINARY_PATH) { throw "expected $env:BINARY_PATH, got $cmd" }
-          runvil-agent prompts/briefer.md --check
+          runvil prompts/briefer.md --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stop local fixture server
         if: always() && env.SMOKE_RELEASES_URL != ''

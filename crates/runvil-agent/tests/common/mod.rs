@@ -1,5 +1,5 @@
 //! Shared process runner and loopback `MockHttpServer` fixtures for
-//! `runvil-agent` integration tests.
+//! `runvil` integration tests.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -14,7 +14,7 @@ const HTTP_NOT_FOUND: &[u8] =
     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 pub(crate) fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_runvil-agent"))
+    Command::new(env!("CARGO_BIN_EXE_runvil"))
 }
 
 pub(crate) struct MockHttpServer {

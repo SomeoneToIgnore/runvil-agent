@@ -129,7 +129,7 @@ resolve_latest_tag() {
   return 1
 }
 
-ARCHIVE="runvil-agent-${TARGET}.tar.gz"
+ARCHIVE="runvil-${TARGET}.tar.gz"
 UNRESOLVED_LATEST=0
 if [ "$VERSION" = "latest" ]; then
   if RESOLVED_VERSION="$(resolve_latest_tag)" && [ -n "$RESOLVED_VERSION" ]; then
@@ -256,15 +256,15 @@ case "${CANDIDATE_LOGICAL}/" in
 esac
 
 INSTALL_DIR="$PATH_DIR"
-DEST="${PHYS_DIR}/runvil-agent"
+DEST="${PHYS_DIR}/runvil"
 if [ -d "$DEST" ]; then
   printf '%s\n' "install destination is a directory: ${DEST}" >&2
   exit 1
 fi
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
-STAGED="${PHYS_DIR}/.runvil-agent.tmp.$$"
-cp "${TMP_DIR}/runvil-agent" "$STAGED"
+STAGED="${PHYS_DIR}/.runvil.tmp.$$"
+cp "${TMP_DIR}/runvil" "$STAGED"
 chmod +x "$STAGED"
 
 if ! "$STAGED" --help >/dev/null 2>&1; then
@@ -284,7 +284,7 @@ if [ ! -f "$DEST" ] || [ ! -x "$DEST" ]; then
   exit 1
 fi
 
-printf '%s\n' "Installed runvil-agent to ${DEST}"
+printf '%s\n' "Installed runvil to ${DEST}"
 
 resolve_profile_target() {
   t="$1"
@@ -394,10 +394,10 @@ add_path_profile() {
 SHELL_NAME="$(basename "${SHELL:-}")"
 QUOTED_DIR="$(quote_posix "$INSTALL_DIR")"
 MANUAL_PATH_LINE="export PATH=${QUOTED_DIR}:\"\$PATH\""
-POSIX_MARKER=": runvil-agent; "
+POSIX_MARKER=": runvil; "
 PATH_LINE="${POSIX_MARKER}case \":\$PATH:\" in *:${QUOTED_DIR}:*) ;; *) ${MANUAL_PATH_LINE} ;; esac"
 MANUAL_FISH_LINE="fish_add_path --path -- $(quote_fish "$INSTALL_DIR")"
-FISH_MARKER="begin; true runvil-agent; "
+FISH_MARKER="begin; true runvil; "
 FISH_LINE="${FISH_MARKER}${MANUAL_FISH_LINE}; end"
 
 if [ "$NO_MODIFY_PATH" != "1" ]; then
@@ -440,7 +440,7 @@ if [ "$NO_MODIFY_PATH" != "1" ]; then
   case ":${PATH}:" in
     *":${INSTALL_DIR}:"*) ;;
     *)
-      printf '%s\n' "To use runvil-agent in this shell, run:"
+      printf '%s\n' "To use runvil in this shell, run:"
       if [ "$SHELL_NAME" = "fish" ]; then
         printf '  %s\n' "${MANUAL_FISH_LINE}"
       else
@@ -449,13 +449,13 @@ if [ "$NO_MODIFY_PATH" != "1" ]; then
       ;;
   esac
 
-  RESOLVED="$(command -v runvil-agent 2>/dev/null || true)"
+  RESOLVED="$(command -v runvil 2>/dev/null || true)"
   if [ -n "$RESOLVED" ]; then
     RESOLVED_DIR="$(CDPATH='' cd -P -- "$(dirname "$RESOLVED")" && pwd -P)"
     RESOLVED_REAL="${RESOLVED_DIR}/$(basename "$RESOLVED")"
-    DEST_REAL="${PHYS_DIR}/runvil-agent"
+    DEST_REAL="${PHYS_DIR}/runvil"
     if [ "$RESOLVED_REAL" != "$DEST_REAL" ]; then
-      printf '%s\n' "Warning: 'runvil-agent' in your current PATH resolves to ${RESOLVED}, which shadows ${DEST}." >&2
+      printf '%s\n' "Warning: 'runvil' in your current PATH resolves to ${RESOLVED}, which shadows ${DEST}." >&2
       printf '%s\n' "Remove or update ${RESOLVED}, or place ${INSTALL_DIR} earlier in your PATH." >&2
     fi
   fi
