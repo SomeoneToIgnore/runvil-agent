@@ -1087,7 +1087,7 @@ fn build_host(
             .with_plugin(runvil_plugin_sdk::entry::<web_plugin::Web>)
             .with_plugin(runvil_plugin_sdk::entry::<urls_plugin::Urls>)
             .with_plugin(runvil_plugin_sdk::entry::<lexical_plugin::Lexical>)
-            .with_plugin(runvil_plugin_sdk::entry::<bashkit_plugin::Bashkit>);
+            // .with_plugin(runvil_plugin_sdk::entry::<bashkit_plugin::Bashkit>);
     }
     if let Some(session) = session.cloned() {
         builder = builder.with_rust_plugin(move |registry| session.wrap_packs(registry));

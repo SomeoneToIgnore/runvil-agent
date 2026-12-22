@@ -9,7 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-bashkit-plugin.workspace = true
+# bashkit-plugin.workspace = true
 harness-client.workspace = true
 lexical-plugin.workspace = true
 runvil.workspace = true
