@@ -11,7 +11,7 @@ repository = "https://github.com/cppalliance/runvil-agent"
 
 [workspace.dependencies]
 agent-host = { path = "crates/agent-host", version = "0.0.0" }
-bashkit-plugin = { package = "plugin-bashkit", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-bashkit", rev = "f6b2a3a485efe6384a458953a40826fd59595abe", default-features = false }
+# bashkit-plugin = { package = "plugin-bashkit", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-bashkit", rev = "f6b2a3a485efe6384a458953a40826fd59595abe", default-features = false }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 harness-client = { version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "7e8ad6d4132ed24173131dc9158e7d6710d7b34f" }
 lexical-plugin = { package = "plugin-lexical", version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "7e8ad6d4132ed24173131dc9158e7d6710d7b34f", default-features = false }
