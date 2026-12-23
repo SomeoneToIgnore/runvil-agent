@@ -2,7 +2,7 @@
 
 ## How to resume the evaluations
 
-**Round 20 complete. Start with round 21.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
+**Round 21 complete. Start with round 22.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
 
 ### Start from the tested build
 
@@ -42,16 +42,16 @@ if ($LASTEXITCODE) { throw "Candidate tests failed" }
 Copy-Item -LiteralPath (Join-Path $work target/release/runvil.exe) -Destination $exe -Force
 ```
 
-## Current results through round 20
+## Current results through round 21
 
-The integrated release renders a 22,732-token manual, 1,621 tokens below the starting release. The new `practices` topic takes 877 tokens on its own. The entry card plus index is at its soft limit. Keep the existing topic boundaries unless a new reading trial identifies a specific gap.
+The integrated release renders a 22,839-token manual, 1,514 tokens below the starting release. The new `practices` topic takes 877 tokens on its own. The Engine exceeds its soft limit by 23 tokens after clarifying fence validation and return values. Keep the existing topic boundaries unless a new reading trial identifies a specific gap.
 
 | Scope | Original | Current | Soft limit |
 |---|---:|---:|---:|
-| Full manual | 24,353 | 22,732 | 30,000 |
-| Engine | 7,703 | 8,416 | 8,500 |
+| Full manual | 24,353 | 22,839 | 30,000 |
+| Engine | 7,703 | 8,523 | 8,500 |
 | CLI | 3,858 | 4,236 | 4,250 |
-| Entry card and index | 847 | 950 | 950 |
+| Entry card and index | 847 | 948 | 950 |
 | Standard tools | 4,856 | 4,008 | |
 | URLs | 3,962 | 2,035 | |
 | Web | 2,122 | 1,732 | |
@@ -147,7 +147,7 @@ The regular locked release uses Core `4e66a503`, Standard `4756a94`, URLs `4691b
 
 ## Open bugs
 
-All issues reproduced through round 20 have fixes. Add new findings here as they arise.
+**Fence repair hint.** Run `runvil bad.md --check` on a prompt with an opening fence labeled `Lua`. Two readers saw extra groups of four backticks in the plain-text fix. The hint should describe only the three backticks the parser expects. Use exactly three followed by lowercase `lua` to open and exactly three to close, with no indentation or trailing text.
 
 ## Round 1 - Finding help and debugging a prompt
 
@@ -471,3 +471,23 @@ A failure variant returned `OK Sam` after replay. That reader correctly inferred
 A fourth independent reader used the revised page to pause, identify the subsequent failed run and export the saved draft. The reader wanted to see how to find the cutoff before using it. The final example now inspects JSON first and explains the difference between printing and exporting a draft. An offline run verified cutoff 16, the stored file and the final output.
 
 The full manual's soft ceiling is now 30,000 tokens. Individual limits are unchanged. Include human readability in the review even when every command succeeds.
+
+## Round 21 - Tell executable Lua from fenced examples
+
+**Fixed help bug in Core `ecdeb887`.** The old reference said non-Lua fences were prose. A fresh reader inferred that both `Lua` and `lua extra` would reach the model. Instead, both stop validation with `prompt.fence_invalid`. The parser deliberately rejects labels starting with `lua` in any letter case unless they are exactly `lua`.
+
+| Measure | Before | After |
+|---|---:|---:|
+| Fence outcomes predicted correctly | 2/4 | 4/4 |
+| Returned only public text and fenced JSON | 1/1 | 1/1 |
+| Help tokens in the paired trial | 2,410 | 2,476 |
+| Language reference | 1,226 | 1,333 |
+| Engine | 8,416 | 8,523 |
+| Full manual | 22,732 | 22,839 |
+| Entry card and index | 950 | 948 |
+
+Each reader consulted `doc engine/language`, `doc engine/prose` and `run --help`. Both used a blank line and a thematic break to keep an editorial note out of the output. The revised page separates section traversal, fence spelling and commentary. A third reader predicted both `LuAu` and `python` correctly and skipped an H4 child under an H3 section on the first try.
+
+Review clarified relative heading depth and caught a second documentation error. The old page said a bare `return` or `return nil` gave no text. Offline runs printed `done` on the main run and returned nil to callers of `call` and `execute`. An empty string stayed empty in all three cases. A fourth reader predicted all six results for the main run and `call` and verified each on the first attempt. The release check for the missing guidance failed before the edits. Core already tests the parser and return values.
+
+Task counts use the paired trial before review. Page sizes use the final locked release. The Engine is 23 tokens above its soft limit. Keep the extra guidance on validation and return values. The entry card's token count changed only because the generated index rounds the page sizes. The extra explanation helped in this trial, though four model readers cannot establish human readability.
