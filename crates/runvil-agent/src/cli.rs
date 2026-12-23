@@ -1180,7 +1180,7 @@ struct RawCommonRunArgs {
         long,
         value_name = "PATH",
         value_parser = parse_non_empty_path,
-        help = "Record or read SQLite journal at PATH (overrides RUNVIL_JOURNAL; default `.runvil/journal.db`)"
+        help = "Record or read the SQLite journal at PATH. Ordinary runs need this flag or RUNVIL_JOURNAL to record. Breakpoints and store dumps enable recording automatically"
     )]
     journal: Option<PathBuf>,
     #[command(flatten)]

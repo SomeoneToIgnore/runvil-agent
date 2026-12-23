@@ -2,6 +2,16 @@
 
 ## Open bugs
 
+### MCP can omit the path of a recording it created
+
+**Confirmed. The false warning was corrected in round 15.** Call `runvil_run` with an offline prompt and `dump_store`, omitting `journal` and breakpoints. Repeat without a dump using a daemon started with `RUNVIL_JOURNAL`. Both returned run ID 1 in fresh directories, wrote a database and initially said replay was unavailable. The corrected message explains what a null run ID means. The result still omits the path in both cases. Set `journal` explicitly to get a path back.
+
+In `crates/agent-mcp/src/tools.rs`, `handle_run` computes the advertised path from the argument and stop condition. The Host also considers the environment and store dumps. Both recordings were inspectable and replayed seven records using their actual paths.
+
+### Failed CLI run can omit its recorded ID
+
+**Confirmed diagnostic gap.** Run a prompt that raises `error("bad format")` in a Lua fence with `--offline --journal trial.db`. The CLI prints a traceback and suggests rerunning with `--trace`. It should identify the existing recording so the author can inspect it first. Use `runvil runs --journal trial.db` to find the failed run. Without recording there is no ID to recover.
+
 ### Lexical functions reject nonempty string lists from args and var
 
 **Confirmed on the original and integrated releases.** A validated list of strings should work like a Lua list containing the same strings. Save this as `lists.md`, put `{"docs":["green","blue"]}` in `input.json`, and run `runvil lists.md --offline --input-file input.json`.
@@ -29,6 +39,18 @@ return json.encode(lexical.dedup(args.docs))
 Expected `["green","blue"]`. Actual result is `expected string for docs element, got nil`. Assigning the list to `var.docs` and passing that fails too. The same two inputs failed in `bm25`, `excerpt`, `fuzzy_match`, `similar_pairs`, `cluster`, `keywords` and `dedup`. All seven accepted a literal list, a copy made with `ipairs`, and a list from `json.decode`.
 
 The likely cause is `read_string_sequence` in `runvil-core/crates/plugin-lexical/src/lua.rs`. It reads elements with `raw_get` from tables whose ordinary indexed access works. The current help shows how to copy the list. The runtime still needs a fix and a regression test comparing these five input forms.
+
+### URL functions also reject lists in args and var
+
+**Confirmed on both releases.** The lexical failure extends to the URL Plugin. Use the example above with `uses: [urls]`, URLs as the two strings and `urls.dedup(args.docs)`. The call should yield two URLs but reports a nil element. The same applies to `var.docs`. Copying with `ipairs` works.
+
+With `var.parts = urls.parse("https://example.com/a")`, calling `urls.serialize(var.parts)` reports a nil segment. For `https://example.com/?x=1` it reports a nil parameter. Both work with local parts and with `json.decode(json.encode(var.parts))`. Inspect `read_string_sequence` and `read_params` in `runvil-plugin-urls/crates/plugin-urls/src/lua.rs`. Both use raw indexed reads.
+
+### Replay timestamps can include time spent editing
+
+**Suspected reporting bug.** Pause a recorded prompt, wait, continue it, and compare the parent and child in `runvil runs --json`. After a 1.25 second wait, the continuation took 94 ms including process startup. Its `ended_at_ms - started_at_ms` was 1,356 ms. The child shared the parent's start time. A second reader saw the same pattern after repairing a failed run.
+
+The journal timer intentionally restores the logical clock for deterministic replay. The recorder uses that start time, while the database uses wall time for the end. This makes the pair misleading for measuring the child run. Preserve the logical clock and distinguish it from execution time in inspection output. Until then, time the command separately.
 
 ### URL serialization rejects a host accepted by the parser
 
@@ -266,3 +288,19 @@ An offline probe selected the last Guide and its last direct fence, skipped a ne
 Three readers per version predicted ranking and grouping results or wrote an offline retrieval prompt. Both authors passed five queries, including a miss and a duplicate. The new example closely matches this task. Both groups predicted the right ordering. The new topic documents the strict score cutoff, tie order and empty vectors. One reader still had to assume that a term occurring in half the documents has positive weight. The Rust formula confirms it.
 
 The first draft used a validated input array directly. Running it exposed the list bug tracked above. The corrected example copied the strings and passed four local cases. The first core suite also caught an altered heading required by the Plugin test. Restoring it and rerunning all checks passed 3,862 selected tests. Core `21cec1` is included in the integrated release. The Agent integration suite passed too.
+
+## Round 15 - Combined tasks and journal recovery
+
+Three fresh readers wrote and tested prompts against the integrated release. They extracted four JSON objects from Markdown in file order, passed canonicalized first-seen URL data to a sibling prompt for counting, and repaired a deliberate Lua error by replaying ten records. All three completed their main tasks. A separate nested fence test exposed a documentation gap. The parser deliberately leaves fences in block quotes and list items inside their containers.
+
+Three new readers then predicted selection boundaries, explained passing URL lists and parts through prompt state, and recovered the ID and timing workflow. These were focused follow-ups, not repetitions of the original coding tasks. Another reader predicted all five recording cases correctly. The CLI created no journal for a plain offline run or a static check, used the default for a dump or breakpoint, and used the requested path for an explicit journal.
+
+| Measure | Before | After |
+|---|---:|---:|
+| URL topic tokens | 1,974 | 2,079 |
+| CLI reference tokens | 4,024 | 4,138 |
+| Engine tokens | 8,359 | 8,386 |
+| Entry card and index | 940 | 945 |
+| Complete manual tokens | 22,450 | 22,696 |
+
+The open bugs section records the URL list failures and the journal issues. Round 11's recording advice overlooked the dump and environment cases. Both now have accurate guidance. The daemon still omits the path for those implicit recordings. Four rendered URL examples passed, including empty-list checks for the two deduplication examples. Core `2cd6a01e` passed 3,862 selected tests, URL Plugin `cbfbda` passed its checks and the integrated Agent release built and passed the workspace tests.

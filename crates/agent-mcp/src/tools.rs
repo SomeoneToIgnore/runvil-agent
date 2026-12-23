@@ -242,7 +242,7 @@ fn run_schema() -> Value {
             "no_keyring": { "type": "boolean", "description": "Skip OS keyring credential and role lookups for this run." },
             "timeout": { "type": "integer", "description": "Optional hard wall-clock timeout in seconds (omit for multi-hour runs)." },
             "wait_seconds": { "type": "integer", "description": "Inline wait budget in seconds before returning background job_id (default 25, 0..=120)." },
-            "journal": { "type": "string", "description": "SQLite path for recording. Without this, only a breakpoint enables recording. Reuse the returned journal path with run_id." },
+            "journal": { "type": "string", "description": "Set a SQLite path for reliable inspection and replay. Otherwise recording requires a breakpoint, dump_store or RUNVIL_JOURNAL." },
             "stop_before": { "type": "string", "description": "Pause before the named section." },
             "stop_after": { "type": "string", "description": "Pause after the named section." },
             "dump_store": { "type": "string", "description": "Export reconstructed store and VFS files to this directory." },
@@ -615,10 +615,8 @@ async fn handle_run(
             .then(|| anchor_default_journal(workdir.as_deref(), Some(&prompt)))
     });
     let no_journal_note = effective_journal.is_none().then(|| {
-        let suggested = anchor_default_journal(workdir.as_deref(), Some(&prompt));
-        format!(
-            "Started without a journal: time-travel inspection, store diffs, and prefix replay are unavailable for this run. Pass `journal: \"{}\"` on `runvil_run` to record and replay future runs.",
-            suggested.display()
+        String::from(
+            "Started without a journal argument. A null run_id on completion means there is no recording. For future runs, set journal explicitly and reuse that path for replay.",
         )
     });
 

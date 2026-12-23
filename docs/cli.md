@@ -43,6 +43,8 @@ runvil continue 2 --offline --workdir .
 - **Keep the environment.** The prompt path and input default to the parent's. Repeat any custom `--journal` path on every command. Repeat `--workdir` for disk access. Without it, a successful write can exist only in memory. Recover the files with `runvil inspect 3 --vfs --dump-store ./snap` under `snap/vfs/`.
 - **Keep model settings available.** Switching a Gateway run to `--offline` can fail catalog lookup even when every inference is recorded.
 
+If a recorded run fails without printing its ID, use `runvil runs` with the same journal. Check the prompt and status, then inspect the matching run with `--events --effects --store`. A replay can inherit its parent's `started_at_ms`. Time the command separately to measure how long the replay itself took.
+
 If the draft needs changes, edit Format before continuing. In place of `continue 2`, reuse Prepare and run from Format onward. Substitute `step` for `replay` to pause after the edited section.
 
 ```sh
@@ -131,7 +133,7 @@ Credentials and role/endpoint settings store directly in the native OS keyring (
 | `--plugins-dir <DIR>` | Repeatable directory searched for C-ABI shared-library plugins. |
 | `--plugin <PATH>` | Explicit plugin allowlist file (disables default plugin search dirs and built-ins). |
 | `--no-user-plugins`, `--no-system-plugins`, `--no-default-plugins` | Disable user, system, or all default plugins. |
-| `--journal <PATH>` | SQLite journal path (overrides `RUNVIL_JOURNAL`; default `.runvil/journal.db`). |
+| `--journal <PATH>` | Enable recording at this SQLite path. A plain run skips recording unless this flag or `RUNVIL_JOURNAL` is set. Breakpoints, store dumps and replay use a journal automatically, falling back to `.runvil/journal.db`. |
 | `--stop-before <SECTION>`, `--stop-after <SECTION>`, `--step-section`, `--step-effect` | Pause run at section or effect boundary (`--task <TASK_ID>` restricts to one task). |
 | `--until-before <SECTION>`, `--until-after <SECTION>`, `--until-record <SEQ>` | Replay cutoff on `replay`/`step`/`continue` (`--until-task <ID>`, `--occurrence <N>`). |
 | `--dump-store <DIR>` | Export reconstructed `store` and tool VFS files to `DIR`. |
@@ -164,7 +166,7 @@ MCP client configuration (`.cursor/mcp.json`, Claude Code, or Codex CLI):
 ### Author and debug with MCP
 
 1. Call `runvil_doc` without arguments for the index. Read `runvil://docs/model-card` for a first prompt. Check edits with `runvil_check`. Use `runvil_models` to inspect model choices.
-2. Pass a SQLite path as `journal` to `runvil_run` if you plan to inspect or replay. Without a journal or breakpoint, a run has no recording.
+2. Set `journal` on `runvil_run` for replay. A breakpoint, `dump_store` or a configured `RUNVIL_JOURNAL` also enables recording. When the result omits the path, use the daemon's configured journal or its default for the dump.
 3. For a long job, set `wait_seconds` to 0 (default 25, maximum 120). If still running, poll `runvil_inspect` with `job_id` and `wait_seconds`. Disconnecting leaves the job running. Use `runvil_cancel` to stop it.
 4. For a recording, pass the returned `journal` and `run_id` to `runvil_inspect`. Set `at` to the paused result's `pause_seq`. Check `failure`, request recent events with `view` and `tail`, or use `read_store` or `read_vfs` for one file.
 5. After editing Format, use `runvil_replay` with `until_before` set to `Format`. For an unchanged pause, use `runvil_step` or `runvil_continue`. Follow each new run ID. Repeat `offline` to disable model calls and `workdir` to mount files on disk.
