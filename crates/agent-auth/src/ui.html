@@ -962,7 +962,6 @@ html, body {
 (() => {
   const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
   const sessionToken = hashParams.get('token') || '';
-  let initialFocus = hashParams.get('focus') || '';
   const oauthNotice = hashParams.get('oauth') || '';
 
   const ROLE_SPECS = [
@@ -982,12 +981,13 @@ html, body {
     loadingModels: false,
     filter: 'all',
     query: '',
-    probes: {},
-    drafts: {},
-    urlDrafts: {},
-    expandedId: initialFocus || null,
-    revealed: {},
-    busy: {}
+    // A custom provider can have an id such as "constructor".
+    probes: Object.create(null),
+    drafts: Object.create(null),
+    urlDrafts: Object.create(null),
+    expandedId: null,
+    revealed: Object.create(null),
+    busy: Object.create(null)
   };
 
   const CATEGORY_TITLES = {
@@ -1077,7 +1077,18 @@ html, body {
     return true;
   }
 
-  function render() {
+  function render(focus = '') {
+    const target = focus && state.providers.find(p => p.id === focus);
+    if (target) {
+      if (state.filter === 'roles' || !matchesFilter(target)) {
+        selectFilter(document.querySelector('#navList [data-filter="all"]'));
+        if (!matchesFilter(target)) {
+          state.query = '';
+          searchInput.value = '';
+        }
+      }
+      state.expandedId = focus;
+    }
     updateCounts();
     const root = document.getElementById('groupsRoot');
     root.innerHTML = '';
@@ -1112,29 +1123,28 @@ html, body {
       card.className = 'glass-card';
 
       for (const p of items) {
-        card.appendChild(renderProviderRow(p));
+        card.appendChild(renderProviderRow(p, focus));
       }
       section.appendChild(card);
       root.appendChild(section);
     }
 
-    if (initialFocus) {
-      const targetEl = document.getElementById(`row-${initialFocus}`);
+    if (target) {
+      const targetEl = document.getElementById(`row-${focus}`);
       if (targetEl) {
         targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
         const input = targetEl.querySelector('input.key-input');
         if (input) input.focus();
       }
-      initialFocus = '';
     }
   }
 
-  function renderProviderRow(p) {
+  function renderProviderRow(p, focus) {
     const isOpen = state.expandedId === p.id;
     const row = document.createElement('div');
     row.className = 'provider-row'
       + (isOpen ? ' is-open' : '')
-      + (initialFocus === p.id ? ' focused-highlight' : '');
+      + (focus === p.id ? ' focused-highlight' : '');
     row.id = `row-${p.id}`;
 
     const badge = sourceBadge(p);
@@ -1363,16 +1373,14 @@ html, body {
       .replace(/"/g, '&quot;');
   }
 
-  async function refreshStatus() {
+  async function refreshStatus({ startup = false, focus = '' } = {}) {
     const res = await api('/api/status', { method: 'GET' });
     state.storageLabel = res.storage_label;
     state.providers = res.providers;
     state.roles = res.roles || {};
     state.roleDrafts = Object.assign({}, state.roles);
-    if (!initialFocus && res.focus) {
-      initialFocus = res.focus;
-    }
-    render();
+    // The server repeats its launch target on every refresh.
+    render(startup ? hashParams.get('focus') || res.focus : focus);
   }
 
   async function refreshLiveModels() {
@@ -1656,14 +1664,18 @@ html, body {
     window.close();
   }
 
-  document.getElementById('navList').addEventListener('click', (e) => {
-    const btn = e.target.closest('button[data-filter]');
-    if (!btn) return;
+  function selectFilter(btn) {
     state.filter = btn.dataset.filter;
     for (const item of document.querySelectorAll('#navList .nav-item')) {
       item.classList.toggle('active', item === btn);
     }
     document.getElementById('sectionHeading').textContent = btn.querySelector('span').textContent;
+  }
+
+  document.getElementById('navList').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-filter]');
+    if (!btn) return;
+    selectFilter(btn);
     if (state.filter === 'roles' && state.discovered.length === 0 && !state.loadingModels) {
       refreshLiveModels();
       return;
@@ -1724,8 +1736,7 @@ html, body {
         state.probes[res.status.id] = res.verify;
       }
       closeCustomModal();
-      initialFocus = res.status.id;
-      await refreshStatus();
+      await refreshStatus({ focus: res.status.id });
       showToast(`Created custom endpoint '${res.status.id}' (--model ${res.status.id}/<model>).`, 'success');
     } catch (err) {
       showToast(err.message, 'error');
@@ -1750,7 +1761,7 @@ html, body {
     showToast('OpenRouter PKCE authorization failed.', 'error');
   }
 
-  refreshStatus().catch(err => showToast(err.message, 'error'));
+  refreshStatus({ startup: true }).catch(err => showToast(err.message, 'error'));
 })();
 </script>
 </body>
