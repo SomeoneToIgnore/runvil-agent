@@ -91,7 +91,7 @@ pub(crate) fn list_tools() -> Value {
             tool_def(
                 "runvil_check",
                 "Static Check Prompt",
-                "Validate syntax, includes, plugins, input and Lua compilation without executing the prompt or calling a model.",
+                "Validate syntax, includes, plugins, input and Lua compilation without executing the prompt or calling a model. The entry prompt and every linked prompt must declare `runvil: 0`.",
                 hints_read_local(),
                 json!({
                     "type": "object",

@@ -2,7 +2,7 @@
 
 ## How to resume the evaluations
 
-**Round 23 complete. Start with round 24.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
+**Round 24 complete. Start with round 25.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
 
 ### Start from the tested build
 
@@ -44,16 +44,16 @@ if ($LASTEXITCODE) { throw "Candidate tests failed" }
 Copy-Item -LiteralPath (Join-Path $work target/release/runvil.exe) -Destination $exe -Force
 ```
 
-## Current results through round 23
+## Current results through round 24
 
-The integrated release renders a 22,839-token manual, 1,514 tokens below the starting release. The new `practices` topic takes 877 tokens on its own. The Engine exceeds its soft limit by 23 tokens after clarifying fence validation and return values. Keep the existing topic boundaries unless a new reading trial identifies a specific gap.
+The integrated release renders a 22,859-token manual, 1,494 tokens below the starting release. The new `practices` topic takes 877 tokens on its own. Three sections exceed their individual soft limits slightly. Keep the fence, return and version guidance while evaluating readability. Keep the existing topic boundaries unless a new reading trial identifies a specific gap.
 
 | Scope | Original | Current | Soft limit |
 |---|---:|---:|---:|
-| Full manual | 24,353 | 22,839 | 30,000 |
+| Full manual | 24,353 | 22,859 | 30,000 |
 | Engine | 7,703 | 8,523 | 8,500 |
-| CLI | 3,858 | 4,236 | 4,250 |
-| Entry card and index | 847 | 948 | 950 |
+| CLI | 3,858 | 4,256 | 4,250 |
+| Entry card and index | 847 | 976 | 950 |
 | Standard tools | 4,856 | 4,008 | |
 | URLs | 3,962 | 2,035 | |
 | Web | 2,122 | 1,732 | |
@@ -149,7 +149,7 @@ The regular locked release uses Core `4e66a503`, Standard `4756a94`, URLs `4691b
 
 ## Open bugs
 
-**Version validation.** With either a missing version or `runvil: 1` in the root or a linked file, `--check` succeeds and `--offline` fails with exit 2. The preflight should flag all four cases before execution. Until fixed, check the frontmatter of each file manually.
+All findings reproduced through round 24 have fixes. Add new findings here as they arise.
 
 ## Round 1 - Finding help and debugging a prompt
 
@@ -509,3 +509,22 @@ The same diagnostic audit found the two version issues listed under Open bugs.
 One fresh reader per build received a file called `note.md` that declared `name: footer`. Both added the missing line on their first try and got `complete`. The first reader had to disregard the fix. The second found the fix consistent with the prose. The missing key has no source span, so the location field is null. The prose names the file. A fresh MCP session returned the same correction. Manual size stayed at 22,839 tokens.
 
 The MCP check still accepted this invalid prompt. CLI checks also accepted missing and unsupported versions in indirectly linked prompts. The next round covers the root and both levels of links.
+
+## Round 24 - Catch an invalid version before running
+
+**Fixed in Agent.** Both CLI and MCP checks used to accept a prompt that the Engine would reject before the first Lua block. The shared Rust check now reads the version of the entry prompt and every linked prompt, even files the run never calls. The public Engine API gives the Host a file and a prompt name but no line for the frontmatter key. Check diagnostics include `facts.path` and `facts.name` without a line or column.
+
+| Measure | Before | After |
+|---|---:|---:|
+| Invalid versions caught by CLI check | 0/6 | 6/6 |
+| Valid version cases accepted | 3/3 | 3/3 |
+| Missing version caught by MCP check | No | Yes |
+| CLI | 4,236 | 4,256 |
+| Entry card and index | 948 | 976 |
+| Full manual | 22,839 | 22,859 |
+
+Each of the three locations (root, direct link, indirect link) was tested with no version, version 1 and version 0. All nine check results now match execution for exit status, diagnostic code and affected prompt. An additional prompt that would raise on execution passed validation with version 0. No check created a journal.
+
+Both fresh readers expected the linked prompt to be checked. Only the second could identify the missing version before running. Both repaired `note.md` on their first attempt and got `complete`. The readers reported exit 1 for failures. Direct process results and PowerShell's `$LASTEXITCODE` confirmed the executable returned 2. Capture the native exit code immediately in future trials.
+
+Both client regression tests failed before the fix. All 108 workspace tests passed after it. The card example checked, ran, paused at record 7 and replayed. A fresh MCP session checked and ran the hello prompt and shut down cleanly.

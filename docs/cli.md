@@ -68,7 +68,7 @@ runvil replay 2 --until-before Format --offline --workdir .
 | `-o, --output <PATH>` | Write final prompt output atomically to `PATH` instead of stdout. |
 | `--include-dir <DIR>`, `--prompts-dir <DIR>` | Repeatable directory searched for `prompts:` includes (after prompt dir, before `RUNVIL_INCLUDE_DIRS`). |
 | `--workdir <DIR>` | Mount real directory `DIR` as `/` for tool calls (default: isolated memory VFS). `store` is always isolated in memory. |
-| `--check` | (`run` only) Validate prompt, includes, plugins, and input offline, then exit without opening a journal or calling a model. |
+| `--check` | (`run` only) Validate the prompt, includes, plugins, and supplied input offline without opening a journal or executing the prompt. The entry file and every prompt reachable through `prompts:` must declare `runvil: 0`. |
 | `--offline` | Run prompt with `OfflineBroker` (zero LLM calls). |
 | `--model <NAME>` | Default model binding (`<provider>/<model>` or Gateway model id; overrides `RUNVIL_MODEL` and stored `default` role). |
 | `--role <ROLE=MODEL>` | Repeatable per-role override (`default`, `strong`, `small`, `fast`, `creative`), e.g. `--role strong=anthropic/claude-opus-4-6 --role fast=gemini/gemini-2.5-flash`. |

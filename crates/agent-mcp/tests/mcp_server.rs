@@ -646,6 +646,51 @@ async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_
 }
 
 #[tokio::test]
+async fn check_prompt_versions_rejects_invalid_links() {
+    let temp = TempDir::new().expect("tempdir");
+    let prompt = temp.path().join("main.md");
+    std::fs::write(
+        &prompt,
+        "---\nname: main\ndescription: Main\nrunvil: 0\nprompts: [note.md]\n---\n\n## Run\n\nHello.\n",
+    )
+    .expect("write entry");
+    let handle = start_server(ServeOptions {
+        port: 0,
+        no_keyring: true,
+        publish_daemon_file: false,
+        ..ServeOptions::default()
+    })
+    .await
+    .expect("start");
+    let client = loopback_client();
+    let (sid, _) = init_session(&client, &handle).await;
+    for (id, version, code) in [
+        (2, "", "prompt.structure_invalid"),
+        (3, "runvil: 1\n", "prompt.unsupported_version"),
+    ] {
+        std::fs::write(
+            temp.path().join("note.md"),
+            format!("---\nname: footer\ndescription: Footer\n{version}---\n\n## Run\n\nHello.\n"),
+        )
+        .expect("write link");
+        let check = call_tool(
+            &client,
+            &handle,
+            &sid,
+            id,
+            "runvil_check",
+            json!({ "prompt": prompt }),
+        )
+        .await;
+        assert_eq!(check["result"]["isError"], true, "{check}");
+        let diagnostic = &check["result"]["structuredContent"]["diagnostic"];
+        assert_eq!(diagnostic["code"], code);
+        assert_eq!(diagnostic["facts"]["name"], "footer");
+    }
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn failed_journaled_run_forensics_windowed_events_store_read_and_replay() {
     let temp = TempDir::new().expect("tempdir");
     let prompt = temp.path().join("pipeline.md");

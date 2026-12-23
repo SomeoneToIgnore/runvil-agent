@@ -49,7 +49,7 @@ const DROP_GRACE_WINDOW: Duration = Duration::from_millis(250);
 pub struct RunRequest {
     /// Entry `.md` prompt path (`Some` on `run`; optional override on `replay`).
     pub prompt: Option<PathBuf>,
-    /// Validate prompt, includes, plugins, and input offline without running.
+    /// Validate prompts (including their versions), plugins, and input without running.
     pub check: bool,
     /// Prompt `args:` input source.
     pub input: Option<InputSource>,
@@ -893,6 +893,13 @@ async fn execute_with_host(
         Err(kind) => return fail(kind, env.redactor),
     };
 
+    if env.request.check
+        && let Err(error) = check_prompt_versions(&parsed)
+    {
+        let kind = enrich_parse_error(error, &env.assets.discovery, &[], &[]);
+        return fail(kind, env.redactor);
+    }
+
     let included_prompts = parsed.linked().count();
     let args_json = match resolve_or_take_args(
         &env.request,
@@ -931,6 +938,36 @@ async fn execute_with_host(
     };
 
     drive_and_finalize(host, parsed, setup, recorder, env).await
+}
+
+/// Mirror the Engine's start check without stepping a run. `linked()` already
+/// covers the transitive closure in the order the Engine checks it.
+fn check_prompt_versions(root: &Prompt) -> Result<(), Error> {
+    for prompt in std::iter::once(root).chain(root.linked().map(Arc::as_ref)) {
+        let frontmatter = prompt.frontmatter();
+        let (code, message, advice) = match frontmatter.runvil() {
+            Some(0) => continue,
+            Some(version) => (
+                ErrorCode::UnsupportedVersion,
+                format!("unsupported runvil version: {version} (this build supports major 0)"),
+                ErrorCode::UnsupportedVersion.prose(),
+            ),
+            None => (
+                ErrorCode::StructureInvalid,
+                String::from("not a runvil prompt: no runvil version"),
+                "Add `runvil: 0` to the frontmatter.",
+            ),
+        };
+        // The public Prompt API exposes the file but no frontmatter key spans.
+        let prose = format!("{}: {message}. {advice}", prompt.file());
+        let error = with_fact(
+            Error::new(code, message, prose),
+            ErrorFact::Name,
+            frontmatter.name(),
+        );
+        return Err(with_fact(error, ErrorFact::Path, prompt.file()));
+    }
+    Ok(())
 }
 
 async fn parse_with_host(

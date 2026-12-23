@@ -999,7 +999,7 @@ struct RawRunArgs {
     prompt: RawPromptArg,
     #[arg(
         long,
-        help = "Validate prompt, includes, plugins, and input offline, then exit"
+        help = "Validate prompt, includes, plugins, and input offline. Every prompt must declare `runvil: 0`"
     )]
     check: bool,
     #[command(flatten)]

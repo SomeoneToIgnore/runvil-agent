@@ -137,6 +137,56 @@ fn offline_structure_fix_distinguishes_missing_versions_from_bad_headings() {
 }
 
 #[test]
+fn check_prompt_versions_match_offline_for_entry_and_all_links() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    for (name, child) in [("main", "middle"), ("middle", "note")] {
+        fs::write(
+            dir.join(format!("{name}.md")),
+            format!("---\nname: {name}\ndescription: Parent\nrunvil: 0\nprompts: [{child}.md]\n---\n\n## Run\n\nNo calls.\n"),
+        )
+        .unwrap();
+    }
+    for (version, code) in [
+        ("", "prompt.structure_invalid"),
+        ("runvil: 1\n", "prompt.unsupported_version"),
+    ] {
+        fs::write(
+            dir.join("note.md"),
+            format!("---\nname: footer\ndescription: Footer\n{version}---\n\n## Run\n\nHello.\n"),
+        )
+        .unwrap();
+        for entry in ["note.md", "middle.md", "main.md"] {
+            let diagnostic = |mode: &str| {
+                let mut command = bin();
+                command.current_dir(dir).env_remove("RUNVIL_JOURNAL");
+                if mode == "--check" {
+                    command.env("RUNVIL_JOURNAL", "check.db");
+                }
+                let output = command
+                    .args([entry, mode, "--no-keyring", "--error-format", "json"])
+                    .output()
+                    .unwrap();
+                assert_eq!(output.status.code(), Some(2), "{entry} {mode}: {output:?}");
+                assert!(output.stdout.is_empty());
+                assert!(!dir.join("check.db").exists());
+                serde_json::from_slice::<Value>(&output.stderr).unwrap()
+            };
+            let offline = diagnostic("--offline");
+            let check = diagnostic("--check");
+            assert_eq!(check["code"], code);
+            assert_eq!(check["facts"]["name"], "footer");
+            assert_eq!(check["facts"]["path"], "note.md");
+            assert!(check["prose"].as_str().unwrap().contains("note.md"));
+            assert!(check["fix"].as_str().unwrap().contains("runvil: 0"));
+            for field in ["code", "message", "fix"] {
+                assert_eq!(check[field], offline[field]);
+            }
+        }
+    }
+}
+
+#[test]
 fn check_broken_lua_prompt_reports_location_fix_and_json_format() {
     let temp = TempDir::new().unwrap();
     let dir = temp.path();

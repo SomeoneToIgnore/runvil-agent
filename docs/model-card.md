@@ -24,7 +24,7 @@ return prose
 ```
 ````
 
-Check and run offline.
+Check and run offline. `--check` requires `runvil: 0` in the entry prompt and every prompt linked through `prompts:`.
 
 ```sh
 runvil hello.md --input Ada --check --error-format json
