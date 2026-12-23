@@ -203,3 +203,17 @@ The schemas now describe flags the server already handled. The daemon returned a
 One reader per revision predicted the six store results. The other readers handled concurrent writes and JSON encoding. The original help incorrectly promised to strip a trailing newline on a full read. The CLI preserved every byte. Ranged reads preserved internal CRLF and omitted the last terminator. Globs without a trailing slash returned files only.
 
 Twelve workers using a literal Markdown placeholder in a Lua string hit a determinism error. The replacement wrote distinct files, and the parent recovered their paths in input order. Sparse and mixed tables failed JSON encoding as the original reader guessed. An empty array and a null slot survived the section boundary. The new JSON example covers this exact case. Core `6a06bbad` passed 3,862 selected tests.
+
+## Round 13 - Reading and editing Markdown
+
+| Measure | Before | After |
+|---|---:|---:|
+| Correct descriptions of section source | 0/2 | 2/2 |
+| Readers consulting the full manual | 3/3 | 0/3 |
+| Markdown topic tokens | 442 | 504 |
+| Engine tokens | 8,297 | 8,359 |
+| Complete manual tokens | 22,776 | 22,838 |
+
+Two baseline readers inferred that a section's source included the whole subtree. A third inferred the correct negative fence index but could not confirm it. All three revised readings answered from narrower topics. The example uses the same two indices as the fence task.
+
+An offline probe selected the last Guide and its last direct fence, skipped a nested fence, and rendered the body including subsections. Ambiguous lookups raised and a missing section returned nil with `section_or`. Edits to title and text left rendering unchanged. Editing the intro source changed that paragraph and preserved the child. Core `136b5ce3` passed 3,862 selected tests.
