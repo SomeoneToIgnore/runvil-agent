@@ -74,3 +74,17 @@ The old reference described plain-text exit and stop-tool acceptance separately.
 Two groups of three fresh agents tested the stop sequence, changing tool offers after clearing messages, and calling a local tool directly. Both direct calls returned 21. The revised help let the reader explain the retry and why fallback code would never run. Scripted Gateway responses verified that plain replies exhausted a four-round limit, clearing messages left offers frozen, and a second section could offer a tool independently. No external inference was used.
 
 Core commit `4396836b` passed the workspace checks, including 3,860 selected tests. A practice worth carrying forward is to choose the exit condition before writing a tool loop. Use an offered stop tool when the caller requires a validated result.
+
+## Round 4 — Waiting for workers
+
+| Measure | Before | After |
+|---|---:|---:|
+| Completed tasks | 3/3 | 3/3 |
+| Correct first execution | 2/3 | 3/3 |
+| Task topic tokens | 630 | 810 |
+| Engine tokens | 7,908 | 8,088 |
+| Complete manual tokens | 23,785 | 23,965 |
+
+The first timed-join author tried 25 for a short wait, hit the CLI deadline, searched the full manual, then timed three runs to determine the unit. The next author read the fractional-seconds rule and succeeded with 0.05 on the first attempt. Both groups also collected two workers in input order and exchanged an intermediate reply with a worker before joining its final result.
+
+The revised topic distinguishes a timed-out wait from a canceled task and shows an entire exchange. Its example printed `HELLO` three times in three offline runs. Core commit `60904ac1` passed the workspace checks, including 3,860 selected tests.
