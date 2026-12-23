@@ -43,3 +43,19 @@ The final card uses one two-section example for authoring and replay. Three addi
 - Inspect a paused run at its reported cutoff, then replay the edited section. Verify the replayed record count.
 
 The evaluation build used a scratch copy of runvil-agent pointing to the local runvil-core. The release manifest pins dependencies to Git revisions, so a regular build picks up upstream documentation when those pins advance.
+
+## Round 2 — Filesystem tools
+
+Round 1 landed in runvil-agent `e43283b` and runvil-core `c9341b0e`. Round 2 revised the seven authoring notes in runvil-plugin-std `60a2483`. The renderer already supplies tool descriptions, flags and schemas. The notes now show runnable Lua, explain return values, and cover details the generated material leaves open.
+
+| Measure | Before | After |
+|---|---:|---:|
+| Tasks completed | 3/3 | 3/3 |
+| Correct first execution | 2/3 | 3/3 |
+| Reported help requests | 16 | 15 |
+| `doc std` tokens | 4,856 | 4,020 |
+| Complete manual tokens | 24,513 | 23,677 |
+
+Six fresh agents paged through a file, counted matching Markdown lines, or replaced two occurrences and read the result. A trailing newline adds an empty line to `std/read`. The first reader lost a line with `offset = -3`. The second used the known line count and handled both endings immediately. Both searchers verified that two hits on one line count once. The second editor found the mount instructions in `std/read` and skipped `run --help`.
+
+All seven examples extracted from the rendered manual ran against temporary files. The std workspace tests, lint, formatting, documentation and release build passed. The measurements use the local Plugin and core sources. Each task had one agent per revision.
