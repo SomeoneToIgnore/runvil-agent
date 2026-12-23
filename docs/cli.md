@@ -28,7 +28,7 @@ runvil doc [TOPIC...] [PLUGIN_OPTIONS]
 
 ## Recommended Prompt-Authoring & Debug Loop
 
-Always test mid-pipeline edits via `replay` on the real prompt file rather than building synthetic harness `.md` files:
+Record the pipeline once. After an edit, replay up to the first changed section to reuse earlier results. Keep the same model configuration available. Switching a Gateway run to `--offline` can fail model lookup even when all inference calls are in the recorded prefix.
 
 1. **Static check first (offline, instant, zero LLM calls):**
    ```text

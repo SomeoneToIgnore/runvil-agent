@@ -128,3 +128,21 @@ Core commit `556430cf` suggests a matching Pack or global on an unknown topic. T
 Two readers per group predicted how the Engine handles extra fields, plain CLI text, number and integer enums, item defaults, and required properties with defaults. We counted an unresolved answer as unanswered. Direct CLI checks confirmed all six cases. A third reader in each group wrote a working list prompt. The new example closely matched that assignment, so its success only demonstrates that the example works.
 
 A missing or null field gets its default before the required check. Undeclared fields fail unless the object allows them. The URL example now supplies its own list declaration. Both rendered examples ran with the same JSON input. Core `367980ce` and URL Plugin `039b014` passed their workspace checks.
+
+## Round 8 - Best practices
+
+| Measure | Before | After |
+|---|---:|---:|
+| Ordered summaries and replay, help tokens | 11,361 | 5,989 |
+| Validated submission and publication | 10,182 | 12,420 |
+| Choosing how to share work and data | 9,628 | 5,843 |
+| Median across the three assignments | 10,182 | 5,989 |
+| Complete manual | 22,132 | 23,036 |
+| CLI reference | 3,921 | 3,947 |
+| Entry card and index | 915 | 929 |
+
+All three new readers found `doc practices`. One consulted more command references than the corresponding baseline reader. The two groups cost an estimated 31,171 and 24,252 help tokens in all. These are reconstructed CLI responses for one reader per assignment per revision. The summary assignment closely matches the guide.
+
+One reader suggested switching to `--offline` for replay. With a scripted Gateway this failed before the first record because the model was absent from the offline catalog. Keeping the original configuration replayed all 31 records and applied a new separator with zero additional inference calls. The rendered example made two calls for two inputs and none for an empty list. Separate disk checks confirmed that stopping before Publish or after Prepare left the file unwritten.
+
+Core `27134b7e` adds the topic and a regression test. All 3,862 selected core tests passed. MCP returned one copy when asked twice for the topic. The CLI reference also explains the catalog requirement.
