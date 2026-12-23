@@ -177,6 +177,7 @@ pub struct HostFailure(Box<HostFailureInner>);
 #[derive(Debug)]
 struct HostFailureInner {
     kind: HostError,
+    recording: Option<(RunId, PathBuf)>,
     redactor: Redactor,
     prompt_display: String,
     offline: bool,
@@ -188,10 +189,29 @@ impl HostFailure {
     pub fn new(kind: HostError, redactor: Redactor, prompt_display: String, offline: bool) -> Self {
         Self(Box::new(HostFailureInner {
             kind,
+            recording: None,
             redactor,
             prompt_display,
             offline,
         }))
+    }
+
+    /// The run and journal available for inspection after a failed execution.
+    #[must_use]
+    pub fn recording(&self) -> Option<(RunId, &Path)> {
+        self.0
+            .recording
+            .as_ref()
+            .map(|(id, path)| (*id, path.as_path()))
+    }
+
+    fn with_recording(mut self, state: &JournalState) -> Self {
+        if let Some(path) = &state.durable_path
+            && let Some(id) = state.session.as_ref().and_then(Session::run_id)
+        {
+            self.0.recording = Some((id, path.clone()));
+        }
+        self
     }
 
     /// Categorized host failure.
@@ -257,6 +277,7 @@ struct PreparedAssets {
 }
 
 struct JournalState {
+    durable_path: Option<PathBuf>,
     handle: Option<Journal>,
     session: Option<Session>,
     pre_resolved_args: Option<String>,
@@ -741,6 +762,7 @@ async fn prepare_journal_state(
     if !needs_journal {
         return Ok((
             JournalState {
+                durable_path: None,
                 handle: None,
                 session: None,
                 pre_resolved_args: None,
@@ -805,6 +827,7 @@ async fn prepare_journal_state(
     else {
         return Ok((
             JournalState {
+                durable_path: None,
                 handle: None,
                 session: None,
                 pre_resolved_args: Some(resolved_args),
@@ -816,6 +839,7 @@ async fn prepare_journal_state(
 
     Ok((
         JournalState {
+            durable_path: (jpath.as_os_str() != ":memory:").then_some(jpath),
             handle: Some(opened.journal),
             session: Some(opened.session),
             pre_resolved_args: Some(resolved_args),
@@ -1088,20 +1112,19 @@ async fn drive_and_finalize(
             }
             let kind = enrich_runtime_error(error, host, &env.assets);
             return (
-                Err(HostFailure::new(
-                    kind,
-                    env.redactor,
-                    prompt_display,
-                    offline,
-                )),
+                Err(
+                    HostFailure::new(kind, env.redactor, prompt_display, offline)
+                        .with_recording(&env.jstate),
+                ),
                 HostDropMode::WaitGracefully,
             );
         }
     };
 
     let outcome = finalize_report(report, host, &env.request, env.assets, &env.jstate).await;
-    let mapped =
-        outcome.map_err(|kind| HostFailure::new(kind, env.redactor, prompt_display, offline));
+    let mapped = outcome.map_err(|kind| {
+        HostFailure::new(kind, env.redactor, prompt_display, offline).with_recording(&env.jstate)
+    });
     (mapped, HostDropMode::WaitGracefully)
 }
 
@@ -1149,12 +1172,10 @@ where
         HostDropMode::BoundedTimeout
     };
     (
-        Err(HostFailure::new(
-            kind,
-            env.redactor,
-            prompt_display,
-            offline,
-        )),
+        Err(
+            HostFailure::new(kind, env.redactor, prompt_display, offline)
+                .with_recording(&env.jstate),
+        ),
         drop_mode,
     )
 }

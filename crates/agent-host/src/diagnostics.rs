@@ -191,7 +191,7 @@ impl Diagnostic {
     pub fn from_host_failure(failure: &HostFailure) -> Self {
         let offline = failure.offline();
         let prompt_display = failure.prompt_display();
-        match failure.kind() {
+        let mut diagnostic = match failure.kind() {
             HostError::Parse {
                 error,
                 notes,
@@ -237,7 +237,19 @@ impl Diagnostic {
                 "Inspect `--trace` for partial progress up to cancellation.",
             )
             .with_fact("signal", Value::from(*signal)),
+        };
+        if let Some((id, path)) = failure.recording() {
+            let id = id.get();
+            diagnostic = diagnostic
+                .with_fact("run_id", Value::from(id))
+                .with_fact("journal", Value::from(path.to_string_lossy().into_owned()));
+            if diagnostic.code() == "lua.runtime" {
+                diagnostic.inner.fix = format!(
+                    "Check the Lua code at the reported location. Use `runvil inspect {id} --events --effects` with the recorded `--journal` path to see preceding steps."
+                );
+            }
         }
+        diagnostic
     }
 
     /// Renders a human-readable rustc-style redacted text diagnostic.
@@ -248,7 +260,15 @@ impl Diagnostic {
         let prose = redactor.redact_str(&self.inner.prose);
         let fix = redactor.redact_str(&self.inner.fix);
 
-        let mut out = format!("error[{code}]: {message}");
+        // Keep the recording visible even if MCP truncates a long traceback.
+        let mut out = String::new();
+        if let (Some(Value::Number(id)), Some(Value::String(path))) = (
+            self.inner.facts.get("run_id"),
+            self.inner.facts.get("journal"),
+        ) {
+            let _ = writeln!(out, "recorded: run {id} in {}", redactor.redact_str(path));
+        }
+        let _ = write!(out, "error[{code}]: {message}");
         if let Some(span) = &self.inner.span {
             render_span(&mut out, span, redactor);
         }

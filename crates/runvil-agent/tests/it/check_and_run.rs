@@ -13,6 +13,43 @@ use tempfile::TempDir;
 use crate::common::bin;
 
 #[test]
+fn recorded_lua_failure_reports_its_own_id_and_journal() {
+    let temp = TempDir::new().unwrap();
+    fs::write(temp.path().join("bad.md"),
+        "---\nname: bad\ndescription: Fail at runtime\nrunvil: 0\n---\n\n## Run\n\n```lua\nerror('bad format')\n```\n").unwrap();
+    let run = |args: &[&str]| {
+        let output = bin()
+            .current_dir(temp.path())
+            .env_remove("RUNVIL_JOURNAL")
+            .args(["bad.md", "--offline", "--no-keyring"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let text = run(&["--journal", "trial.db"]);
+    assert!(text.contains("bad format"), "{text}");
+    assert!(
+        text.contains("recorded: run 1") && text.contains("trial.db"),
+        "{text}"
+    );
+    assert!(
+        text.contains("inspect 1") && !text.contains("re-run with"),
+        "{text}"
+    );
+    let json: Value =
+        serde_json::from_str(&run(&["--journal", "trial.db", "--error-format", "json"])).unwrap();
+    assert_eq!(json["facts"]["run_id"], 2);
+    assert_eq!(json["facts"]["journal"], "trial.db");
+    assert!(json["fix"].as_str().unwrap().contains("inspect 2"));
+    for args in [&[][..], &["--journal", ":memory:"][..]] {
+        let unrecorded = run(args);
+        assert!(!unrecorded.contains("recorded: run"), "{unrecorded}");
+    }
+}
+
+#[test]
 fn check_broken_lua_prompt_reports_location_fix_and_json_format() {
     let temp = TempDir::new().unwrap();
     let dir = temp.path();

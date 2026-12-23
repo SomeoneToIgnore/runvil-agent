@@ -82,6 +82,14 @@ fn check_implicit_recording(from_env: bool) {
     writeln!(stdin, "{replay}").unwrap();
     stdin.flush().unwrap();
     let replayed = read_json_line(&mut stdout);
+    fs::write(workdir.join("fail.md"),
+        "---\nname: fail\ndescription: Error\nrunvil: 0\n---\n\n## Fail\n\n```lua\nerror(string.rep('x', 10000))\n```\n").unwrap();
+    let failure = json!({"jsonrpc":"2.0", "id":4, "method":"tools/call", "params":{
+        "name":"runvil_run", "arguments":{"prompt":"fail.md","journal":expected,"workdir":workdir,"offline":true,"wait_seconds":10}
+    }});
+    writeln!(stdin, "{failure}").unwrap();
+    stdin.flush().unwrap();
+    let failed = read_json_line(&mut stdout);
     drop(stdin);
     let exit = bridge.wait().unwrap();
     let stopped = bin()
@@ -99,6 +107,12 @@ fn check_implicit_recording(from_env: bool) {
     assert_eq!(child["journal"], json!(expected), "{replayed}");
     assert_eq!(child["run_id"], 2, "{replayed}");
     assert_eq!(child["output"], "hello", "{replayed}");
+    assert_eq!(failed["result"]["isError"], true);
+    let text = failed["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("recorded: run 3") && text.contains(&*expected.to_string_lossy()),
+        "{text}"
+    );
 }
 
 #[test]

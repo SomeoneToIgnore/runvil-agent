@@ -43,7 +43,7 @@ For JSON objects, use `--input` or `--input-file data.json`.
 
 ## Debug a recorded run
 
-Record with a breakpoint or `--journal runs.db`. Use the reported ID and cutoff. MCP includes the path. `--at 7` shows records 0 through 6. Replay reuses input.
+Record with a breakpoint or `--journal runs.db`. Inspect the reported ID even on failure. A pause gives a cutoff. `--at 7` shows records 0 through 6. Replay reuses input.
 
 ```sh
 runvil hello.md --input Ada --offline --stop-after Prepare

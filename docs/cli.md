@@ -43,7 +43,7 @@ runvil continue 2 --offline --workdir .
 - **Keep the environment.** The prompt path and input default to the parent's. Repeat any custom `--journal` path on every command. Repeat `--workdir` for disk access. Without it, a successful write can exist only in memory. Recover the files with `runvil inspect 3 --vfs --dump-store ./snap` under `snap/vfs/`.
 - **Keep model settings available.** Switching a Gateway run to `--offline` can fail catalog lookup even when every inference is recorded.
 
-If a recorded run fails without printing its ID, use `runvil runs` with the same journal. Check the prompt and status, then inspect the matching run with `--events --effects --store`. A replay can inherit its parent's `started_at_ms`. Time the command separately to measure how long the replay itself took.
+A recorded failure reports its run ID and journal path. Inspect that run with `--events --effects --store` before retrying. In JSON diagnostics, look for `facts.run_id` and `facts.journal`. Use `runvil runs` with the same journal to find earlier runs.
 
 If the draft needs changes, edit Format before continuing. In place of `continue 2`, reuse Prepare and run from Format onward. Substitute `step` for `replay` to pause after the edited section.
 
