@@ -166,7 +166,7 @@ For Cursor's `.cursor/mcp.json` and other clients that accept `mcpServers` JSON,
 ### Author and debug with MCP
 
 1. Call `runvil_doc` without arguments for the index. Read `runvil://docs/model-card` for a first prompt. Check edits with `runvil_check`. Use `runvil_models` to inspect model choices.
-2. Set `journal` on `runvil_run` for replay. A breakpoint, `dump_store` or a configured `RUNVIL_JOURNAL` also enables recording. When the result omits the path, use the daemon's configured journal or its default for the dump.
+2. Reuse the returned `journal` and `run_id` for replay. An explicit path overrides `RUNVIL_JOURNAL`. With neither set, a breakpoint or `dump_store` uses the workdir, then the prompt's parent, then the daemon run directory. A `:memory:` journal is temporary.
 3. For a long job, set `wait_seconds` to 0 (default 25, maximum 120). If still running, poll `runvil_inspect` with `job_id` and `wait_seconds`. Disconnecting leaves the job running. Use `runvil_cancel` to stop it.
 4. For a recording, pass the returned `journal` and `run_id` to `runvil_inspect`. Set `at` to the paused result's `pause_seq`. Check `failure`, request recent events with `view` and `tail`, or use `read_store` or `read_vfs` for one file.
 5. After editing Format, use `runvil_replay` with `until_before` set to `Format`. For an unchanged pause, use `runvil_step` or `runvil_continue`. Follow each new run ID. Repeat `offline` to disable model calls and `workdir` to mount files on disk.

@@ -529,8 +529,7 @@ async fn handle_inspect(
     }
 
     let workdir = optional_path(args, "workdir");
-    let journal =
-        optional_str(args, "journal").map(|j| resolve_rel(workdir.as_deref(), Path::new(j)));
+    let journal = journal_argument(args, workdir.as_deref());
     let redactor = Redactor::from_env(None, None);
 
     if let Some(raw_run_id) = optional_i64(args, "run_id") {
@@ -608,12 +607,8 @@ async fn handle_run(
         Ok(s) => s,
         Err(out) => return out,
     };
-    let explicit_journal =
-        optional_str(args, "journal").map(|j| resolve_rel(workdir.as_deref(), Path::new(j)));
-    let effective_journal = explicit_journal.clone().or_else(|| {
-        stop.is_some()
-            .then(|| anchor_default_journal(workdir.as_deref(), Some(&prompt)))
-    });
+    let required = stop.is_some() || optional_str(args, "dump_store").is_some();
+    let effective_journal = job_journal(args, workdir.as_deref(), Some(&prompt), required);
     let no_journal_note = effective_journal.is_none().then(|| {
         String::from(
             "Started without a journal argument. A null run_id on completion means there is no recording. For future runs, set journal explicitly and reuse that path for replay.",
@@ -686,14 +681,7 @@ async fn handle_replay_like(
     let workdir = optional_path(args, "workdir");
     let prompt =
         optional_str(args, "prompt").map(|p| resolve_rel(workdir.as_deref(), Path::new(p)));
-    let journal = optional_str(args, "journal")
-        .map(|j| resolve_rel(workdir.as_deref(), Path::new(j)))
-        .or_else(|| {
-            Some(anchor_default_journal(
-                workdir.as_deref(),
-                prompt.as_deref(),
-            ))
-        });
+    let journal = job_journal(args, workdir.as_deref(), prompt.as_deref(), true);
 
     let fork_point = match kind {
         ReplayKind::Replay => match parse_fork_point(args) {
@@ -970,6 +958,30 @@ fn parse_fork_point(args: &Map<String, Value>) -> Result<ForkPoint, ToolOutcome>
     Ok(ForkPoint::PauseOrEnd)
 }
 
+fn journal_argument(args: &Map<String, Value>, workdir: Option<&Path>) -> Option<PathBuf> {
+    optional_str(args, "journal").map(|name| match name {
+        ":memory:" => PathBuf::from(name),
+        _ => resolve_rel(workdir, Path::new(name)),
+    })
+}
+
+/// Use the same path for the Host request and the job result. An absolute
+/// path can be passed back even when the next call changes workdir.
+fn job_journal(
+    args: &Map<String, Value>,
+    workdir: Option<&Path>,
+    prompt: Option<&Path>,
+    required: bool,
+) -> Option<PathBuf> {
+    let explicit = journal_argument(args, workdir);
+    let path = agent_host::configured_journal_path(explicit.as_deref())
+        .or_else(|| required.then(|| anchor_default_journal(workdir, prompt)))?;
+    if path.as_os_str() == ":memory:" {
+        return Some(path);
+    }
+    Some(std::path::absolute(&path).unwrap_or(path))
+}
+
 fn anchor_default_journal(workdir: Option<&Path>, prompt: Option<&Path>) -> PathBuf {
     if let Some(wd) = workdir {
         return wd.join(".runvil").join("journal.db");
@@ -1055,4 +1067,21 @@ fn string_array(map: &Map<String, Value>, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_journal_is_never_a_disk_path() {
+        let mut args = Map::new();
+        args.insert("journal".into(), json!(":memory:"));
+        for base in [None, Some(Path::new("work"))] {
+            assert_eq!(
+                job_journal(&args, base, None, false),
+                Some(PathBuf::from(":memory:"))
+            );
+        }
+    }
 }

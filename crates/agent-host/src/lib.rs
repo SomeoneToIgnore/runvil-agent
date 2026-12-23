@@ -42,6 +42,7 @@ pub use crate::runner::ReplaySpec;
 pub use crate::runner::RunOutcome;
 pub use crate::runner::RunRequest;
 pub use crate::runner::SharedRuntime;
+pub use crate::runner::configured_journal_path;
 pub use crate::runner::execute;
 pub use crate::runner::execute_shared;
 pub use crate::runner::render_help;

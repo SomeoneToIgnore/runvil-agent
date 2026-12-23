@@ -37,7 +37,9 @@ use crate::sys;
 use crate::trace::{NoopRecorder, TraceRecorder, TraceRunHeader, TraceTarget};
 
 pub use self::broker::{CustomProviderSpec, ModelOptions, SharedRuntime};
-pub use self::journal::{JournalOptions, ReplaySpec, resolve_journal_path};
+pub use self::journal::{
+    JournalOptions, ReplaySpec, configured_journal_path, resolve_journal_path,
+};
 
 const CANCEL_GRACE_WINDOW: Duration = Duration::from_secs(2);
 const DROP_GRACE_WINDOW: Duration = Duration::from_millis(250);
@@ -730,7 +732,7 @@ async fn prepare_journal_state(
     replay_guard: Option<broker::JournalPathGuard>,
     runtime: Option<&SharedRuntime>,
 ) -> Result<(JournalState, Vec<String>), HostError> {
-    let explicit_journal = journal::explicit_journal_path(request.journal.journal.as_deref());
+    let explicit_journal = journal::configured_journal_path(request.journal.journal.as_deref());
     let needs_journal = !request.check
         && (explicit_journal.is_some()
             || request.journal.stop.is_some()

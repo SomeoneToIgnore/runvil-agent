@@ -54,10 +54,12 @@ pub(super) struct OpenedSession {
 /// `RUNVIL_JOURNAL`, or `.runvil/journal.db`.
 #[must_use]
 pub fn resolve_journal_path(explicit: Option<&Path>) -> PathBuf {
-    explicit_journal_path(explicit).unwrap_or_else(|| PathBuf::from(DEFAULT_JOURNAL_PATH))
+    configured_journal_path(explicit).unwrap_or_else(|| PathBuf::from(DEFAULT_JOURNAL_PATH))
 }
 
-pub(super) fn explicit_journal_path(explicit: Option<&Path>) -> Option<PathBuf> {
+/// Prefer the caller's path over RUNVIL_JOURNAL. Leave defaults to the Host.
+#[must_use]
+pub fn configured_journal_path(explicit: Option<&Path>) -> Option<PathBuf> {
     explicit
         .map(Path::to_path_buf)
         .or_else(|| non_empty_env("RUNVIL_JOURNAL").map(PathBuf::from))

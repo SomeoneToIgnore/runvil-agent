@@ -23,6 +23,85 @@ fn read_json_line(reader: &mut BufReader<std::process::ChildStdout>) -> Value {
 }
 
 #[test]
+fn mcp_reports_the_journal_used_for_a_store_dump() {
+    check_implicit_recording(false);
+}
+
+#[test]
+fn mcp_reports_the_journal_configured_on_the_daemon() {
+    check_implicit_recording(true);
+}
+
+fn check_implicit_recording(from_env: bool) {
+    let temp = TempDir::new().unwrap();
+    let run_dir = temp.path().join("run");
+    let workdir = temp.path().join("work");
+    fs::create_dir(&workdir).unwrap();
+    fs::write(
+        workdir.join("hello.md"),
+        "---\nname: hello\ndescription: Hello\nrunvil: 0\n---\n\n## Greet\n\n```lua\nreturn 'hello'\n```\n",
+    ).unwrap();
+    let mut command = bin();
+    command
+        .current_dir(temp.path())
+        .args(["mcp", "--port", "0", "--no-keyring", "--idle-timeout", "20"])
+        .env("RUNVIL_RUN_DIR", &run_dir)
+        .env_remove("RUNVIL_JOURNAL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut args =
+        json!({"workdir": workdir, "prompt": "hello.md", "offline": true, "wait_seconds": 10});
+    let expected = if from_env {
+        let db = temp.path().join("env.db");
+        command.env("RUNVIL_JOURNAL", &db);
+        db
+    } else {
+        args["dump_store"] = json!("dump");
+        workdir.join(".runvil").join("journal.db")
+    };
+    let mut bridge = command.spawn().unwrap();
+    let mut stdin = bridge.stdin.take().unwrap();
+    let mut stdout = BufReader::new(bridge.stdout.take().unwrap());
+    for frame in [
+        json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2025-11-25"}}),
+        json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"runvil_run", "arguments":args}}),
+    ] {
+        writeln!(stdin, "{frame}").unwrap();
+    }
+    stdin.flush().unwrap();
+    let response = loop {
+        let msg = read_json_line(&mut stdout);
+        if msg["id"] == 2 {
+            break msg;
+        }
+    };
+    let replay = json!({"jsonrpc":"2.0", "id":3, "method":"tools/call", "params":{
+        "name":"runvil_replay", "arguments":{"run_id":1, "workdir":workdir, "offline":true, "wait_seconds":10}
+    }});
+    writeln!(stdin, "{replay}").unwrap();
+    stdin.flush().unwrap();
+    let replayed = read_json_line(&mut stdout);
+    drop(stdin);
+    let exit = bridge.wait().unwrap();
+    let stopped = bin()
+        .args(["service", "stop", "--json"])
+        .env("RUNVIL_RUN_DIR", &run_dir)
+        .output()
+        .unwrap();
+    assert!(exit.success() && stopped.status.success());
+    let payload = &response["result"]["structuredContent"];
+    assert_eq!(payload["run_id"], 1, "{response}");
+    assert_eq!(payload["journal"], json!(expected), "{response}");
+    assert!(expected.is_file());
+    assert!(payload.get("note").is_none(), "{response}");
+    let child = &replayed["result"]["structuredContent"];
+    assert_eq!(child["journal"], json!(expected), "{replayed}");
+    assert_eq!(child["run_id"], 2, "{replayed}");
+    assert_eq!(child["output"], "hello", "{replayed}");
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end multi-process bridge + daemon lifecycle scenario"
