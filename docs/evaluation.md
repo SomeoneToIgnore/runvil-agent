@@ -2,7 +2,7 @@
 
 ## How to resume the evaluations
 
-**Round 18 complete. Start with round 19.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
+**Round 19 complete. Start with round 20.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
 
 ### Start from the tested build
 
@@ -42,24 +42,24 @@ if ($LASTEXITCODE) { throw "Candidate tests failed" }
 Copy-Item -LiteralPath (Join-Path $work target/release/runvil.exe) -Destination $exe -Force
 ```
 
-## Current results through round 18
+## Current results through round 19
 
-The integrated release renders a 22,694-token manual, 1,659 tokens below the starting release. The new `practices` topic takes 877 tokens on its own. The entry card plus index is at its soft limit. Keep the existing topic boundaries unless a new reading trial identifies a specific gap.
+The integrated release renders a 22,640-token manual, 1,713 tokens below the starting release. The new `practices` topic takes 877 tokens on its own. The entry card plus index is at its soft limit. Keep the existing topic boundaries unless a new reading trial identifies a specific gap.
 
 | Scope | Original | Current | Soft limit |
 |---|---:|---:|---:|
-| Full manual | 24,353 | 22,694 | 27,000 |
+| Full manual | 24,353 | 22,640 | 27,000 |
 | Engine | 7,703 | 8,416 | 8,500 |
-| CLI | 3,858 | 4,142 | 4,250 |
+| CLI | 3,858 | 4,144 | 4,250 |
 | Entry card and index | 847 | 950 | 950 |
-| Standard tools | 4,856 | 3,973 | |
-| URLs | 3,962 | 2,081 | |
+| Standard tools | 4,856 | 4,008 | |
+| URLs | 3,962 | 2,035 | |
 | Web | 2,122 | 1,732 | |
-| Lexical | 1,669 | 1,284 | |
+| Lexical | 1,669 | 1,239 | |
 
 Counts use o200k_base on the rendered CLI output with the built-in Packs. The readings below are small independent trials. Tasks, lookup choices and examples vary by round. The manual size is directly comparable across rounds. The task totals are only comparable within each matched trial.
 
-These are the round 18 measurements before the runtime fixes. Use the recorded results below for subsequent releases.
+The table reflects the regular locked release, including the runtime fixes below.
 
 For future rounds, record suspected tool defects below with the observed result, expected result, reproduction steps and any workaround. Keep open defects distinct from fixed documentation errors.
 
@@ -432,3 +432,19 @@ An oversized selection of 100,001 characters returned a message through successf
 The integrated release passed 18 final checks covering the entry card, all seven standard tool examples, inputs, tasks, URL and lexical examples, messages, simulated Web results, the design guide, four isolated MCP sessions, journal creation, advertised scopes and declarations, two read fixtures and a manual scan. The checks included 48 successful scope lookups. Replaying the guide reused 31 records without additional inference. The MCP sessions closed their bridges and stopped their daemons. The Agent workspace tests passed against the edited dependencies. The rendered manual and all added lines across the five repositories were ASCII.
 
 The final cross-topic tasks worked. Remaining issues listed above concern tool behavior, diagnostics or reported metadata. Further compression would need fresh evidence of a reading problem to justify losing detail.
+
+## Round 19 - Recover a failure and inspect a large file
+
+The entry card now shows `--store` on inspection and asks readers to repeat the journal path. The baseline was the locked release with all runtime fixes. A fresh reader tried each task before and after the edit. All four started with `--help-model`.
+
+| Task or scope | Before | After |
+|---|---:|---:|
+| Tasks completed on first attempts | 2/2 | 2/2 |
+| Recover a failed run, help tokens | 2,669 | 950 |
+| Read first and last lines, help tokens | 2,459 | 4,816 |
+| Entry card and index | 954 | 950 |
+| Full manual | 22,640 | 22,640 |
+
+Both debugging readers inspected the draft and replayed ten records to return `Ada!`. The first consulted inspect and replay flag help and `engine/store` and read the saved draft. The second used only the card and reused `var.msg`. Both file readers correctly predicted and verified a size message for one huge line and an error for a whole file over 16 MiB. The second also looked up the language and two sets of CLI flags. The file topic did not change. One trial per version gives no reliable estimate of savings.
+
+A holdout used a journal path with spaces, inspected the draft at pause 10 and replayed to return `Hi May` in 1,389 help tokens. The reader inferred flag placement and located `run.paused_at_seq` from JSON. The card does not name the field. The card's own example passed with cutoff 7 and an edited greeting. A fresh MCP bridge served help, checked a prompt and returned `Hello, world!` before shutdown.

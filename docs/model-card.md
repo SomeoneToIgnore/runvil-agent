@@ -1,6 +1,6 @@
 # Operating `runvil` (Model Entry Card)
 
-Save this prompt as `hello.md`.
+Save as `hello.md`.
 
 ````markdown
 ---
@@ -43,12 +43,12 @@ For JSON objects, use `--input` or `--input-file data.json`.
 
 ## Debug a recorded run
 
-Record with a breakpoint or `--journal runs.db`. Inspect the reported ID even on failure. A pause gives a cutoff. `--at 7` shows records 0 through 6. Replay reuses input.
+`--journal runs.db` records failures too. Repeat the path on every command. Use the reported ID and cutoff. `--at 7` shows records 0 through 6.
 
 ```sh
 runvil hello.md --input Ada --offline --stop-after Prepare
-runvil inspect 1 --at 7 --events --effects --json
-# Edit the greeting in hello.md, then reuse Prepare.
+runvil inspect 1 --at 7 --store --events --effects --json
+# Edit Greet. Replay reuses Prepare and the original input.
 runvil replay 1 --offline --until-before Greet
 ```
 
