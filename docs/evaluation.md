@@ -2,7 +2,7 @@
 
 ## How to resume the evaluations
 
-**Round 24 complete. Start with round 25.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
+**Round 25 complete. Start with round 26.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
 
 ### Start from the tested build
 
@@ -44,16 +44,16 @@ if ($LASTEXITCODE) { throw "Candidate tests failed" }
 Copy-Item -LiteralPath (Join-Path $work target/release/runvil.exe) -Destination $exe -Force
 ```
 
-## Current results through round 24
+## Current results through round 25
 
-The integrated release renders a 22,859-token manual, 1,494 tokens below the starting release. The new `practices` topic takes 877 tokens on its own. Three sections exceed their individual soft limits slightly. Keep the fence, return and version guidance while evaluating readability. Keep the existing topic boundaries unless a new reading trial identifies a specific gap.
+The integrated release renders a 22,980-token manual, 1,373 tokens below the starting release. The new `practices` topic takes 877 tokens on its own. Three sections exceed their individual soft limits slightly. Keep the fence, return and version guidance while evaluating readability. Keep the existing topic boundaries unless a new reading trial identifies a specific gap.
 
 | Scope | Original | Current | Soft limit |
 |---|---:|---:|---:|
-| Full manual | 24,353 | 22,859 | 30,000 |
-| Engine | 7,703 | 8,523 | 8,500 |
+| Full manual | 24,353 | 22,980 | 30,000 |
+| Engine | 7,703 | 8,644 | 8,500 |
 | CLI | 3,858 | 4,256 | 4,250 |
-| Entry card and index | 847 | 976 | 950 |
+| Entry card and index | 847 | 978 | 950 |
 | Standard tools | 4,856 | 4,008 | |
 | URLs | 3,962 | 2,035 | |
 | Web | 2,122 | 1,732 | |
@@ -149,7 +149,7 @@ The regular locked release uses Core `4e66a503`, Standard `4756a94`, URLs `4691b
 
 ## Open bugs
 
-All findings reproduced through round 24 have fixes. Add new findings here as they arise.
+**Null and absent fields.** Declare object arguments with `additionalProperties: true` and pass `{"k":null}`. Reading `{{ args.k }}` raises `NullValue` and reading `{{ args.absent }}` raises `MissingKey`. Both messages say missing and both fixes recommend checking the syntax. The first should identify JSON null. Supply a non-null field or use a computed fallback in `var` before reading `prose`.
 
 ## Round 1 - Finding help and debugging a prompt
 
@@ -528,3 +528,21 @@ Each of the three locations (root, direct link, indirect link) was tested with n
 Both fresh readers expected the linked prompt to be checked. Only the second could identify the missing version before running. Both repaired `note.md` on their first attempt and got `complete`. The readers reported exit 1 for failures. Direct process results and PowerShell's `$LASTEXITCODE` confirmed the executable returned 2. Capture the native exit code immediately in future trials.
 
 Both client regression tests failed before the fix. All 108 workspace tests passed after it. The card example checked, ran, paused at record 7 and replayed. A fresh MCP session checked and ran the hello prompt and shut down cleanly.
+
+## Round 25 - Read sandbox rules and compute prose values
+
+Three readers had identified the same two dense bullets. The sandbox now gives each behavior its own line. The prose example assigns a computed value before the first read, and the text explains what happens on a second read. The rendered example returned `Guests: Ada, Lin` offline.
+
+| Measure | Before | After |
+|---|---:|---:|
+| Correct predictions | 4/4 | 4/4 |
+| Help tokens for the paired task | 2,525 | 2,592 |
+| Language reference | 1,333 | 1,402 |
+| Prose reference | 394 | 447 |
+| Engine | 8,523 | 8,644 |
+| Full manual | 22,859 | 22,980 |
+| Entry card and index | 976 | 978 |
+
+Both readers consulted `doc engine/language`, `doc engine/prose` and `run --help`. Both sorted tied names, rendered a computed value and confirmed that changing `var` after the first read left the rendered text unchanged. Both verified that `%p` raises an error. The first reader found the sorting rule buried. The second reported that stability and the format error were easy to find. The paired lookup cost increased by 67 tokens with no change in correctness. These are model readers. The task costs predate review and the page counts reflect the final release.
+
+An independent third reader distinguished an object containing null, a null field and an absent field, but noticed that both errors said missing. The final page explains how null fields differ from nulls inside an object. Review also clarified the default key order and the effect of `__pairs`. An offline prompt verified that a custom iterator overrides `pairs` and leaves `next` unchanged. The next round investigates the Rust diagnostics.
