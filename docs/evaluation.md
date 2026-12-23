@@ -2,20 +2,22 @@
 
 ## How to resume the evaluations
 
-**Paused after round 18. Start with round 19 when asked to resume.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
+**Round 18 complete. Start with round 19.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
 
 ### Start from the tested build
 
-Run these PowerShell commands from `runvil-agent`. The local executable includes the changes in the neighboring Core, Standard, URL and Web repositories. The regular Cargo workspace still uses pinned Git dependencies.
+Run these PowerShell commands from `runvil-agent`. The Agent on `help-evaluation` pins the reviewed Core and Plugin revisions. Use the regular locked release for the baseline. Use the scratch build below when testing unpublished changes across repositories.
 
 ```powershell
-$work = (Resolve-Path prompts/_work/help-candidate).Path
-$exe = Join-Path $work runvil.exe
+cargo build --locked --release -p runvil-agent
+if ($LASTEXITCODE) { throw "Release build failed" }
+$exe = (Resolve-Path target/release/runvil.exe).Path
+$work = (New-Item -ItemType Directory -Force prompts/_work/help-candidate).FullName
 & $exe --help-model
 & $exe doc practices
 ```
 
-Before editing, save the baseline as `round18.exe` beside `runvil.exe`. On later rounds use the number of the last completed round. Keep scratch prompts and journals in separate directories under `prompts/_work`. The scratch workspace is ignored by Git. If missing, copy the Agent workspace there without `target` or `prompts/_work`, redirect its Core and Plugin dependencies to the sibling checkouts using local Cargo paths, and generate its lockfile. Leave the tracked dependency pins alone.
+Before editing, save the baseline in `$work` under a unique name. Keep `round18.exe` as the original pre-fix reference. Keep scratch prompts and journals in separate directories under `prompts/_work`. The scratch workspace is ignored by Git. If the scratch manifest is missing, copy the Agent workspace there without `target` or `prompts/_work`, redirect only the eight Core, Standard, URL and Web dependencies to sibling Cargo paths, and generate the scratch lockfile. Keep `runvil-plugin-sdk` at the shared Git revision. Before the first scratch build of a session, sync all tracked files under `crates/` and `docs/` plus `providers.toml` from Agent. Preserve the scratch root manifest and lockfile. Sync changed files on later builds.
 
 ### Run one round
 
@@ -28,9 +30,10 @@ Before editing, save the baseline as `round18.exe` beside `runvil.exe`. On later
 
 ### Rebuild the integrated candidate
 
-Run from the same PowerShell session. The scratch build cache was cleaned after round 18, so the first rebuild can take several minutes.
+For edits in sibling repositories, run these commands from the same PowerShell session after syncing the scratch workspace.
 
 ```powershell
+$exe = Join-Path $work runvil.exe
 $manifest = Join-Path $work Cargo.toml
 cargo build --manifest-path $manifest --locked --offline --release -p runvil-agent
 if ($LASTEXITCODE) { throw "Candidate build failed" }
@@ -56,15 +59,19 @@ The integrated release renders a 22,694-token manual, 1,659 tokens below the sta
 
 Counts use o200k_base on the rendered CLI output with the built-in Packs. The readings below are small independent trials. Tasks, lookup choices and examples vary by round. The manual size is directly comparable across rounds. The task totals are only comparable within each matched trial.
 
-The local release at `prompts/_work/help-candidate/runvil.exe` links the edited workspaces. The normal Agent manifest still pins published Git revisions. A regular build needs updated pins to pick up the other repositories' changes.
+These are the round 18 measurements before the runtime fixes. Use the recorded results below for subsequent releases.
 
 For future rounds, record suspected tool defects below with the observed result, expected result, reproduction steps and any workaround. Keep open defects distinct from fixed documentation errors.
 
-## Open bugs
+## Fixes before round 19
 
-### A one-line text read fails when the file exceeds 16 MiB
+### Login console (Agent PR 25)
 
-**Confirmed design limitation in `std/read`.** A short selection should be readable within a bounded memory budget even if the entire file would be too large to return. This matters for inspecting the header of a large data file or the tail of a log. Lowering `limit` cannot recover the request.
+The browser tests failed on collapsed provider targets and misaligned role and discovery headers. Agent `6336d83` restores the header layout. `637e94b` opens the requested provider on launch or endpoint creation and clears a filter if needed. Review caught an additional failure for a valid endpoint named `constructor`. All five offline Chrome tests passed after the fixes.
+
+### Read a line from a text file larger than 16 MiB
+
+**Fixed in Standard Plugin `4756a94`.** Explicit text ranges now scan in 1 MiB blocks and keep bounded selection data. Negative offsets can take two passes. Whole-file reads and PDFs still have the byte limit. The character limit still applies to the selected text. The size message no longer recommends `grep` for a file that `grep` would skip.
 
 For a file of N bytes, write the ASCII bytes `hello\nsmall\n`, then N - 17 copies of `x`, then `\nlast`. With `uses: [std]` and the file mounted at `/sample.txt`, call `tools.call("std/read", {path="/sample.txt", offset=1, limit=1})`. Repeat for offsets 2 and -1.
 
@@ -74,23 +81,15 @@ For a file of N bytes, write the ASCII bytes `hello\nsmall\n`, then N - 17 copie
 | 16,777,216 | hello | small | last |
 | 16,777,217 | Error | Error | Error |
 
-The table omits the usual line-count markers. The errors were catchable with `pcall`. In `runvil-plugin-std/crates/plugin-std/src/read.rs`, `read_file` requests up to 16 MiB plus one byte and rejects oversized files before `render_text` selects lines. An existing test covers rejection of an oversized whole file. The distinct 100,000-character selection cap was never reached.
+These are the round 18 results without omitted-line markers. With the fix, all nine offline CLI cases returned the expected lines and counts. Regression tests also cover a huge selected line, UTF-8 and UTF-16 characters across blocks, a trailing empty line, a link, a changed file size and an offset past EOF.
 
-For a future fix, keep resource limits and evaluate explicit text ranges with bounded reads. Exact omitted-line counts and negative offsets may require scanning the file. Preserve the existing whole-file and PDF limits. No runtime behavior changed in this evaluation.
+### Memory-backed range reads
 
-### MCP can omit the path of a recording it created
+**Fixed in Core `d0fc4e78`.** Review found the default range reader cloned the entire in-memory file for every block. A temporary assertion caught the full read before the fix and passed afterward. The memory backend now copies the requested slice while holding the lock. The disk backend already used seeks. Tests cover partial and empty ranges, offsets at and past EOF, overflow and path errors.
 
-**Confirmed. The false warning was corrected in round 15.** Call `runvil_run` with an offline prompt and `dump_store`, omitting `journal` and breakpoints. Repeat without a dump using a daemon started with `RUNVIL_JOURNAL`. Both returned run ID 1 in fresh directories, wrote a database and initially said replay was unavailable. The corrected message explains what a null run ID means. The result still omits the path in both cases. Set `journal` explicitly to get a path back.
+### Lexical and URL lists from args and var
 
-In `crates/agent-mcp/src/tools.rs`, `handle_run` computes the advertised path from the argument and stop condition. The Host also considers the environment and store dumps. Both recordings were inspectable and replayed seven records using their actual paths.
-
-### Failed CLI run can omit its recorded ID
-
-**Confirmed diagnostic gap.** Run a prompt that raises `error("bad format")` in a Lua fence with `--offline --journal trial.db`. The CLI prints a traceback and suggests rerunning with `--trace`. It should identify the existing recording so the author can inspect it first. Use `runvil runs --journal trial.db` to find the failed run. Without recording there is no ID to recover.
-
-### Lexical functions reject nonempty string lists from args and var
-
-**Confirmed on the original and integrated releases.** A validated list of strings should work like a Lua list containing the same strings. Save this as `lists.md`, put `{"docs":["green","blue"]}` in `input.json`, and run `runvil lists.md --offline --input-file input.json`.
+**Fixed in Core `d06a45f0`.** Native raw lookup now uses the same Engine view as length and iteration. User metamethods remain bypassed. Save this as `lists.md`, put `{"docs":["green","blue"]}` in `input.json`, and run `runvil lists.md --offline --input-file input.json`.
 
 ````markdown
 ---
@@ -112,29 +111,41 @@ return json.encode(lexical.dedup(args.docs))
 ```
 ````
 
-Expected `["green","blue"]`. Actual result is `expected string for docs element, got nil`. Assigning the list to `var.docs` and passing that fails too. The same two inputs failed in `bm25`, `excerpt`, `fuzzy_match`, `similar_pairs`, `cluster`, `keywords` and `dedup`. All seven accepted a literal list, a copy made with `ipairs`, and a list from `json.decode`.
+Expected and now returned `["green","blue"]`. Before the fix, all seven Lexical functions failed for both `args.docs` and `var.docs` with a nil element. Afterward, all 35 combinations passed across these two forms, a literal list, an `ipairs` copy and JSON-decoded data.
 
-The likely cause is `read_string_sequence` in `runvil-core/crates/plugin-lexical/src/lua.rs`. It reads elements with `raw_get` from tables whose ordinary indexed access works. The current help shows how to copy the list. The runtime still needs a fix and a regression test comparing these five input forms.
+The same change repaired four URL failures. `urls.dedup` accepts both stored lists. Passing `var.parts` from `urls.parse` to `urls.serialize` preserves nonempty segments and query parameters. All nine URL comparisons passed in the integrated release.
 
-### URL functions also reject lists in args and var
+### Registered URL names beginning with a bracket
 
-**Confirmed on both releases.** The lexical failure extends to the URL Plugin. Use the example above with `uses: [urls]`, URLs as the two strings and `urls.dedup(args.docs)`. The call should yield two URLs but reports a nil element. The same applies to `var.docs`. Copying with `ipairs` works.
+**Fixed in URL Plugin `4691b8f`.** Parsing `https://%5Btest.example/` decoded the opening bracket and serialization rejected it as a malformed IP literal. Even a registered name that decoded to `[::1]` could silently change meaning. The parser now marks an escaped leading bracket with `host_is_reg_name`. Ten round trips tested three escaped names and two IP literals, both directly and through `var`. Six failed before the fix and all ten passed after it.
 
-With `var.parts = urls.parse("https://example.com/a")`, calling `urls.serialize(var.parts)` reports a nil segment. For `https://example.com/?x=1` it reports a nil parameter. Both work with local parts and with `json.decode(json.encode(var.parts))`. Inspect `read_string_sequence` and `read_params` in `runvil-plugin-urls/crates/plugin-urls/src/lua.rs`. Both use raw indexed reads.
+### Stepping over a store write
 
-### Replay timestamps can include time spent editing
+**Fixed in Core `de4285b2`.** A real `store.write` in a journal test reproduced `stepped effect effect`. A prompt records a `Vfs` answer and a tool records a `VfsReceipt`. Both now report `stepped vfs effect`. The cutoff and chat label are unchanged.
 
-**Suspected reporting bug.** Pause a recorded prompt, wait, continue it, and compare the parent and child in `runvil runs --json`. After a 1.25 second wait, the continuation took 94 ms including process startup. Its `ended_at_ms - started_at_ms` was 1,356 ms. The child shared the parent's start time. A second reader saw the same pattern after repairing a failed run.
+### Replay timing
 
-The journal timer intentionally restores the logical clock for deterministic replay. The recorder uses that start time, while the database uses wall time for the end. This makes the pair misleading for measuring the child run. Preserve the logical clock and distinguish it from execution time in inspection output. Until then, time the command separately.
+**Fixed in Core `4e66a503`.** Pause a prompt, wait 1.25 seconds, then run `continue` and compare the child timestamps in `runs --json`. Before the fix the command took 55 ms and the journal reported 1,314 ms. Afterward the command took 58 ms including startup and the journal reported 12 ms. Replay still inherits the logical clock. Old rows fall back to the original start. Resuming an unfinished row keeps its start, so the elapsed wall time of that row includes downtime.
 
-### URL serialization rejects a host accepted by the parser
+### MCP journal paths
 
-**Reproduced offline.** With `uses: [urls]`, call `local p = urls.parse("https://%5Btest.example/")`, then `urls.serialize(p)`. The unedited parts should produce an equivalent URI. Instead the serializer raises `invalid IP literal host`. The parser decodes the registered name to `[test.example`. The serializer treats every host starting with `[` as an IP literal. See `parse.rs` and `serialize.rs` under `runvil-plugin-urls/crates/plugin-urls/src`. Keep the input string when an exact round trip matters. Round 5 documented the limitation.
+**Fixed in Agent `ae1e1a9`.** Both a `dump_store` call and a daemon with `RUNVIL_JOURNAL` used to return run ID 1 without its database path. Both now return the actual path, and a replay without an explicit override opens the same database and returns ID 2. The dump default follows the workdir, prompt parent or daemon run directory. Explicit paths take priority over the environment. Review caught a conversion of `:memory:` into a file path. The temporary journal now stays in memory.
 
-### Stepping over a store write prints "stepped effect effect"
+### Failed runs without an ID
 
-**Confirmed display bug.** Pause after Prepare in the round 9 example with `store.write("msg", var.msg)` as the next effect. Run `runvil step 1 --effect --offline`, substituting the parent ID. The journal records a `Vfs` answer. The CLI prints `stepped effect effect` instead of identifying the filesystem operation. In `runvil-core/crates/runvil-journal/src/debug.rs`, `effect_answer_label` checks for `VfsReceipt` and falls back to `effect`. The cutoff was correct. Inspect the child's effects to identify the operation.
+**Fixed in Agent `52b5ed6`.** An offline Lua error with `--journal trial.db` used to print only a traceback and suggest rerunning with a trace. Text diagnostics now lead with the saved ID and path, even when MCP truncates a long error. CLI JSON includes `facts.run_id` and `facts.journal`. Two sequential failures reported IDs 1 and 2. Neither an unrecorded run nor a temporary in-memory failure advertises a saved recording.
+
+### Structured MCP errors
+
+**Fixed in Agent `2cd7f89`.** Interrupted and failed jobs lost their structured details when converted into tool errors. The two newer protocol versions now return structured results with the text. Both older versions keep text-only responses. The integration tests check a failed run after replay and verify that fake Gateway and RunPod credential values in a section heading and a filename never appear in the response. Review caught both redaction gaps before push.
+
+### Integrated checks before round 19
+
+The regular locked release uses Core `4e66a503`, Standard `4756a94`, URLs `4691b8f` and Web `2c86d43`. The file, list, URL, timing and MCP probes passed on this release. The baseline is saved as `pre19.exe` in the scratch workspace. The full manual fell from 22,694 to 22,640 tokens. The CLI is 4,144 and the Engine is 8,416. The entry card and index grew from 950 to 954, four over the soft limit.
+
+## Open bugs
+
+All issues reproduced through round 18 have fixes. Add new findings here as they arise.
 
 ## Round 1 - Finding help and debugging a prompt
 
