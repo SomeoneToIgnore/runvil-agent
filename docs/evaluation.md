@@ -160,3 +160,18 @@ Core `27134b7e` adds the topic and a regression test. All 3,862 selected core te
 Both groups proposed working commands. The first group inferred input reuse. The second found it documented, along with the need to repeat a disk mount. The new example closely fits the tasks. Full help output for recovery, branching and editing changed from 31,652 / 9,144 / 32,876 tokens to 7,777 / 9,245 / 8,847. Both baseline manual lookups used filters, so the difference in output overstates the likely savings in context.
 
 A local prompt paused after Prepare at record 7. Stepping from that parent twice produced sibling runs at 16 and 11. Continuing from the first sibling without a mount reported a successful write. `inspect --vfs --dump-store ./snap` recovered the three bytes under `snap/vfs/`. Repeating `--workdir .` wrote to disk. In a separate edit test, `step --until-before Format` reused seven records, showed the changed draft at record 16, and published all four bytes from the child.
+
+## Round 10 - External content and Web tools
+
+| Measure | Before | After |
+|---|---:|---:|
+| Readers searching the full manual | 3/3 | 1/3 |
+| Web reference tokens | 2,122 | 1,730 |
+| Engine tokens | 8,242 | 8,306 |
+| Complete manual tokens | 23,063 | 22,735 |
+
+Both groups handled the scenarios. The original helper text claimed injection prevention. A reader correctly challenged that claim. The revised text explains how the wrapper marks up a copy and why the model's answer still needs review. Both Web topics now state that results arrive without this wrapper. The new examples closely match the tasks. The final general tool reference also mentions the HTTP exception identified during the second reading.
+
+For nine cases, the three usable inputs each made one scripted model request with wrapped text. The original HTML survived unchanged. Empty and malformed search responses, an invalid URL, truncated and empty pages, and a simulated HTTP error made no model requests. Search used a local Gateway. Successful fetch headers and HTTP errors were fixtures substituted at the tool boundary. No public pages were fetched.
+
+Core `6ed5cd` passed 3,862 selected tests and Web Plugin `2c86d43` passed 186, including its own fetch tests.
