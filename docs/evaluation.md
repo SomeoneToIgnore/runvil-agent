@@ -2,7 +2,7 @@
 
 ## How to resume the evaluations
 
-**Round 19 complete. Start with round 20.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
+**Round 20 complete. Start with round 21.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
 
 ### Start from the tested build
 
@@ -42,20 +42,22 @@ if ($LASTEXITCODE) { throw "Candidate tests failed" }
 Copy-Item -LiteralPath (Join-Path $work target/release/runvil.exe) -Destination $exe -Force
 ```
 
-## Current results through round 19
+## Current results through round 20
 
-The integrated release renders a 22,640-token manual, 1,713 tokens below the starting release. The new `practices` topic takes 877 tokens on its own. The entry card plus index is at its soft limit. Keep the existing topic boundaries unless a new reading trial identifies a specific gap.
+The integrated release renders a 22,732-token manual, 1,621 tokens below the starting release. The new `practices` topic takes 877 tokens on its own. The entry card plus index is at its soft limit. Keep the existing topic boundaries unless a new reading trial identifies a specific gap.
 
 | Scope | Original | Current | Soft limit |
 |---|---:|---:|---:|
-| Full manual | 24,353 | 22,640 | 27,000 |
+| Full manual | 24,353 | 22,732 | 30,000 |
 | Engine | 7,703 | 8,416 | 8,500 |
-| CLI | 3,858 | 4,144 | 4,250 |
+| CLI | 3,858 | 4,236 | 4,250 |
 | Entry card and index | 847 | 950 | 950 |
 | Standard tools | 4,856 | 4,008 | |
 | URLs | 3,962 | 2,035 | |
 | Web | 2,122 | 1,732 | |
 | Lexical | 1,669 | 1,239 | |
+
+The full manual has a soft ceiling of 30,000 tokens. Keep a useful example or explanation when it makes the page easier for a person to read. Check long paragraphs, dense lists and unexplained terms alongside the token counts.
 
 Counts use o200k_base on the rendered CLI output with the built-in Packs. The readings below are small independent trials. Tasks, lookup choices and examples vary by round. The manual size is directly comparable across rounds. The task totals are only comparable within each matched trial.
 
@@ -145,7 +147,7 @@ The regular locked release uses Core `4e66a503`, Standard `4756a94`, URLs `4691b
 
 ## Open bugs
 
-All issues reproduced through round 18 have fixes. Add new findings here as they arise.
+All issues reproduced through round 20 have fixes. Add new findings here as they arise.
 
 ## Round 1 - Finding help and debugging a prompt
 
@@ -176,7 +178,7 @@ Counts use o200k_base on full CLI responses reconstructed from reported commands
 
 The final card uses one two-section example for authoring and replay. Three additional agents solved variations on jump paths, Lua locals in prose, and inspecting a paused run. The last change applied the pause cutoff to the card itself. The final example ran end to end and replayed seven records.
 
-| Scope | Original | Final | Soft limit |
+| Scope | Original | Final | Round 1 soft limit |
 |---|---:|---:|---:|
 | Full manual | 24,353 | 24,513 | 27,000 |
 | Engine | 7,703 | 7,800 | 8,500 |
@@ -448,3 +450,24 @@ The entry card now shows `--store` on inspection and asks readers to repeat the 
 Both debugging readers inspected the draft and replayed ten records to return `Ada!`. The first consulted inspect and replay flag help and `engine/store` and read the saved draft. The second used only the card and reused `var.msg`. Both file readers correctly predicted and verified a size message for one huge line and an error for a whole file over 16 MiB. The second also looked up the language and two sets of CLI flags. The file topic did not change. One trial per version gives no reliable estimate of savings.
 
 A holdout used a journal path with spaces, inspected the draft at pause 10 and replayed to return `Hi May` in 1,389 help tokens. The reader inferred flag placement and located `run.paused_at_seq` from JSON. The card does not name the field. The card's own example passed with cutoff 7 and an edited greeting. A fresh MCP bridge served help, checked a prompt and returned `Hello, world!` before shutdown.
+
+## Round 20 - Find the pause cutoff in JSON
+
+**Fixed help bug.** Neither the CLI reference nor `inspect --help` gave the full path to the pause cutoff. A regression test failed before the change. It now checks the actual JSON field from a paused pipeline and the references in the entry card, CLI topic and flag help.
+
+| Measure | Before | After |
+|---|---:|---:|
+| Predicted `run.paused_at_seq` before inspection | 0/1 | 1/1 |
+| Inspected the draft and replayed the right prefix | 1/1 | 1/1 |
+| Help tokens for the paired task | 5,892 | 2,523 |
+| Entry card and index | 950 | 950 |
+| CLI | 4,144 | 4,236 |
+| Full manual | 22,640 | 22,732 |
+
+The first reader guessed a top-level field. The second found the nested field from the entry card. Both verified that cutoff 10 includes records 0 through 9 and replayed the ten records from a journal with a space in its name. They chose different follow-up pages. The single pair does not establish a general cost reduction.
+
+A failure variant returned `OK Sam` after replay. That reader correctly inferred that a failed run has a null cutoff but had to guess what omitting `--at` does. The final CLI page now explains how to inspect the final draft after a failure. The table uses task costs from the paired trial and manual sizes from the final build. The card example passed end to end with cutoff 7.
+
+A fourth independent reader used the revised page to pause, identify the subsequent failed run and export the saved draft. The reader wanted to see how to find the cutoff before using it. The final example now inspects JSON first and explains the difference between printing and exporting a draft. An offline run verified cutoff 16, the stored file and the final output.
+
+The full manual's soft ceiling is now 30,000 tokens. Individual limits are unchanged. Include human readability in the review even when every command succeeds.

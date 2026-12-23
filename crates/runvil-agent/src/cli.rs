@@ -646,7 +646,7 @@ pub(crate) struct InspectArgs {
         value_name = "RUN_ID",
         allow_negative_numbers = true,
         value_parser = parse_run_id,
-        help = "Recorded run id from `runvil runs`"
+        help = "Run ID from the recording message or `runvil runs`"
     )]
     pub(crate) run_id: RunId,
     #[arg(
@@ -694,7 +694,7 @@ pub(crate) struct InspectArgs {
     #[arg(
         long,
         value_name = "SEQ",
-        help = "Inspect events and files before SEQ. Use paused_at_seq for the state at a breakpoint"
+        help = "Show events and files before SEQ. For a pause, use run.paused_at_seq from inspect --json. Omit --at for the final state"
     )]
     pub(crate) at: Option<usize>,
     #[arg(

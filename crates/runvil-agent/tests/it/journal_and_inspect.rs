@@ -160,9 +160,27 @@ fn seed_pipeline_journal(dir: &Path, journal: &Path, prompt: &Path, server: &Moc
     let info =
         serde_json::from_str::<Value>(&String::from_utf8(inspected.stdout).unwrap()).unwrap();
     assert_eq!(info["run"]["status"], json!("paused"));
+    assert_cutoff_help(&info);
     assert_eq!(info["stores"]["0"]["stage1.md"]["text"], json!("llm-1:p1"));
     assert!(!info["events"].as_array().unwrap().is_empty());
     assert!(!info["effects"].as_array().unwrap().is_empty());
+}
+
+fn assert_cutoff_help(info: &Value) {
+    let field = "run.paused_at_seq";
+    assert!(info["run"]["paused_at_seq"].is_u64());
+    for args in [
+        &["--help-model"][..],
+        &["doc", "cli"],
+        &["inspect", "--help"],
+    ] {
+        let help = bin().args(args).output().unwrap();
+        assert!(help.status.success());
+        assert!(
+            String::from_utf8(help.stdout).unwrap().contains(field),
+            "{args:?} should identify {field} in inspection JSON"
+        );
+    }
 }
 
 fn verify_prefix_replay(dir: &Path, journal: &Path, prompt: &Path, server: &MockGateway) {

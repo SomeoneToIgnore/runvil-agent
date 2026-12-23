@@ -24,14 +24,14 @@ return prose
 ```
 ````
 
-Check and run it offline.
+Check and run offline.
 
 ```sh
 runvil hello.md --input Ada --check --error-format json
 runvil hello.md --input Ada --offline
 ```
 
-This prints `Hello, Ada!`. Each section gets fresh Lua locals. `var` carries the name into `Greet`, where `prose` reads the Markdown above the Lua block.
+This prints `Hello, Ada!`. Lua locals reset each section. `var` carries the name into `Greet`, where `prose` reads the preceding Markdown.
 
 For JSON objects, use `--input` or `--input-file data.json`.
 
@@ -43,13 +43,13 @@ For JSON objects, use `--input` or `--input-file data.json`.
 
 ## Debug a recorded run
 
-`--journal runs.db` records failures too. Repeat the path on every command. Use the reported ID and cutoff. `--at 7` shows records 0 through 6.
+If `run.paused_at_seq` is 7 in the inspection JSON, use `--at 7` to see records 0 through 6.
 
 ```sh
-runvil hello.md --input Ada --offline --stop-after Prepare
-runvil inspect 1 --at 7 --store --events --effects --json
-# Edit Greet. Replay reuses Prepare and the original input.
-runvil replay 1 --offline --until-before Greet
+runvil hello.md --input Ada --offline --journal runs.db --stop-after Prepare
+runvil inspect 1 --journal runs.db --at 7 --store --events --effects --json
+# Edit Greet. Replay reuses Prepare and its input.
+runvil replay 1 --journal runs.db --offline --until-before Greet
 ```
 
 ---

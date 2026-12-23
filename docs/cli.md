@@ -28,22 +28,29 @@ runvil doc [TOPIC...] [PLUGIN_OPTIONS]
 
 ## Debug a prompt in stages
 
-Suppose `report.md` has three sections. Prepare reads the input, Format saves a draft in `store`, and Publish uses `std/write`. Use a scratch directory. Substitute the reported run IDs and pause records below.
+Suppose `report.md` has three sections. Prepare reads the input, Format saves a draft in `store`, and Publish uses `std/write`. Use a scratch directory and substitute your run IDs. In this example, the first inspection shows `run.paused_at_seq` is 16.
 
 ```sh
 runvil report.md --input hi --check --error-format json
 runvil report.md --input hi --offline --workdir . --stop-after Prepare
 runvil step 1 --offline --workdir .
+runvil inspect 2 --json
 runvil inspect 2 --at 16 --store --events --effects
 runvil continue 2 --offline --workdir .
 ```
 
 - **Follow the run ID.** Each `step`, `continue` or `replay` creates a new run. The default cutoff is the parent's pause or, without a pause, its end. Two calls to `step 1` start at the same point. Use `step 2 --effect` to advance one effect from run 2.
-- **Inspect the pause.** A journal can include later events. Use `paused_at_seq` from `inspect 2 --json` as the exclusive cutoff. Here `--at 16` shows records 0 through 15.
+- **Inspect the pause.** A journal can include later events. Pass `run.paused_at_seq` to `--at`. Here `--at 16` shows records 0 through 15. Use `--store` to print the draft or `--dump-store ./snap` to save it.
 - **Keep the environment.** The prompt path and input default to the parent's. Repeat any custom `--journal` path on every command. Repeat `--workdir` for disk access. Without it, a successful write can exist only in memory. Recover the files with `runvil inspect 3 --vfs --dump-store ./snap` under `snap/vfs/`.
 - **Keep model settings available.** Switching a Gateway run to `--offline` can fail catalog lookup even when every inference is recorded.
 
-A recorded failure reports its run ID and journal path. Inspect that run with `--events --effects --store` before retrying. In JSON diagnostics, look for `facts.run_id` and `facts.journal`. Use `runvil runs` with the same journal to find earlier runs.
+A recorded failure reports its run ID and journal path. In JSON diagnostics, look for `facts.run_id` and `facts.journal`. Use `runvil runs` with the same journal to find earlier runs.
+
+For a failed run, `run.paused_at_seq` is null. Omit `--at` to see the final state. For example, if run 3 failed in Publish, inspect the stored text and the events leading up to the error before retrying.
+
+```sh
+runvil inspect 3 --events --effects --store
+```
 
 If the draft needs changes, edit Format before continuing. In place of `continue 2`, reuse Prepare and run from Format onward. Substitute `step` for `replay` to pause after the edited section.
 
