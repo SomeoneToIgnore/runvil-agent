@@ -1,0 +1,45 @@
+# Runvil help evaluation
+
+## Round 1 — Finding help and debugging a prompt
+
+Twelve independent CLI tasks used the original release, then twelve fresh agents repeated them with the first revision. Each agent had access to built-in help and its task. The baseline solved 11 tasks and the revision solved 12. The missed prediction concerned an absolute path passed to `call`.
+
+### Help output per task
+
+Counts use o200k_base on full CLI responses reconstructed from reported commands, including repeated lookups and errors. Filtering and truncation can reduce what reaches the model. One baseline agent filtered the full Engine reference for path rules. Task costs exclude prompts, responses, diagnostics from prompt execution, and reasoning. One attempt per task and version makes these exploratory measurements.
+
+| Task | Baseline | First revision |
+|---|---:|---:|
+| Trace prose and child sections | 7368 | 3182 |
+| Predict an absolute call | 10617 | 2142 |
+| Interpret a plain model reply | 3405 | 3323 |
+| Follow sibling fall-through | 2914 | 3077 |
+| Normalize text across sections | 4592 | 3953 |
+| Validate arguments and defaults | 3347 | 3469 |
+| Fan out over names | 6333 | 3657 |
+| Call a linked prompt twice | 4174 | 3815 |
+| Read and store a file | 9133 | 5295 |
+| Repair lost section state | 3436 | 2331 |
+| Edit and replay a pipeline | 4681 | 3576 |
+| Repair a prose substitution | 2815 | 2445 |
+| Median tokens | 4,383 | 3,396 |
+| Total help requests | 52 | 48 |
+
+### Editorial follow-up
+
+The final card uses one two-section example for authoring and replay. Three additional agents solved variations on jump paths, Lua locals in prose, and inspecting a paused run. The last change applied the pause cutoff to the card itself. The final example ran end to end and replayed seven records.
+
+| Scope | Original | Final | Soft limit |
+|---|---:|---:|---:|
+| Full manual | 24,353 | 24,513 | 27,000 |
+| Engine | 7,703 | 7,800 | 8,500 |
+| CLI | 3,858 | 3,921 | 4,250 |
+| Entry card and index | 847 | 940 | 950 |
+
+### Candidates for a future best practices guide
+
+- Choose locals for calculation within a block, `var` for values carried through a section chain, and `store` for in-memory files.
+- Pick `call` for another section and `execute` for a linked prompt. Show how state crosses each boundary.
+- Inspect a paused run at its reported cutoff, then replay the edited section. Verify the replayed record count.
+
+The evaluation build used a scratch copy of runvil-agent pointing to the local runvil-core. The release manifest pins dependencies to Git revisions, so a regular build picks up upstream documentation when those pins advance.

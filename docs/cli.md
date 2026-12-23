@@ -23,7 +23,8 @@ runvil doc [TOPIC...] [PLUGIN_OPTIONS]
 
 - `run` is optional; bare `runvil <PROMPT_FILE> [OPTIONS]` is identical to `runvil run <PROMPT_FILE> [OPTIONS]`.
 - `--help-model` prints the compact model entry card combined with the Host's live help scope index.
-- `doc [TOPIC...]` renders Markdown documentation directly from `runvil::Host::help`: omit topics for `index`, pass `all` for the full manual, `cli` for this CLI reference, `engine` (`engine/language`, `engine/models`, `engine/tools`, etc.) for prompt language and Lua globals, or any Pack/tool scope (`urls`, `lexical`, `web`, `std/read`).
+- `runvil doc` lists the topics available with the installed Packs. Use `all` for the manual, `cli` for this reference, or `engine` for the language and all Lua globals.
+- Request related topics together. For example, `runvil doc engine/language engine/tasks` covers prompt syntax and `tasks.fanout`. Use a Pack ID (`std`), a qualified name (`runvil/std`), or a single tool (`std/read`) for Pack documentation.
 
 ## Recommended Prompt-Authoring & Debug Loop
 
@@ -37,10 +38,10 @@ Always test mid-pipeline edits via `replay` on the real prompt file rather than 
    ```text
    runvil <PROMPT_FILE> --journal .runvil/journal.db --stop-after Step3 --dump-store ./snap
    ```
-3. **Audit timeline, token usage, events, effects, and store files:**
+3. **Inspect the recorded run.** A paused run can include events beyond the breakpoint. To see the state at the pause, use the reported `paused_at_seq` as the exclusive cutoff. For example, if run 1 paused at 15, `--at 15` shows records 0 through 14.
    ```text
    runvil inspect 1 --journal .runvil/journal.db --usage --json
-   runvil inspect 1 --journal .runvil/journal.db --effects --events --json
+   runvil inspect 1 --journal .runvil/journal.db --at 15 --effects --events --json
    ```
 4. **Edit the target section and prefix-replay earlier stages from SQLite:**
    ```text

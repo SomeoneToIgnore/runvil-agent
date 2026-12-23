@@ -479,7 +479,7 @@ pub(crate) struct AuthLoginArgs {
 pub(crate) struct DocArgs {
     #[arg(
         value_name = "TOPIC",
-        help = "Help scopes (`index`, `all`, `cli`, `engine`, `<pack>`, `<vendor>/<pack>`, or `<pack>/<tool>`); omit for index"
+        help = "Request one or more scopes together. Use `engine/language` for syntax, `engine/<global>` for Lua APIs, and `<pack>/<tool>` for tools. Omit topics for the index."
     )]
     pub(crate) topics: Vec<String>,
     #[arg(
@@ -694,7 +694,7 @@ pub(crate) struct InspectArgs {
     #[arg(
         long,
         value_name = "SEQ",
-        help = "Truncate inspection and store/VFS materialization to records 0..SEQ"
+        help = "Inspect events and files before SEQ. Use paused_at_seq for the state at a breakpoint"
     )]
     pub(crate) at: Option<usize>,
     #[arg(
@@ -914,7 +914,8 @@ fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
 #[derive(Parser)]
 #[command(
     name = "runvil",
-    about = "Standalone CLI Host and MCP daemon for running, checking, recording, replaying, and debugging Runvil .md prompts (use `--help-model` for a model entry card)",
+    about = "Run and debug Runvil .md prompts from the CLI or MCP. Use `--help-model` for a working example and topic index.",
+    override_usage = "runvil <PROMPT_FILE> [OPTIONS]\n       runvil <COMMAND>",
     disable_version_flag = true
 )]
 struct RawCli {
@@ -939,7 +940,7 @@ enum RawCommand {
     )]
     Inspect(Box<InspectArgs>),
     #[command(
-        about = "Print Markdown CLI, language, Pack, and tool documentation (`index`, `all`, `cli`, `engine`, `<pack>`, `<pack>/<tool>`)"
+        about = "Print the help index or a topic such as `cli`, `engine/language`, `engine/models`, `std`, or `std/read`"
     )]
     Doc(Box<DocArgs>),
     #[command(

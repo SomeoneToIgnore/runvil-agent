@@ -1,13 +1,56 @@
 # Operating `runvil` (Model Entry Card)
 
-Core commands:
-- Static check (offline, instant): `runvil <PROMPT_FILE> --check --error-format json`
-- Manage API keys, endpoints, and roles: `runvil login` (or `runvil models`, `runvil models role`, `runvil auth status`)
-- Start MCP daemon / bridge / OS service: `runvil service install` (HTTP at `http://127.0.0.1:8190/mcp`), `runvil serve`, or `runvil mcp` (`stdio` bridge)
-- Run with journal + breakpoint: `runvil <PROMPT_FILE> --journal .runvil/journal.db --stop-after <Section> --dump-store ./snap`
-- Inspect recorded run: `runvil inspect <RUN_ID> --effects --events --json`
-- Replay earlier stages from SQLite: `runvil replay <RUN_ID> --until-before <Section>`
-- Read CLI, language, Pack, and tool docs: `runvil doc <scope> [scope ...]` (for example `runvil doc cli`, `runvil doc all`, `runvil doc engine/language engine/models urls`, or `runvil doc std/read`)
+Save this prompt as `hello.md`.
+
+````markdown
+---
+name: hello
+description: Greet the caller
+runvil: 0
+---
+
+## Prepare
+
+```lua
+var.name = args.text or "world"
+```
+
+## Greet
+
+Hello, {{ var.name }}!
+
+```lua
+return prose
+```
+````
+
+Check and run it offline.
+
+```sh
+runvil hello.md --input Ada --check --error-format json
+runvil hello.md --input Ada --offline
+```
+
+This prints `Hello, Ada!`. Each section gets fresh Lua locals. `var` carries the name into `Greet`, where `prose` reads the Markdown above the Lua block.
+
+For JSON objects, use `--input` or `--input-file data.json`.
+
+## Find the right reference
+
+- Start with `runvil doc engine/language`. Combine topics with `runvil doc engine/models engine/messages`.
+- Look up Lua globals by name (`tasks.fanout` → `engine/tasks`) and tools by Pack (`std/read`).
+- See `runvil doc cli` for credentials, roles, MCP setup, and debugging. Use `runvil <command> --help` for flags.
+
+## Debug a recorded run
+
+Use the reported run ID and pause record. Here `--at 7` shows records 0 through 6.
+
+```sh
+runvil hello.md --input Ada --offline --stop-after Prepare
+runvil inspect 1 --at 7 --events --effects --json
+# Edit the greeting in hello.md, then reuse Prepare.
+runvil replay 1 --offline --until-before Greet
+```
 
 ---
 
