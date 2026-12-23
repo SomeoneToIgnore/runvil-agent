@@ -50,6 +50,38 @@ fn recorded_lua_failure_reports_its_own_id_and_journal() {
 }
 
 #[test]
+fn fence_fix_readable_without_markdown() {
+    let temp = TempDir::new().unwrap();
+    let prompt = temp.path().join("broken.md");
+    fs::write(
+        &prompt,
+        "---\nname: broken\ndescription: Repair\nrunvil: 0\n---\n\n## Test\n\n````Lua\nreturn 'fixed'\n````\n",
+    )
+    .unwrap();
+    let check = |extra: &[&str]| {
+        let output = bin()
+            .current_dir(temp.path())
+            .args(["broken.md", "--check"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let text = check(&[]);
+    let diag: Value = serde_json::from_str(&check(&["--error-format", "json"])).unwrap();
+    assert_eq!(diag["code"], "prompt.fence_invalid");
+    let fix = diag["fix"].as_str().unwrap();
+    assert!(text.contains(fix), "{text}");
+    assert!(!fix.contains("````"), "{fix}");
+    assert!(
+        fix.contains("three backticks") && fix.contains("lua"),
+        "{fix}"
+    );
+    assert!(fix.contains("runvil broken.md --check"), "{fix}");
+}
+
+#[test]
 fn check_broken_lua_prompt_reports_location_fix_and_json_format() {
     let temp = TempDir::new().unwrap();
     let dir = temp.path();

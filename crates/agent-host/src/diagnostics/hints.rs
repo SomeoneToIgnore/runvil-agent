@@ -423,7 +423,7 @@ fn build_fix_hint(error: &Error, offline: bool, prompt_cmd: &str, missing_includ
             "Fix the markdown heading hierarchy so every section has a non-empty name unique among its siblings, no heading is shallower than the first heading, and child headings step down by one level at a time, then re-run `runvil {prompt_cmd} --check`."
         ),
         ErrorCode::FenceInvalid => format!(
-            "Open every Lua code block with an exact ```` ```lua ```` fence and close it with an exact ```` ``` ```` fence, then re-run `runvil {prompt_cmd} --check`."
+            "Open each Lua block with three backticks immediately followed by lowercase lua. Close it with three backticks. Use no indentation or other text on either line. Re-run `runvil {prompt_cmd} --check`."
         ),
         ErrorCode::UnsupportedVersion => {
             String::from("Set `runvil: 0` in the prompt front matter to match this Engine build.")

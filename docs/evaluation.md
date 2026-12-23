@@ -2,7 +2,7 @@
 
 ## How to resume the evaluations
 
-**Round 21 complete. Start with round 22.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
+**Round 22 complete. Start with round 23.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
 
 ### Start from the tested build
 
@@ -28,6 +28,8 @@ Before editing, save the baseline in `$work` under a unique name. Keep `round18.
 5. **Compare and report.** Score correctness, failed attempts, lookups and uncertainty first. Count complete help responses with Python `tiktoken.get_encoding("o200k_base")`, including repeated requests and errors. Flag filtered output. Check `doc all`, `doc engine`, `doc cli` and `--help-model` against the table below. Record regressions and small sample sizes.
 6. **Close the round.** Report suspected bugs to the user as they surface. Add reproductions, expected and actual behavior, status and workarounds under Open bugs. Run the required checks in every changed repo. Commit all changes locally, update the results table and append a numbered before/after entry here. Commit the report and check all worktrees. Send a short progress summary. Continue while evidence supports another improvement, unless the user pauses.
 
+**When a bug surfaces**, report it and record a reproduction. Give each Rust fix to a fresh subagent. Have it write a failing test first when possible, fix the repository source, run the required checks and commit. Give the commit to a separate fresh reviewer. Apply any corrections and the report in one amend after rerunning checks. Push the reviewed change before moving on to the next bug. Check PR 25 for new replies between rounds.
+
 ### Rebuild the integrated candidate
 
 For edits in sibling repositories, run these commands from the same PowerShell session after syncing the scratch workspace.
@@ -42,7 +44,7 @@ if ($LASTEXITCODE) { throw "Candidate tests failed" }
 Copy-Item -LiteralPath (Join-Path $work target/release/runvil.exe) -Destination $exe -Force
 ```
 
-## Current results through round 21
+## Current results through round 22
 
 The integrated release renders a 22,839-token manual, 1,514 tokens below the starting release. The new `practices` topic takes 877 tokens on its own. The Engine exceeds its soft limit by 23 tokens after clarifying fence validation and return values. Keep the existing topic boundaries unless a new reading trial identifies a specific gap.
 
@@ -147,7 +149,9 @@ The regular locked release uses Core `4e66a503`, Standard `4756a94`, URLs `4691b
 
 ## Open bugs
 
-**Fence repair hint.** Run `runvil bad.md --check` on a prompt with an opening fence labeled `Lua`. Two readers saw extra groups of four backticks in the plain-text fix. The hint should describe only the three backticks the parser expects. Use exactly three followed by lowercase `lua` to open and exactly three to close, with no indentation or trailing text.
+**Missing version hint.** Omit `runvil: 0` from an otherwise valid prompt and run it offline. The prose names the missing key, but the fix suggests editing headings. Add `runvil: 0` to the named prompt instead.
+
+**Version validation.** With either a missing version or `runvil: 1` in the root or a linked file, `--check` succeeds and `--offline` fails with exit 2. The preflight should flag all four cases before execution. Until fixed, check the frontmatter of each file manually.
 
 ## Round 1 - Finding help and debugging a prompt
 
@@ -491,3 +495,11 @@ Each reader consulted `doc engine/language`, `doc engine/prose` and `run --help`
 Review clarified relative heading depth and caught a second documentation error. The old page said a bare `return` or `return nil` gave no text. Offline runs printed `done` on the main run and returned nil to callers of `call` and `execute`. An empty string stayed empty in all three cases. A fourth reader predicted all six results for the main run and `call` and verified each on the first attempt. The release check for the missing guidance failed before the edits. Core already tests the parser and return values.
 
 Task counts use the paired trial before review. Page sizes use the final locked release. The Engine is 23 tokens above its soft limit. Keep the extra guidance on validation and return values. The entry card's token count changed only because the generated index rounds the page sizes. The extra explanation helped in this trial, though four model readers cannot establish human readability.
+
+## Round 22 - Read the fence repair in the terminal
+
+**Fixed in Agent.** The plain-text and JSON fix for `prompt.fence_invalid` used Markdown escapes. A fresh implementer reproduced the failing regression test and changed the Rust hint to spell out both lines. The fix now uses two backticks around the rerun command, down from 24 across the line.
+
+One reader per version repaired a four-backtick block labeled `Lua` on the first try. Both verified `--check` and the offline result `fixed`. The first reader relied on the separate prose explanation. The second found the fix line itself clear. The regression test verifies that the same advice reaches both output formats. Manual size stayed at 22,839 tokens. All 105 workspace tests passed.
+
+The same diagnostic audit found the two version issues listed under Open bugs.
