@@ -43,7 +43,7 @@ For JSON objects, use `--input` or `--input-file data.json`.
 
 ## Debug a recorded run
 
-Use the reported run ID and pause record. Here `--at 7` shows records 0 through 6.
+Use the reported run ID and pause record. Here `--at 7` shows records 0 through 6. Replay reuses the input and creates a new run.
 
 ```sh
 runvil hello.md --input Ada --offline --stop-after Prepare

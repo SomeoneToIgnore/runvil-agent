@@ -1012,7 +1012,7 @@ struct RawReplayArgs {
         value_name = "RUN_ID",
         allow_negative_numbers = true,
         value_parser = parse_run_id,
-        help = "Recorded parent run id from `runvil runs`"
+        help = "Create a new run from this parent's pause or end. Prompt path and input default to the parent's"
     )]
     run_id: RunId,
     #[command(flatten)]
@@ -1123,7 +1123,7 @@ struct RawCommonRunArgs {
         long,
         value_name = "DIR",
         value_parser = parse_non_empty_path,
-        help = "Expose DIR as the run filesystem root (default: memory VFS)"
+        help = "Mount DIR at / for tool calls. Repeat on each run, including replay, step and continue (default: memory VFS)"
     )]
     workdir: Option<PathBuf>,
     #[arg(

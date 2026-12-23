@@ -26,33 +26,28 @@ runvil doc [TOPIC...] [PLUGIN_OPTIONS]
 - `runvil doc` lists the topics available with the installed Packs. Use `all` for the manual, `cli` for this reference, or `engine` for the language and all Lua globals.
 - Request related topics together. For example, `runvil doc engine/language engine/tasks` covers prompt syntax and `tasks.fanout`. Use a Pack ID (`std`), a qualified name (`runvil/std`), or a single tool (`std/read`) for Pack documentation.
 
-## Recommended Prompt-Authoring & Debug Loop
+## Debug a prompt in stages
 
-Record the pipeline once. After an edit, replay up to the first changed section to reuse earlier results. Keep the same model configuration available. Switching a Gateway run to `--offline` can fail model lookup even when all inference calls are in the recorded prefix.
+Suppose `report.md` has three sections. Prepare reads the input, Format saves a draft in `store`, and Publish uses `std/write`. Use a scratch directory. Substitute the reported run IDs and pause records below.
 
-1. **Static check first (offline, instant, zero LLM calls):**
-   ```text
-   runvil <PROMPT_FILE> --check --error-format json
-   ```
-2. **Run to a breakpoint and dump intermediate `store` + VFS files:**
-   ```text
-   runvil <PROMPT_FILE> --journal .runvil/journal.db --stop-after Step3 --dump-store ./snap
-   ```
-3. **Inspect the recorded run.** A paused run can include events beyond the breakpoint. To see the state at the pause, use the reported `paused_at_seq` as the exclusive cutoff. For example, if run 1 paused at 15, `--at 15` shows records 0 through 14.
-   ```text
-   runvil inspect 1 --journal .runvil/journal.db --usage --json
-   runvil inspect 1 --journal .runvil/journal.db --at 15 --effects --events --json
-   ```
-4. **Edit the target section and prefix-replay earlier stages from SQLite:**
-   ```text
-   runvil replay 1 --journal .runvil/journal.db --until-after Step2 --dump-store ./snap
-   ```
-5. **Step one section or effect at a time, or continue to completion:**
-   ```text
-   runvil step 1 --journal .runvil/journal.db
-   runvil step 1 --effect --journal .runvil/journal.db
-   runvil continue 2 --journal .runvil/journal.db
-   ```
+```sh
+runvil report.md --input hi --check --error-format json
+runvil report.md --input hi --offline --workdir . --stop-after Prepare
+runvil step 1 --offline --workdir .
+runvil inspect 2 --at 16 --store --events --effects
+runvil continue 2 --offline --workdir .
+```
+
+- **Follow the run ID.** Each `step`, `continue` or `replay` creates a new run. The default cutoff is the parent's pause or, without a pause, its end. Two calls to `step 1` start at the same point. Use `step 2 --effect` to advance one effect from run 2.
+- **Inspect the pause.** A journal can include later events. Use `paused_at_seq` from `inspect 2 --json` as the exclusive cutoff. Here `--at 16` shows records 0 through 15.
+- **Keep the environment.** The prompt path and input default to the parent's. Repeat any custom `--journal` path on every command. Repeat `--workdir` for disk access. Without it, a successful write can exist only in memory. Recover the files with `runvil inspect 3 --vfs --dump-store ./snap` under `snap/vfs/`.
+- **Keep model settings available.** Switching a Gateway run to `--offline` can fail catalog lookup even when every inference is recorded.
+
+If the draft needs changes, edit Format before continuing. In place of `continue 2`, reuse Prepare and run from Format onward. Substitute `step` for `replay` to pause after the edited section.
+
+```sh
+runvil replay 2 --until-before Format --offline --workdir .
+```
 
 ## Prompt, Input, Output, and Execution Flags (`run`, `replay`, `step`, `continue`)
 

@@ -146,3 +146,17 @@ All three new readers found `doc practices`. One consulted more command referenc
 One reader suggested switching to `--offline` for replay. With a scripted Gateway this failed before the first record because the model was absent from the offline catalog. Keeping the original configuration replayed all 31 records and applied a new separator with zero additional inference calls. The rendered example made two calls for two inputs and none for an empty list. Separate disk checks confirmed that stopping before Publish or after Prepare left the file unwritten.
 
 Core `27134b7e` adds the topic and a regression test. All 3,862 selected core tests passed. MCP returned one copy when asked twice for the topic. The CLI reference also explains the catalog requirement.
+
+## Round 9 - Stepping and disk output
+
+| Measure | Before | After |
+|---|---:|---:|
+| Readers certain about inherited input | 0/3 | 3/3 |
+| Readers searching the full manual | 2/3 | 0/3 |
+| CLI reference tokens | 3,947 | 3,974 |
+| Entry card and index | 929 | 940 |
+| Complete manual | 23,036 | 23,063 |
+
+Both groups proposed working commands. The first group inferred input reuse. The second found it documented, along with the need to repeat a disk mount. The new example closely fits the tasks. Full help output for recovery, branching and editing changed from 31,652 / 9,144 / 32,876 tokens to 7,777 / 9,245 / 8,847. Both baseline manual lookups used filters, so the difference in output overstates the likely savings in context.
+
+A local prompt paused after Prepare at record 7. Stepping from that parent twice produced sibling runs at 16 and 11. Continuing from the first sibling without a mount reported a successful write. `inspect --vfs --dump-store ./snap` recovered the three bytes under `snap/vfs/`. Repeating `--workdir .` wrote to disk. In a separate edit test, `step --until-before Format` reused seven records, showed the changed draft at record 16, and published all four bytes from the child.
