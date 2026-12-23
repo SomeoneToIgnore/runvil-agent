@@ -316,3 +316,16 @@ The open bugs section records the URL list failures and the journal issues. Roun
 Both baseline readers suspected two consecutive user records might merge in the Lua list. Both new readers identified the right positions. A scripted Gateway saw one combined user message. Lua retained both originals, and replacing just the second record after the loop preserved the assistant answer. The rendered example also worked. Core `a388c83f` passed 3,862 selected tests.
 
 An independent editorial reader favored retaining the current topic sizes. The CLI reference now labels the JSON client examples by their configuration format. The integrated build and workspace tests passed.
+
+## Round 17 - Copying declarations out of help
+
+| Measure | Before | After |
+|---|---:|---:|
+| Copyable declarations passing static checks | 0/7 | 6/6 |
+| Documentation-only entries advertising a declaration | 1 | 0 |
+| Complete manual tokens | 22,732 | 22,743 |
+| Entry card and index | 943 | 948 |
+
+**Fixed help bug.** Every scalar `uses` example generated in the Pack headings failed validation. Adding brackets by hand worked for all except the CLI, which the Agent registers only for documentation. Core `0ffe61ae` emits YAML lists, qualifying names outside the default vendor. The Agent marks its CLI entry as documentation only and adapts scalar headings from pinned Harness versions. This compatibility code depends on the generated heading format. Both builds passed the declaration sweep. All 48 tested scope names resolved in the integrated build, including aliases. A fresh reader correctly omitted the CLI and Engine from a combined prompt declaration.
+
+All 3,862 selected core tests passed. The integrated Agent release and workspace tests passed. The separate Agent build against the pinned dependencies resolved 47 scope names. It lacks the new practices topic until the Core pin advances.

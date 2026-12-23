@@ -350,7 +350,7 @@ pub fn render_help(plugins: &PluginOptions, topics: &[String]) -> Result<String,
     }
     let host = builder.build();
     let scopes: Vec<HelpScope<'_>> = topics.iter().map(|t| HelpScope::from(t.as_str())).collect();
-    host.help(&scopes).map_err(|error| {
+    let markdown = host.help(&scopes).map_err(|error| {
         let error = if error.code == ErrorCode::InvalidValue {
             with_fact(error, ErrorFact::Reason, "help_scope")
         } else {
@@ -366,7 +366,38 @@ pub fn render_help(plugins: &PluginOptions, topics: &[String]) -> Result<String,
             String::new(),
             true,
         )
-    })
+    })?;
+    Ok(markdown.split_inclusive('\n').map(pack_heading).collect())
+}
+
+/// The CLI Pack exists only while rendering help. Older Harness versions
+/// also print scalar declarations, but prompt frontmatter requires a list.
+fn pack_heading(line: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+
+    let Some((prefix, rest)) = line.split_once(" `") else {
+        return Cow::Borrowed(line);
+    };
+    if !matches!(prefix, "-" | "#" | "###") {
+        return Cow::Borrowed(line);
+    }
+    let Some((fqn, declaration)) = rest.split_once("` (`uses: ") else {
+        return Cow::Borrowed(line);
+    };
+    let Some((value, tail)) = declaration.split_once('`') else {
+        return Cow::Borrowed(line);
+    };
+    if fqn == CLI_DOC_PACK.fqn {
+        return Cow::Owned(format!("{prefix} `{fqn}` (documentation only{tail}"));
+    }
+    let Some((vendor, id)) = fqn.split_once('/') else {
+        return Cow::Borrowed(line);
+    };
+    if value != id {
+        return Cow::Borrowed(line);
+    }
+    let name = if vendor == "runvil" { id } else { fqn };
+    Cow::Owned(format!("{prefix} `{fqn}` (`uses: [{name}]`{tail}"))
 }
 
 /// Executes, checks, or replays a Runvil prompt according to `request`.

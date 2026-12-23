@@ -434,10 +434,10 @@ fn help_model_and_doc_subcommand_render_index_full_and_subsets() {
     assert!(model_out.contains("`runvil/engine` (request `engine`"));
     assert!(model_out.contains("`engine/language`"));
     assert!(model_out.contains("`engine/tools`"));
-    assert!(model_out.contains("`runvil/std` (`uses: std`"));
-    assert!(model_out.contains("`runvil/urls` (`uses: urls`"));
-    assert!(model_out.contains("`runvil/lexical` (`uses: lexical`"));
-    assert!(model_out.contains("`runvil/web` (`uses: web`"));
+    assert!(model_out.contains("`runvil/cli` (documentation only"));
+    for id in ["std", "urls", "lexical", "web"] {
+        assert!(model_out.contains(&format!("`runvil/{id}` (`uses: [{id}]`")));
+    }
 
     let index = bin()
         .args(["doc", "--no-user-plugins", "--no-system-plugins"])
@@ -467,7 +467,7 @@ fn help_model_and_doc_subcommand_render_index_full_and_subsets() {
     assert!(subset_out.contains("# `engine/tools`"));
     assert!(subset_out.contains("tools.offer"));
     assert!(subset_out.contains("# `engine/var`"));
-    assert!(subset_out.contains("# `runvil/urls` (`uses: urls`)"));
+    assert!(subset_out.contains("# `runvil/urls` (`uses: [urls]`)"));
     assert!(subset_out.contains("urls.parse"));
     assert!(subset_out.contains("# `std/read` (wire name: `Read`)"));
     assert!(subset_out.contains("\"required\""));
@@ -498,6 +498,7 @@ fn help_model_and_doc_subcommand_render_index_full_and_subsets() {
     assert!(full_out.contains("lexical.bm25"));
     assert!(full_out.contains("`web/fetch`"));
     assert!(full_out.contains("`web/search`"));
+    assert!(full_out.contains("### `runvil/cli` (documentation only)"));
 
     for unknown in ["no-such-scope", "engine/no-such-global"] {
         let bad = bin()
