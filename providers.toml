@@ -1,4 +1,4 @@
-# COMPILE-TIME PROVIDER CATALOG — NO LIVE CONFIGURATION DATA
+# COMPILE-TIME PROVIDER CATALOG - NO LIVE CONFIGURATION DATA
 # URLs below are built-in defaults. Environment variable names and key prefixes
 # describe how Runvil finds or identifies credentials. To determine which
 # providers or endpoints are active, inspect the running instance.

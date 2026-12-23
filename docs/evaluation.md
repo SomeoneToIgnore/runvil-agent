@@ -1,6 +1,6 @@
 # Runvil help evaluation
 
-## Round 1 — Finding help and debugging a prompt
+## Round 1 - Finding help and debugging a prompt
 
 Twelve independent CLI tasks used the original release, then twelve fresh agents repeated them with the first revision. Each agent had access to built-in help and its task. The baseline solved 11 tasks and the revision solved 12. The missed prediction concerned an absolute path passed to `call`.
 
@@ -44,7 +44,7 @@ The final card uses one two-section example for authoring and replay. Three addi
 
 The evaluation build used a scratch copy of runvil-agent pointing to the local runvil-core. The release manifest pins dependencies to Git revisions, so a regular build picks up upstream documentation when those pins advance.
 
-## Round 2 — Filesystem tools
+## Round 2 - Filesystem tools
 
 Round 1 landed in runvil-agent `e43283b` and runvil-core `c9341b0e`. Round 2 revised the seven authoring notes in runvil-plugin-std `60a2483`. The renderer already supplies tool descriptions, flags and schemas. The notes now show runnable Lua, explain return values, and cover details the generated material leaves open.
 
@@ -60,7 +60,7 @@ Six fresh agents paged through a file, counted matching Markdown lines, or repla
 
 All seven examples extracted from the rendered manual ran against temporary files. The std workspace tests, lint, formatting, documentation and release build passed. The measurements use the local Plugin and core sources. Each task had one agent per revision.
 
-## Round 3 — Model replies and stop tools
+## Round 3 - Model replies and stop tools
 
 The old reference described plain-text exit and stop-tool acceptance separately. An agent inferred that an ordinary reply could bypass a required stop call and proposed a fallback after the loop. In a scripted loopback run, the rejected call sent `retry` as a tool message. The model's plain reply then triggered a reminder. Only the third response, a valid call, completed the prompt.
 
@@ -75,7 +75,7 @@ Two groups of three fresh agents tested the stop sequence, changing tool offers 
 
 Core commit `4396836b` passed the workspace checks, including 3,860 selected tests. A practice worth carrying forward is to choose the exit condition before writing a tool loop. Use an offered stop tool when the caller requires a validated result.
 
-## Round 4 — Waiting for workers
+## Round 4 - Waiting for workers
 
 | Measure | Before | After |
 |---|---:|---:|
@@ -88,3 +88,16 @@ Core commit `4396836b` passed the workspace checks, including 3,860 selected tes
 The first timed-join author tried 25 for a short wait, hit the CLI deadline, searched the full manual, then timed three runs to determine the unit. The next author read the fractional-seconds rule and succeeded with 0.05 on the first attempt. Both groups also collected two workers in input order and exchanged an intermediate reply with a worker before joining its final result.
 
 The revised topic distinguishes a timed-out wait from a canceled task and shows an entire exchange. Its example printed `HELLO` three times in three offline runs. Core commit `60904ac1` passed the workspace checks, including 3,860 selected tests.
+
+## Round 5 - URL reference
+
+| Measure | Before | After |
+|---|---:|---:|
+| Tasks completed | 3/3 | 3/3 |
+| URL reference tokens | 3,962 | 1,925 |
+| Complete manual tokens | 23,965 | 21,929 |
+| Readers trying `std/urls` first | 2/3 | 2/3 |
+
+The guide now opens with a function table and a link-resolution example. It keeps the component rules together and distinguishes parsing errors from invalid serialization tables. All three rendered Lua examples passed offline, including first-seen deduplication with the original spelling preserved. An escaped opening bracket in a registered name can turn into an invalid IP literal on serialization. The first author encountered that error during testing and the next handled it from the reference.
+
+The URL Plugin passed formatting, lint, tests, documentation and release compilation. Its commits are `be3b6de` and `5e45b55`. Counts include the final ASCII punctuation pass. Two readers per group still guessed the wrong scope. The error listed all available scopes twice.
