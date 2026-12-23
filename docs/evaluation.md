@@ -2,7 +2,7 @@
 
 ## How to resume the evaluations
 
-**Round 22 complete. Start with round 23.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
+**Round 23 complete. Start with round 24.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
 
 ### Start from the tested build
 
@@ -44,7 +44,7 @@ if ($LASTEXITCODE) { throw "Candidate tests failed" }
 Copy-Item -LiteralPath (Join-Path $work target/release/runvil.exe) -Destination $exe -Force
 ```
 
-## Current results through round 22
+## Current results through round 23
 
 The integrated release renders a 22,839-token manual, 1,514 tokens below the starting release. The new `practices` topic takes 877 tokens on its own. The Engine exceeds its soft limit by 23 tokens after clarifying fence validation and return values. Keep the existing topic boundaries unless a new reading trial identifies a specific gap.
 
@@ -148,8 +148,6 @@ The same change repaired four URL failures. `urls.dedup` accepts both stored lis
 The regular locked release uses Core `4e66a503`, Standard `4756a94`, URLs `4691b8f` and Web `2c86d43`. The file, list, URL, timing and MCP probes passed on this release. The baseline is saved as `pre19.exe` in the scratch workspace. The full manual fell from 22,694 to 22,640 tokens. The CLI is 4,144 and the Engine is 8,416. The entry card and index grew from 950 to 954, four over the soft limit.
 
 ## Open bugs
-
-**Missing version hint.** Omit `runvil: 0` from an otherwise valid prompt and run it offline. The prose names the missing key, but the fix suggests editing headings. Add `runvil: 0` to the named prompt instead.
 
 **Version validation.** With either a missing version or `runvil: 1` in the root or a linked file, `--check` succeeds and `--offline` fails with exit 2. The preflight should flag all four cases before execution. Until fixed, check the frontmatter of each file manually.
 
@@ -503,3 +501,11 @@ Task counts use the paired trial before review. Page sizes use the final locked 
 One reader per version repaired a four-backtick block labeled `Lua` on the first try. Both verified `--check` and the offline result `fixed`. The first reader relied on the separate prose explanation. The second found the fix line itself clear. The regression test verifies that the same advice reaches both output formats. Manual size stayed at 22,839 tokens. All 105 workspace tests passed.
 
 The same diagnostic audit found the two version issues listed under Open bugs.
+
+## Round 23 - Identify the prompt missing its version
+
+**Fixed in Agent.** On a missing version, the Rust repair hint now names the prompt and asks for `runvil: 0` in its frontmatter. It used to suggest changing Markdown headings. The regression failed before the fix and passed for a root prompt, the same prompt as a linked file and a genuine duplicate heading. All 106 workspace tests passed.
+
+One fresh reader per build received a file called `note.md` that declared `name: footer`. Both added the missing line on their first try and got `complete`. The first reader had to disregard the fix. The second found the fix consistent with the prose. The missing key has no source span, so the location field is null. The prose names the file. A fresh MCP session returned the same correction. Manual size stayed at 22,839 tokens.
+
+The MCP check still accepted this invalid prompt. CLI checks also accepted missing and unsupported versions in indirectly linked prompts. The next round covers the root and both levels of links.

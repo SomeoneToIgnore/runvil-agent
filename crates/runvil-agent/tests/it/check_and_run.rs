@@ -82,6 +82,61 @@ fn fence_fix_readable_without_markdown() {
 }
 
 #[test]
+fn offline_structure_fix_distinguishes_missing_versions_from_bad_headings() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("main.md"),
+        "---\nname: main\ndescription: Main\nrunvil: 0\nprompts: [note.md]\n---\n\n## Run\n\n```lua\nreturn execute('note.md', {})\n```\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("note.md"),
+        "---\nname: footer\ndescription: Footer\n---\n\n## Run\n\n```lua\nreturn 'done'\n```\n",
+    )
+    .unwrap();
+    let diagnostic = |file: &str| {
+        let run = |extra: &[&str]| {
+            let output = bin()
+                .current_dir(dir)
+                .args([file, "--offline", "--no-keyring"])
+                .args(extra)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2));
+            String::from_utf8(output.stderr).unwrap()
+        };
+        let diag: Value = serde_json::from_str(&run(&["--error-format", "json"])).unwrap();
+        assert_eq!(diag["code"], "prompt.structure_invalid");
+        let text = run(&[]);
+        assert!(text.contains(diag["fix"].as_str().unwrap()), "{text}");
+        diag
+    };
+    for file in ["note.md", "main.md"] {
+        let diag = diagnostic(file);
+        assert_eq!(diag["facts"]["name"], "footer");
+        assert!(diag["prose"].as_str().unwrap().contains("note.md"));
+        let fix = diag["fix"].as_str().unwrap();
+        assert!(fix.contains("runvil: 0") && fix.contains("footer"), "{fix}");
+        assert!(
+            !fix.contains("heading") && !fix.contains("main.md"),
+            "{fix}"
+        );
+    }
+    fs::write(
+        dir.join("note.md"),
+        "---\nname: footer\ndescription: Footer\nrunvil: 0\n---\n\n## Run\n\n## Run\n",
+    )
+    .unwrap();
+    let diag = diagnostic("note.md");
+    let fix = diag["fix"].as_str().unwrap();
+    assert!(
+        fix.contains("heading") && !fix.contains("runvil: 0"),
+        "{fix}"
+    );
+}
+
+#[test]
 fn check_broken_lua_prompt_reports_location_fix_and_json_format() {
     let temp = TempDir::new().unwrap();
     let dir = temp.path();

@@ -404,6 +404,14 @@ fn base_code(error: &Error, stage: Stage, offline: bool, missing_include: bool) 
 }
 
 fn build_fix_hint(error: &Error, offline: bool, prompt_cmd: &str, missing_include: bool) -> String {
+    // The Engine's missing-version error names the prompt but has no source
+    // span. Heading errors point at the offending heading.
+    if error.code == ErrorCode::StructureInvalid
+        && error.at.is_none()
+        && let Some(name) = error.facts.get(&ErrorFact::Name).and_then(Value::as_str)
+    {
+        return format!("Add `runvil: 0` to the YAML front matter of the prompt named {name:?}.");
+    }
     if missing_include {
         let missing = error
             .facts
