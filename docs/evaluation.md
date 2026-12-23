@@ -304,3 +304,15 @@ Three new readers then predicted selection boundaries, explained passing URL lis
 | Complete manual tokens | 22,450 | 22,696 |
 
 The open bugs section records the URL list failures and the journal issues. Round 11's recording advice overlooked the dump and environment cases. Both now have accurate guidance. The daemon still omits the path for those implicit recordings. Four rendered URL examples passed, including empty-list checks for the two deduplication examples. Core `2cd6a01e` passed 3,862 selected tests, URL Plugin `cbfbda` passed its checks and the integrated Agent release built and passed the workspace tests.
+
+## Round 16 - Local conversation history
+
+| Measure | Before | After |
+|---|---:|---:|
+| Readers predicting separate local user records first | 0/2 | 2/2 |
+| Messages topic tokens | 417 | 447 |
+| Complete manual tokens | 22,696 | 22,732 |
+
+Both baseline readers suspected two consecutive user records might merge in the Lua list. Both new readers identified the right positions. A scripted Gateway saw one combined user message. Lua retained both originals, and replacing just the second record after the loop preserved the assistant answer. The rendered example also worked. Core `a388c83f` passed 3,862 selected tests.
+
+An independent editorial reader favored retaining the current topic sizes. The CLI reference now labels the JSON client examples by their configuration format. The integrated build and workspace tests passed.

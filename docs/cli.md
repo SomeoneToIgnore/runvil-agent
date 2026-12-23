@@ -152,7 +152,7 @@ Runvil exposes a single-process localhost Streamable HTTP MCP daemon (`http://12
 | `service install [--port <PORT>] [--search-rps <RPS>] [--no-keyring] [--json]` | Register `runvil serve` as an OS user logon service (Windows Task Scheduler `RunvilAgentServe`, macOS LaunchAgent, or Linux `systemd --user`), start it, and print a `.cursor/mcp.json` snippet. |
 | `service status \| start \| stop \| uninstall [--json]` | Inspect service registration + live health, start/stop the background daemon, or remove the OS logon service. |
 
-MCP client configuration (`.cursor/mcp.json`, Claude Code, or Codex CLI):
+For Cursor's `.cursor/mcp.json` and other clients that accept `mcpServers` JSON, choose one configuration.
 
 - **Always-on OS service (HTTP URL, 1 process total):**
   ```json
