@@ -1,5 +1,44 @@
 # Runvil help evaluation
 
+## How to resume the evaluations
+
+**Paused after round 18. Start with round 19 when asked to resume.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
+
+### Start from the tested build
+
+Run these PowerShell commands from `runvil-agent`. The local executable includes the changes in the neighboring Core, Standard, URL and Web repositories. The regular Cargo workspace still uses pinned Git dependencies.
+
+```powershell
+$work = (Resolve-Path prompts/_work/help-candidate).Path
+$exe = Join-Path $work runvil.exe
+& $exe --help-model
+& $exe doc practices
+```
+
+Before editing, save the baseline as `round18.exe` beside `runvil.exe`. On later rounds use the number of the last completed round. Keep scratch prompts and journals in separate directories under `prompts/_work`. The scratch workspace is ignored by Git. If missing, copy the Agent workspace there without `target` or `prompts/_work`, redirect its Core and Plugin dependencies to the sibling checkouts using local Cargo paths, and generate its lockfile. Leave the tracked dependency pins alone.
+
+### Run one round
+
+1. **Pick a question.** Choose a concrete reading, authoring or debugging task. Write down its expected result and a variant that the example will not answer directly. Verify the expected behavior against the executable. The 16 MiB read issue below is a useful regression case if the implementation changes.
+2. **Collect a baseline.** Give each task to a fresh subagent with no inherited history. Supply only the task, absolute executable path and its own scratch directory. Allow built-in help and offline runs. Exclude source files, this report and other readers' answers. Ask for exact help commands, first attempt, errors, guesses and result. For MCP discovery, use the candidate daemon's own instructions and schemas.
+3. **Edit the source of the rendered help.** Read each affected repository's `AGENTS.md`. Check the Rust renderer and implementation. Edit the tracked docs, tool description or generated hint responsible for the problem. Use ASCII in Markdown and source edits. Preserve examples, qualifications and error behavior.
+4. **Rebuild and repeat.** Sync changed Agent files into the scratch workspace, keeping its local manifest and lockfile. Core and Plugin changes are picked up through path dependencies. Rebuild using the commands below. Give the same tasks to new readers, then try the variant. Run the rendered examples. Use a local scripted Gateway for model calls. Stop any test daemon you started.
+5. **Compare and report.** Score correctness, failed attempts, lookups and uncertainty first. Count complete help responses with Python `tiktoken.get_encoding("o200k_base")`, including repeated requests and errors. Flag filtered output. Check `doc all`, `doc engine`, `doc cli` and `--help-model` against the table below. Record regressions and small sample sizes.
+6. **Close the round.** Report suspected bugs to the user as they surface. Add reproductions, expected and actual behavior, status and workarounds under Open bugs. Run the required checks in every changed repo. Commit all changes locally, update the results table and append a numbered before/after entry here. Commit the report and check all worktrees. Send a short progress summary. Continue while evidence supports another improvement, unless the user pauses.
+
+### Rebuild the integrated candidate
+
+Run from the same PowerShell session. The scratch build cache was cleaned after round 18, so the first rebuild can take several minutes.
+
+```powershell
+$manifest = Join-Path $work Cargo.toml
+cargo build --manifest-path $manifest --locked --offline --release -p runvil-agent
+if ($LASTEXITCODE) { throw "Candidate build failed" }
+cargo test --manifest-path $manifest --locked --offline --workspace --all-targets --all-features
+if ($LASTEXITCODE) { throw "Candidate tests failed" }
+Copy-Item -LiteralPath (Join-Path $work target/release/runvil.exe) -Destination $exe -Force
+```
+
 ## Current results through round 18
 
 The integrated release renders a 22,694-token manual, 1,659 tokens below the starting release. The new `practices` topic takes 877 tokens on its own. The entry card plus index is at its soft limit. Keep the existing topic boundaries unless a new reading trial identifies a specific gap.
