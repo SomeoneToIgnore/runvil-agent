@@ -23,6 +23,22 @@ For future rounds, record suspected tool defects below with the observed result,
 
 ## Open bugs
 
+### A one-line text read fails when the file exceeds 16 MiB
+
+**Confirmed design limitation in `std/read`.** A short selection should be readable within a bounded memory budget even if the entire file would be too large to return. This matters for inspecting the header of a large data file or the tail of a log. Lowering `limit` cannot recover the request.
+
+For a file of N bytes, write the ASCII bytes `hello\nsmall\n`, then N - 17 copies of `x`, then `\nlast`. With `uses: [std]` and the file mounted at `/sample.txt`, call `tools.call("std/read", {path="/sample.txt", offset=1, limit=1})`. Repeat for offsets 2 and -1.
+
+| File bytes | First line | Second line | Last line |
+|---:|---|---|---|
+| 16,777,215 | hello | small | last |
+| 16,777,216 | hello | small | last |
+| 16,777,217 | Error | Error | Error |
+
+The table omits the usual line-count markers. The errors were catchable with `pcall`. In `runvil-plugin-std/crates/plugin-std/src/read.rs`, `read_file` requests up to 16 MiB plus one byte and rejects oversized files before `render_text` selects lines. An existing test covers rejection of an oversized whole file. The distinct 100,000-character selection cap was never reached.
+
+For a future fix, keep resource limits and evaluate explicit text ranges with bounded reads. Exact omitted-line counts and negative offsets may require scanning the file. Preserve the existing whole-file and PDF limits. No runtime behavior changed in this evaluation.
+
 ### MCP can omit the path of a recording it created
 
 **Confirmed. The false warning was corrected in round 15.** Call `runvil_run` with an offline prompt and `dump_store`, omitting `journal` and breakpoints. Repeat without a dump using a daemon started with `RUNVIL_JOURNAL`. Both returned run ID 1 in fresh directories, wrote a database and initially said replay was unavailable. The corrected message explains what a null run ID means. The result still omits the path in both cases. Set `journal` explicitly to get a path back.
