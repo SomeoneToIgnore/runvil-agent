@@ -365,7 +365,7 @@ html, body {
 }
 
 .provider-row {
-  padding: 16px 18px;
+  padding: 0;
   border-bottom: 1px solid var(--cursor-stroke-quaternary);
   transition: background-color var(--duration-normal) ease;
 }
@@ -375,18 +375,122 @@ html, body {
   box-shadow: inset 2px 0 0 0 var(--cursor-accent);
 }
 
-.row-top {
+.row-summary {
+  display: grid;
+  grid-template-columns: 14px minmax(140px, 185px) minmax(0, 1fr) 108px 104px 86px;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 16px;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color var(--duration-fast) ease;
+}
+.row-summary:hover { background: rgba(255, 255, 255, 0.025); }
+.provider-row.is-open .row-summary { background: rgba(255, 255, 255, 0.035); }
+.row-summary .chip { width: 100%; justify-content: center; }
+.slot-hidden { visibility: hidden; pointer-events: none; }
+.row-toggle {
+  text-align: right;
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-secondary);
+  white-space: nowrap;
+}
+.row-summary:hover .row-toggle { color: var(--cursor-text-primary); }
+
+.row-drawer {
+  padding: 12px 16px 14px 40px;
+  background: color-mix(in srgb, var(--cursor-bg-input-field) 55%, var(--cursor-editor));
+  border-top: 1px solid var(--cursor-stroke-tertiary);
+}
+.drawer-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: 12px;
+  margin-bottom: 12px;
+}
+@media (max-width: 720px) {
+  .row-summary { grid-template-columns: 14px 1fr auto auto; }
+  .row-summary .prov-env, .row-summary .chip-mono { display: none; }
+  .drawer-grid { grid-template-columns: 1fr; }
+}
+.drawer-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.drawer-label {
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-secondary);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-3);
-  flex-wrap: wrap;
+  gap: 8px;
 }
-.row-identity {
+.drawer-label code {
+  font-family: var(--code-font);
+  font-size: 11px;
+  color: var(--cursor-text-tertiary);
+}
+.key-input-wrap {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: var(--space-2-5);
-  min-width: 200px;
+  width: 100%;
+}
+.key-input-wrap .key-input {
+  width: 100%;
+  min-width: 0;
+  padding-right: 54px;
+}
+.key-eye {
+  position: absolute;
+  right: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--cursor-text-tertiary);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.key-eye:hover {
+  color: var(--cursor-text-primary);
+  background: var(--cursor-bg-quinary);
+}
+.drawer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.drawer-footer-left, .drawer-footer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.drawer-link {
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-secondary);
+  text-decoration: none;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+}
+.drawer-link:hover {
+  color: var(--cursor-text-primary);
+  background: var(--cursor-bg-quinary);
+}
+.button-save-idle {
+  background: var(--cursor-bg-quinary);
+  border-color: var(--cursor-stroke-secondary);
+  color: var(--cursor-text-tertiary);
+}
+.button-save-idle:hover:not(:disabled) {
+  background: var(--cursor-bg-quinary);
+  color: var(--cursor-text-secondary);
 }
 
 /* Status LEDs from @workshop/look/status-bar.css */
@@ -866,7 +970,7 @@ html, body {
     probes: {},
     drafts: {},
     urlDrafts: {},
-    editingUrl: {},
+    expandedId: initialFocus || null,
     revealed: {},
     busy: {}
   };
@@ -1011,115 +1115,88 @@ html, body {
   }
 
   function renderProviderRow(p) {
+    const isOpen = state.expandedId === p.id;
     const row = document.createElement('div');
-    row.className = 'provider-row' + (initialFocus === p.id ? ' focused-highlight' : '');
+    row.className = 'provider-row'
+      + (isOpen ? ' is-open' : '')
+      + (initialFocus === p.id ? ' focused-highlight' : '');
     row.id = `row-${p.id}`;
 
     const badge = sourceBadge(p);
     const busy = Boolean(state.busy[p.id]);
 
-    const top = document.createElement('div');
-    top.className = 'row-top';
+    const summary = document.createElement('div');
+    summary.className = 'row-summary';
+    summary.setAttribute('role', 'button');
+    summary.setAttribute('tabindex', '0');
+    summary.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    const toggleRow = () => {
+      state.expandedId = state.expandedId === p.id ? null : p.id;
+      render();
+    };
+    summary.addEventListener('click', toggleRow);
+    summary.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggleRow();
+      }
+    });
 
-    const ident = document.createElement('div');
-    ident.className = 'row-identity';
     const led = document.createElement('span');
     led.className = badge.led;
+
     const title = document.createElement('span');
     title.className = 'prov-title';
     title.textContent = p.display_name;
+
     const envCode = document.createElement('span');
     envCode.className = 'prov-env';
+    envCode.style.justifySelf = 'start';
     envCode.textContent = p.key_env;
-    ident.append(led, title, envCode);
 
-    const right = document.createElement('div');
-    right.className = 'row-badges';
-
-    if (p.hint) {
-      const hintChip = document.createElement('span');
-      hintChip.className = 'chip chip-mono';
-      hintChip.textContent = p.hint;
-      right.appendChild(hintChip);
-    }
+    const hintChip = document.createElement('span');
+    hintChip.className = 'chip chip-mono' + (p.hint ? '' : ' slot-hidden');
+    hintChip.textContent = p.hint || '-';
 
     const srcChip = document.createElement('span');
     srcChip.className = badge.cls;
     srcChip.textContent = badge.label;
-    right.appendChild(srcChip);
 
-    if (p.supports_oauth) {
-      const oauthBtn = document.createElement('button');
-      oauthBtn.type = 'button';
-      oauthBtn.className = 'button button-primary';
-      oauthBtn.disabled = busy;
-      oauthBtn.textContent = 'Connect OpenRouter';
-      oauthBtn.addEventListener('click', () => startOpenRouterOAuth());
-      right.appendChild(oauthBtn);
-    }
+    const toggleLbl = document.createElement('span');
+    toggleLbl.className = 'row-toggle';
+    toggleLbl.textContent = isOpen ? 'Close \u25B4' : 'Configure \u25BE';
 
-    const openLink = document.createElement('a');
-    openLink.className = 'button button-outline';
-    openLink.href = p.console_url;
-    openLink.target = '_blank';
-    openLink.rel = 'noopener noreferrer';
-    openLink.innerHTML = p.is_custom ? 'Open &#8599;' : 'Get Key &#8599;';
-    right.appendChild(openLink);
+    summary.append(led, title, envCode, hintChip, srcChip, toggleLbl);
+    row.appendChild(summary);
 
-    top.append(ident, right);
-    row.appendChild(top);
-
-    const alwaysShowUrl = p.category === 'local' || p.id === 'gateway';
-    const showUrlInput = alwaysShowUrl || Boolean(state.editingUrl[p.id]);
-
-    const sub = document.createElement('div');
-    sub.className = 'row-sub';
-    if (p.is_custom) {
-      sub.innerHTML = `<span>Prefix: <code>--model ${escapeHtml(p.id)}/&lt;model&gt;</code></span><span>Override: <code>${escapeHtml(p.url_env)}</code></span>`;
-    } else {
-      sub.innerHTML = `<span>Endpoint: <code>${escapeHtml(p.effective_base_url)}</code></span><span>Override: <code>${escapeHtml(p.url_env)}</code></span>`;
-      if (!alwaysShowUrl) {
-        const editUrlBtn = document.createElement('button');
-        editUrlBtn.type = 'button';
-        editUrlBtn.className = 'button button-ghost';
-        editUrlBtn.style.height = '20px';
-        editUrlBtn.style.paddingInline = '6px';
-        editUrlBtn.textContent = showUrlInput ? 'Hide URL' : 'Edit URL';
-        editUrlBtn.addEventListener('click', () => {
-          state.editingUrl[p.id] = !state.editingUrl[p.id];
-          render();
-        });
-        sub.appendChild(editUrlBtn);
+    const probe = state.probes[p.id];
+    if (!isOpen) {
+      if (probe) {
+        const msg = document.createElement('div');
+        const ok = probe.status === 'valid' || probe.status === 'valid_rate_limited';
+        msg.className = 'probe-msg ' + (ok ? 'probe-msg--ok' : 'probe-msg--err');
+        msg.style.margin = '0 16px 10px 40px';
+        msg.textContent = probe.message;
+        row.appendChild(msg);
       }
-    }
-    row.appendChild(sub);
-
-    if (showUrlInput) {
-      const urlWrap = document.createElement('div');
-      urlWrap.className = 'url-row';
-      const urlLbl = document.createElement('span');
-      urlLbl.className = 'url-label';
-      urlLbl.textContent = 'Base URL';
-      const urlIn = document.createElement('input');
-      urlIn.type = 'text';
-      urlIn.autocomplete = 'off';
-      urlIn.spellcheck = false;
-      urlIn.className = 'url-input';
-      urlIn.placeholder = p.id === 'runpod'
-        ? 'https://api.runpod.ai/v2/<ENDPOINT_ID>/openai/v1'
-        : p.effective_base_url;
-      urlIn.value = state.urlDrafts[p.id] !== undefined ? state.urlDrafts[p.id] : p.effective_base_url;
-      urlIn.disabled = busy;
-      urlIn.addEventListener('input', (e) => {
-        state.urlDrafts[p.id] = e.target.value;
-      });
-      urlWrap.append(urlLbl, urlIn);
-      row.appendChild(urlWrap);
+      return row;
     }
 
-    const controls = document.createElement('div');
-    controls.className = 'row-controls';
+    const drawer = document.createElement('div');
+    drawer.className = 'row-drawer';
 
+    const grid = document.createElement('div');
+    grid.className = 'drawer-grid';
+
+    // Left field: API Key with inline Show/Hide toggle inside the input box.
+    const keyField = document.createElement('div');
+    keyField.className = 'drawer-field';
+    const keyLbl = document.createElement('div');
+    keyLbl.className = 'drawer-label';
+    keyLbl.innerHTML = `<span>API Key</span><code>${escapeHtml(p.key_env)}</code>`;
+
+    const inputWrap = document.createElement('div');
+    inputWrap.className = 'key-input-wrap';
     const input = document.createElement('input');
     input.type = 'text';
     input.autocomplete = 'off';
@@ -1130,39 +1207,70 @@ html, body {
       : `Paste ${p.key_env}${p.key_prefix ? ' (' + p.key_prefix + '...)' : ''}`;
     input.value = state.drafts[p.id] || '';
     input.disabled = busy;
-    input.addEventListener('input', (e) => {
-      state.drafts[p.id] = e.target.value;
-    });
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && (input.value.trim() || state.urlDrafts[p.id] !== undefined)) {
-        saveKey(p.id);
-      }
-    });
 
     const revealBtn = document.createElement('button');
     revealBtn.type = 'button';
-    revealBtn.className = 'button button-ghost';
+    revealBtn.className = 'key-eye';
     revealBtn.textContent = state.revealed[p.id] ? 'Hide' : 'Show';
     revealBtn.addEventListener('click', () => {
       state.revealed[p.id] = !state.revealed[p.id];
       render();
     });
+    inputWrap.append(input, revealBtn);
+    keyField.append(keyLbl, inputWrap);
 
-    const saveBtn = document.createElement('button');
-    saveBtn.type = 'button';
-    saveBtn.className = 'button button-accent';
-    saveBtn.disabled = busy;
-    saveBtn.textContent = busy ? 'Saving...' : 'Save';
-    saveBtn.addEventListener('click', () => saveKey(p.id));
+    // Right field: Base URL override.
+    const urlField = document.createElement('div');
+    urlField.className = 'drawer-field';
+    const urlLbl = document.createElement('div');
+    urlLbl.className = 'drawer-label';
+    urlLbl.innerHTML = p.is_custom
+      ? `<span>Base URL</span><code>--model ${escapeHtml(p.id)}/&lt;model&gt;</code>`
+      : `<span>Base URL</span><code>${escapeHtml(p.url_env)}</code>`;
 
-    const testBtn = document.createElement('button');
-    testBtn.type = 'button';
-    testBtn.className = 'button button-secondary';
-    testBtn.disabled = busy || (!isConfigured(p) && !(state.drafts[p.id] || '').trim());
-    testBtn.textContent = 'Test';
-    testBtn.addEventListener('click', () => testKey(p.id));
+    const urlIn = document.createElement('input');
+    urlIn.type = 'text';
+    urlIn.autocomplete = 'off';
+    urlIn.spellcheck = false;
+    urlIn.className = 'url-input';
+    urlIn.style.width = '100%';
+    urlIn.style.minWidth = '0';
+    urlIn.placeholder = p.id === 'runpod'
+      ? 'https://api.runpod.ai/v2/<ENDPOINT_ID>/openai/v1'
+      : p.effective_base_url;
+    urlIn.value = state.urlDrafts[p.id] !== undefined ? state.urlDrafts[p.id] : p.effective_base_url;
+    urlIn.disabled = busy;
+    urlField.append(urlLbl, urlIn);
 
-    controls.append(input, revealBtn, saveBtn, testBtn);
+    grid.append(keyField, urlField);
+    drawer.appendChild(grid);
+
+    // Footer bar: Get Key + optional OpenRouter OAuth on left; Remove, Test, Save on right.
+    const footer = document.createElement('div');
+    footer.className = 'drawer-footer';
+
+    const leftActions = document.createElement('div');
+    leftActions.className = 'drawer-footer-left';
+    const openLink = document.createElement('a');
+    openLink.className = 'drawer-link';
+    openLink.href = p.console_url;
+    openLink.target = '_blank';
+    openLink.rel = 'noopener noreferrer';
+    openLink.innerHTML = p.is_custom ? 'Open console &#8599;' : 'Get API key &#8599;';
+    leftActions.appendChild(openLink);
+
+    if (p.supports_oauth) {
+      const oauthBtn = document.createElement('button');
+      oauthBtn.type = 'button';
+      oauthBtn.className = 'button button-primary';
+      oauthBtn.disabled = busy;
+      oauthBtn.textContent = 'Connect OpenRouter (OAuth)';
+      oauthBtn.addEventListener('click', () => startOpenRouterOAuth());
+      leftActions.appendChild(oauthBtn);
+    }
+
+    const rightActions = document.createElement('div');
+    rightActions.className = 'drawer-footer-right';
 
     if (p.is_custom || (p.source !== 'unset' && p.source !== 'env')) {
       const rmBtn = document.createElement('button');
@@ -1171,20 +1279,64 @@ html, body {
       rmBtn.disabled = busy;
       rmBtn.textContent = p.is_custom ? 'Delete' : 'Remove';
       rmBtn.addEventListener('click', () => removeKey(p.id, p.display_name));
-      controls.appendChild(rmBtn);
+      rightActions.appendChild(rmBtn);
     }
 
-    row.appendChild(controls);
+    const testBtn = document.createElement('button');
+    testBtn.type = 'button';
+    testBtn.className = 'button button-secondary';
+    testBtn.textContent = 'Test';
+    testBtn.addEventListener('click', () => testKey(p.id));
 
-    const probe = state.probes[p.id];
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.textContent = busy ? 'Saving...' : 'Save';
+    saveBtn.addEventListener('click', () => saveKey(p.id));
+
+    const syncButtons = () => {
+      const keyDirty = Boolean((state.drafts[p.id] || '').trim());
+      const urlDirty = state.urlDrafts[p.id] !== undefined
+        && state.urlDrafts[p.id].trim() !== p.effective_base_url;
+      const dirty = keyDirty || urlDirty;
+      saveBtn.disabled = busy || !dirty;
+      saveBtn.className = 'button ' + (dirty ? 'button-primary' : 'button-save-idle');
+      testBtn.disabled = busy || (!isConfigured(p) && !keyDirty);
+    };
+    syncButtons();
+
+    input.addEventListener('input', (e) => {
+      state.drafts[p.id] = e.target.value;
+      syncButtons();
+    });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !saveBtn.disabled) {
+        saveKey(p.id);
+      }
+    });
+    urlIn.addEventListener('input', (e) => {
+      state.urlDrafts[p.id] = e.target.value;
+      syncButtons();
+    });
+    urlIn.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !saveBtn.disabled) {
+        saveKey(p.id);
+      }
+    });
+
+    rightActions.append(testBtn, saveBtn);
+    footer.append(leftActions, rightActions);
+    drawer.appendChild(footer);
+
     if (probe) {
       const msg = document.createElement('div');
       const ok = probe.status === 'valid' || probe.status === 'valid_rate_limited';
       msg.className = 'probe-msg ' + (ok ? 'probe-msg--ok' : 'probe-msg--err');
+      msg.style.marginLeft = '0';
       msg.textContent = probe.message;
-      row.appendChild(msg);
+      drawer.appendChild(msg);
     }
 
+    row.appendChild(drawer);
     return row;
   }
 
