@@ -114,3 +114,17 @@ The first three agents saw a revised index and actionable error messages. Two st
 | Entry card and index tokens | 938 | 915 |
 
 Core commit `556430cf` suggests a matching Pack or global on an unknown topic. Tests cover `other/demo`, `models`, and `tasks/fanout`. Text and JSON errors kept exit code 2 and the requested name. The revised index required updating a Plugin integration test that asserted its old wording. The full rerun passed 3,861 selected tests. MCP also returned a combined request for Engine and URL documentation.
+
+## Round 7 - Input declarations
+
+| Measure | Before | After |
+|---|---:|---:|
+| Schema questions resolved correctly from help | 1/6 | 6/6 |
+| Readers resorting to the entire manual | 2/3 | 0/3 |
+| Argument reference tokens | 191 | 345 |
+| Engine tokens | 8,088 | 8,242 |
+| Complete manual tokens | 21,929 | 22,132 |
+
+Two readers per group predicted how the Engine handles extra fields, plain CLI text, number and integer enums, item defaults, and required properties with defaults. We counted an unresolved answer as unanswered. Direct CLI checks confirmed all six cases. A third reader in each group wrote a working list prompt. The new example closely matched that assignment, so its success only demonstrates that the example works.
+
+A missing or null field gets its default before the required check. Undeclared fields fail unless the object allows them. The URL example now supplies its own list declaration. Both rendered examples ran with the same JSON input. Core `367980ce` and URL Plugin `039b014` passed their workspace checks.
