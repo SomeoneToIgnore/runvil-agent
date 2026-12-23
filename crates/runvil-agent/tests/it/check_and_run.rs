@@ -13,6 +13,57 @@ use tempfile::TempDir;
 use crate::common::bin;
 
 #[test]
+fn substitution_fixes_distinguish_null_values_from_missing_keys() {
+    let temp = TempDir::new().unwrap();
+    let diagnostic = |placeholder: &str, input: &str| {
+        fs::write(
+            temp.path().join("read.md"),
+            format!(
+                "---\nname: read\ndescription: Read a field\nrunvil: 0\nargs:\n  type: object\n  additionalProperties: true\n---\n\n## Read\n\n{placeholder}\n\n```lua\nreturn prose\n```\n"
+            ),
+        )
+        .unwrap();
+        fs::write(temp.path().join("data.json"), input).unwrap();
+        let output = bin()
+            .current_dir(temp.path())
+            .env_remove("RUNVIL_JOURNAL")
+            .args([
+                "read.md",
+                "--offline",
+                "--no-keyring",
+                "--input-file",
+                "data.json",
+            ])
+            .args(["--error-format", "json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let diag: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(diag["code"], "substitution");
+        diag
+    };
+    let null = diagnostic("{{ args.k }}", r#"{"k":null}"#);
+    let missing = diagnostic("{{ args.k }}", "{}");
+    assert_eq!(null["facts"]["reason"], "null_value");
+    assert_eq!(missing["facts"]["reason"], "missing_key");
+    let null_fix = null["fix"].as_str().unwrap();
+    let missing_fix = missing["fix"].as_str().unwrap();
+    assert!(
+        null_fix.contains("non-null") && null_fix.contains("var"),
+        "{null_fix}"
+    );
+    assert!(
+        missing_fix.contains("path") && missing_fix.contains("field"),
+        "{missing_fix}"
+    );
+    for fix in [null_fix, missing_fix] {
+        assert!(!fix.contains("syntax"), "{fix}");
+    }
+    let bad_path = diagnostic("{{ var }}", "{}");
+    assert!(bad_path["fix"].as_str().unwrap().contains("syntax"));
+}
+
+#[test]
 fn recorded_lua_failure_reports_its_own_id_and_journal() {
     let temp = TempDir::new().unwrap();
     fs::write(temp.path().join("bad.md"),

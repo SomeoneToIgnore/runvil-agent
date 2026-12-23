@@ -2,7 +2,7 @@
 
 ## How to resume the evaluations
 
-**Round 25 complete. Start with round 26.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
+**Round 26 complete. Start with round 27.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
 
 ### Start from the tested build
 
@@ -44,14 +44,14 @@ if ($LASTEXITCODE) { throw "Candidate tests failed" }
 Copy-Item -LiteralPath (Join-Path $work target/release/runvil.exe) -Destination $exe -Force
 ```
 
-## Current results through round 25
+## Current results through round 26
 
-The integrated release renders a 22,980-token manual, 1,373 tokens below the starting release. The new `practices` topic takes 877 tokens on its own. Three sections exceed their individual soft limits slightly. Keep the fence, return and version guidance while evaluating readability. Keep the existing topic boundaries unless a new reading trial identifies a specific gap.
+The integrated release renders a 23,015-token manual, 1,338 tokens below the starting release. The new `practices` topic takes 877 tokens on its own. The Engine is 179 tokens above its soft limit, the CLI is 6 over and the entry card plus index is 28 over. Keep the tested examples and explanations of errors. Keep the existing topic boundaries unless a new reading trial identifies a specific gap.
 
 | Scope | Original | Current | Soft limit |
 |---|---:|---:|---:|
-| Full manual | 24,353 | 22,980 | 30,000 |
-| Engine | 7,703 | 8,644 | 8,500 |
+| Full manual | 24,353 | 23,015 | 30,000 |
+| Engine | 7,703 | 8,679 | 8,500 |
 | CLI | 3,858 | 4,256 | 4,250 |
 | Entry card and index | 847 | 978 | 950 |
 | Standard tools | 4,856 | 4,008 | |
@@ -149,7 +149,7 @@ The regular locked release uses Core `4e66a503`, Standard `4756a94`, URLs `4691b
 
 ## Open bugs
 
-**Null and absent fields.** Declare object arguments with `additionalProperties: true` and pass `{"k":null}`. Reading `{{ args.k }}` raises `NullValue` and reading `{{ args.absent }}` raises `MissingKey`. Both messages say missing and both fixes recommend checking the syntax. The first should identify JSON null. Supply a non-null field or use a computed fallback in `var` before reading `prose`.
+All findings reproduced through round 26 have fixes. Add new findings here as they arise.
 
 ## Round 1 - Finding help and debugging a prompt
 
@@ -546,3 +546,20 @@ Three readers had identified the same two dense bullets. The sandbox now gives e
 Both readers consulted `doc engine/language`, `doc engine/prose` and `run --help`. Both sorted tied names, rendered a computed value and confirmed that changing `var` after the first read left the rendered text unchanged. Both verified that `%p` raises an error. The first reader found the sorting rule buried. The second reported that stability and the format error were easy to find. The paired lookup cost increased by 67 tokens with no change in correctness. These are model readers. The task costs predate review and the page counts reflect the final release.
 
 An independent third reader distinguished an object containing null, a null field and an absent field, but noticed that both errors said missing. The final page explains how null fields differ from nulls inside an object. Review also clarified the default key order and the effect of `__pairs`. An offline prompt verified that a custom iterator overrides `pairs` and leaves `next` unchanged. The next round investigates the Rust diagnostics.
+
+## Round 26 - Distinguish a null value from an absent field
+
+**Fixed in Core `13868c19` and Agent.** For input `{"k":null}`, the message for `{{ args.k }}` now says it resolves to JSON null. The message for `{{ args.absent }}` still reports a missing key. Agent suggests supplying a non-null value or computing a fallback in the first case and checking the path or supplying the missing field in the second. The tags and byte offsets are unchanged.
+
+| Measure | Before | After |
+|---|---:|---:|
+| Distinct repair hints for the two errors | 1 | 2 |
+| Prompts repaired on first retry | 2/2 | 2/2 |
+| Help lookups | 0 | 0 |
+| Prose reference | 447 | 482 |
+| Engine | 8,644 | 8,679 |
+| Full manual | 22,980 | 23,015 |
+
+One reader per version diagnosed the two prompts before looking at the input. The first used the error tags to work around the repeated word "missing" and found the syntax advice distracting. The second found both suggestions appropriate. Both changed only the JSON file.
+
+Four Core tests and the Agent regression test failed before the changes. The corrected messages passed in both CLI and MCP. Rendering the entire object kept its null field. An offline fallback in `var` handled both null and missing input and preserved false and a supplied string. Each Rust change had a fresh implementer and a separate fresh reviewer. Core passed 3,868 tests with 27 skipped. Agent passed 109 tests.

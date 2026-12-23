@@ -448,10 +448,22 @@ fn build_fix_hint(error: &Error, offline: bool, prompt_cmd: &str, missing_includ
         ErrorCode::LuaRuntime => String::from(
             "Inspect the Lua code at the reported location and re-run with `--trace` to view the preceding Engine steps.",
         ),
-        ErrorCode::Substitution => String::from(
+        ErrorCode::Substitution => substitution_fix_hint(error),
+        _ => build_runtime_fix_hint(error, offline),
+    }
+}
+
+fn substitution_fix_hint(error: &Error) -> String {
+    match error.facts.get(&ErrorFact::Reason).and_then(Value::as_str) {
+        Some("null_value") => String::from(
+            "Supply a non-null value, or set a fallback in `var` before the first read of `prose` and use it in the placeholder.",
+        ),
+        Some("missing_key") => String::from(
+            "Check the placeholder path or supply the missing field before the first read of `prose`.",
+        ),
+        _ => String::from(
             "Fix the `{{ ... }}` placeholder syntax in the section prose or initialize the variable it reads before the prose block runs.",
         ),
-        _ => build_runtime_fix_hint(error, offline),
     }
 }
 
