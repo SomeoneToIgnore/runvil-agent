@@ -122,7 +122,7 @@ pub(crate) fn list_tools() -> Value {
                 json!({
                     "type": "object",
                     "properties": {
-                        "topics": { "type": "array", "items": { "type": "string" }, "description": "Help scopes (e.g. [\"cli\"], [\"engine\"], [\"engine/models\"], [\"web\"], [\"all\"])." }
+                        "topics": { "type": "array", "items": { "type": "string" }, "description": "Combine topics in one call, e.g. [\"engine/language\", \"engine/models\"]. Use \"urls\" for a Pack, \"std/read\" for a tool, \"cli\" for commands or \"all\" for the manual." }
                     }
                 }),
             ),

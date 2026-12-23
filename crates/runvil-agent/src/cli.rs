@@ -940,7 +940,7 @@ enum RawCommand {
     )]
     Inspect(Box<InspectArgs>),
     #[command(
-        about = "Print the help index or a topic such as `cli`, `engine/language`, `engine/models`, `std`, or `std/read`"
+        about = "Print the index or a topic such as `cli`, `engine/language`, `engine/models`, `urls`, or `std/read`"
     )]
     Doc(Box<DocArgs>),
     #[command(

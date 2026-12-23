@@ -101,3 +101,16 @@ The revised topic distinguishes a timed-out wait from a canceled task and shows 
 The guide now opens with a function table and a link-resolution example. It keeps the component rules together and distinguishes parsing errors from invalid serialization tables. All three rendered Lua examples passed offline, including first-seen deduplication with the original spelling preserved. An escaped opening bracket in a registered name can turn into an invalid IP literal on serialization. The first author encountered that error during testing and the next handled it from the reference.
 
 The URL Plugin passed formatting, lint, tests, documentation and release compilation. Its commits are `be3b6de` and `5e45b55`. Counts include the final ASCII punctuation pass. Two readers per group still guessed the wrong scope. The error listed all available scopes twice.
+
+## Round 6 - Finding a topic
+
+The first three agents saw a revised index and actionable error messages. Two still tried `std/urls` first. Both followed the correction immediately. Changing the example in top-level `--help` from `std` to `urls` then gave the next three readers a correct starting point. All three finished, although one had to add the missing input declaration for `args.links`.
+
+| Measure | Round 5 | Final revision |
+|---|---:|---:|
+| URL readers trying the wrong scope | 2/3 | 0/3 |
+| Tokens for the `std/urls` diagnostic | 146 | 73 |
+| Help index tokens | 587 | 560 |
+| Entry card and index tokens | 938 | 915 |
+
+Core commit `556430cf` suggests a matching Pack or global on an unknown topic. Tests cover `other/demo`, `models`, and `tasks/fanout`. Text and JSON errors kept exit code 2 and the requested name. The revised index required updating a Plugin integration test that asserted its old wording. The full rerun passed 3,861 selected tests. MCP also returned a combined request for Engine and URL documentation.

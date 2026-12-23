@@ -38,7 +38,7 @@ For JSON objects, use `--input` or `--input-file data.json`.
 ## Find the right reference
 
 - Start with `runvil doc engine/language`. Combine topics with `runvil doc engine/models engine/messages`.
-- Look up Lua globals by name (`tasks.fanout` -> `engine/tasks`) and tools by Pack (`std/read`).
+- Use `engine/tasks` for `tasks.fanout`, `urls` for `urls.parse`, and `std/read` for a single tool.
 - See `runvil doc cli` for credentials, roles, MCP setup, and debugging. Use `runvil <command> --help` for flags.
 
 ## Debug a recorded run
