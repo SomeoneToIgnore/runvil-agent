@@ -22,13 +22,12 @@ const MAX_INLINE_TEXT_CHARS: usize = 200_000;
 
 /// Concise (<1,500 chars) server instructions sent in `initialize.result.instructions`
 /// so deferred MCP Tool Search clients immediately discover Runvil workflows.
-const SERVER_INSTRUCTIONS: &str = "Runvil MCP daemon for authoring, checking, running, inspecting, and replaying Runvil `.md` prompts across shared rate-limited model providers.\n\
-Workflow:\n\
-1. Read exact Runvil syntax or Pack APIs with `runvil_doc` (or `runvil://docs/{topic}`).\n\
-2. Validate edits offline in <200ms with `runvil_check` before spending model tokens.\n\
-3. Execute prompts with `runvil_run`. Prompts may run 30m-2h+: `runvil_run` waits up to `wait_seconds` (default 25s) inline and returns a background `job_id` if still running. Disconnecting never cancels a running job.\n\
-4. Poll live progress or fetch results with `runvil_inspect` (`job_id` + optional `wait_seconds`), probe recorded SQLite journal failures with `runvil_inspect` (`run_id`, `view`, `tail`/`from_seq`, `read_store`), skip completed stages with `runvil_replay`, or stop a live job explicitly with `runvil_cancel`.\n\
-5. Inspect active roles and live `<provider>/<model>` slugs with `runvil_models`.";
+const SERVER_INSTRUCTIONS: &str = "Runvil authors, checks, runs and debugs Markdown prompts.\n\
+1. Call `runvil_doc` with no topics for the index. Read `engine/language` for syntax and `practices` for design when listed.\n\
+2. Use `runvil_check` for offline validation. Execute with `runvil_run`. Set `journal` for replay or later inspection. Without a journal or breakpoint, the run has no recorded run_id.\n\
+3. Set `wait_seconds` to 0 for background work (default 25). Poll `runvil_inspect` with job_id and wait_seconds. Disconnecting leaves jobs running. Use `runvil_cancel` to stop one.\n\
+4. Inspect a recording with journal and run_id. For a pause, pass pause_seq as at. Use `runvil_replay` with until_before for edits. Repeat workdir for disk access and offline for model-free runs.\n\
+5. Use `runvil_models` for active roles and provider/model names.";
 
 /// Metadata stored per active `Mcp-Session-Id`.
 #[derive(Debug, Clone)]

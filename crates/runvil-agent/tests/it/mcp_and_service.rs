@@ -73,7 +73,20 @@ fn stdio_bridge_autostarts_single_daemon_reuses_it_and_stops_cleanly() {
         let id = frame["id"].as_i64().expect("id");
         by_id.insert(id, frame);
     }
-    assert_eq!(by_id[&2]["result"]["tools"].as_array().unwrap().len(), 9);
+    let tools = by_id[&2]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 9);
+    for name in [
+        "runvil_run",
+        "runvil_replay",
+        "runvil_step",
+        "runvil_continue",
+    ] {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        assert_eq!(
+            tool["inputSchema"]["properties"]["offline"]["type"],
+            "boolean"
+        );
+    }
     assert!(
         by_id[&3]["result"]["content"][0]["text"]
             .as_str()

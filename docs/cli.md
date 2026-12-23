@@ -161,11 +161,15 @@ MCP client configuration (`.cursor/mcp.json`, Claude Code, or Codex CLI):
   { "mcpServers": { "runvil": { "command": "runvil", "args": ["mcp"] } } }
   ```
 
-MCP tools (9) and resources (`runvil://`):
+### Author and debug with MCP
 
-- Tools: `runvil_doc`, `runvil_check`, `runvil_run`, `runvil_replay`, `runvil_step`, `runvil_continue`, `runvil_inspect`, `runvil_cancel`, `runvil_models` (plus MCP `tasks/get`, `tasks/result`, `tasks/cancel`, `tasks/list`).
-- Long-running workflow: `runvil_run`/`runvil_replay`/`runvil_step`/`runvil_continue` wait up to `wait_seconds` (default 25s, `0..=120`) inline and return `{ status: "running", job_id, progress }` if still running; poll live telemetry or wait for completion with `runvil_inspect(job_id, wait_seconds)`, probe recorded journal failures with automatic `failure` digest + windowed `events`/`effects` (`from_seq`, `limit`, `tail`) + single-file `read_store`/`read_vfs`, and stop a job explicitly with `runvil_cancel(job_id)`.
-- Resources: `runvil://docs/index`, `runvil://docs/model-card`, `runvil://docs/{topic}`, `runvil://models/roles` (read-only; credentials stay write-only via `runvil login` / `runvil auth`).
+1. Call `runvil_doc` without arguments for the index. Read `runvil://docs/model-card` for a first prompt. Check edits with `runvil_check`. Use `runvil_models` to inspect model choices.
+2. Pass a SQLite path as `journal` to `runvil_run` if you plan to inspect or replay. Without a journal or breakpoint, a run has no recording.
+3. For a long job, set `wait_seconds` to 0 (default 25, maximum 120). If still running, poll `runvil_inspect` with `job_id` and `wait_seconds`. Disconnecting leaves the job running. Use `runvil_cancel` to stop it.
+4. For a recording, pass the returned `journal` and `run_id` to `runvil_inspect`. Set `at` to the paused result's `pause_seq`. Check `failure`, request recent events with `view` and `tail`, or use `read_store` or `read_vfs` for one file.
+5. After editing Format, use `runvil_replay` with `until_before` set to `Format`. For an unchanged pause, use `runvil_step` or `runvil_continue`. Follow each new run ID. Repeat `offline` to disable model calls and `workdir` to mount files on disk.
+
+Resources include `runvil://docs/index`, `runvil://docs/{topic}` and `runvil://models/roles`. The server also supports MCP `tasks/get`, `tasks/result`, `tasks/cancel` and `tasks/list`.
 
 ## Environment Variables & Exit Codes
 

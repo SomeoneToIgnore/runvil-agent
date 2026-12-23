@@ -66,7 +66,7 @@ fn classify_special_reason(
         "help_scope" => Some((
             ExitKind::UsageOrCheck,
             String::from("cli.unknown_help_scope"),
-            String::from("Run `runvil doc` to list valid help scopes."),
+            String::from("List topics with `runvil doc` or call `runvil_doc` without arguments."),
         )),
         "include_dir" => Some((
             ExitKind::UsageOrCheck,

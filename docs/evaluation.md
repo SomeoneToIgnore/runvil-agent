@@ -175,3 +175,17 @@ Both groups handled the scenarios. The original helper text claimed injection pr
 For nine cases, the three usable inputs each made one scripted model request with wrapped text. The original HTML survived unchanged. Empty and malformed search responses, an invalid URL, truncated and empty pages, and a simulated HTTP error made no model requests. Search used a local Gateway. Successful fetch headers and HTTP errors were fixtures substituted at the tool boundary. No public pages were fetched.
 
 Core `6ed5cd` passed 3,862 selected tests and Web Plugin `2c86d43` passed 186, including its own fetch tests.
+
+## Round 11 - MCP discovery
+
+Three readers per version used just the server instructions, tool descriptions and input schemas captured from a local MCP daemon. Both readers who needed offline resume on the first version declined to rely on it. Both new readers supplied the correct arguments. The third reader could now name the design topic. A reader still had to allow for a failed job with no visible run ID, and correctly used a journal-only lookup.
+
+| Measure | Before | After |
+|---|---:|---:|
+| Execution schemas advertising offline mode | 1/4 | 4/4 |
+| Instructions and tool names plus descriptions, tokens | 482 | 444 |
+| Nine compact JSON input schemas, tokens | 1,679 | 1,787 |
+| CLI reference tokens | 3,974 | 4,024 |
+| Complete manual tokens | 22,735 | 22,785 |
+
+The schemas now describe flags the server already handled. The daemon returned a null run ID without a journal or breakpoint. With recording enabled it paused at 7, stepped to 16, and returned record 15 as the last event at that cutoff. Continuing the child wrote three bytes to disk. Replaying the edited stage reused seven records. The MCP error for a bad topic now gives a tool-based recovery path. The integrated workspace tests passed, including a check of all four execution schemas.
