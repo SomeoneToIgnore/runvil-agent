@@ -1,8 +1,16 @@
 # Runvil help evaluation
 
+**Paused after round 26.** The tested release is Agent `9de2215` on `help-evaluation`, with Core `13868c19`. All reproduced tool bugs have fixes. The manual uses 23,015 tokens against a 30,000-token soft ceiling. The reader trials tested model performance. Human readability still needs direct feedback.
+
+### Final verification
+
+- The locked release passed all nine line-read cases around 16 MiB and all nine version checks across root, direct and indirect prompts.
+- The entry example ran offline, paused at record 7 and replayed successfully. Fresh MCP sessions served help, ran the hello prompt and distinguished null values from missing fields.
+- The original chat's MCP connection reported `Transport closed`. Fresh bridges worked and shut down cleanly. No Runvil processes remained at the pause.
+
 ## How to resume the evaluations
 
-**Round 26 complete. Start with round 27.** Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
+When evaluations resume, start with round 27. Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
 
 ### Start from the tested build
 
