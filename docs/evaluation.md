@@ -1,5 +1,43 @@
 # Runvil help evaluation
 
+## Open bugs
+
+### Lexical functions reject nonempty string lists from args and var
+
+**Confirmed on the original and integrated releases.** A validated list of strings should work like a Lua list containing the same strings. Save this as `lists.md`, put `{"docs":["green","blue"]}` in `input.json`, and run `runvil lists.md --offline --input-file input.json`.
+
+````markdown
+---
+name: lists
+description: Reproduce a list lookup failure
+runvil: 0
+uses: [lexical]
+args:
+  type: object
+  properties:
+    docs: {type: array, items: {type: string}}
+  required: [docs]
+---
+
+## Rank
+
+```lua
+return json.encode(lexical.dedup(args.docs))
+```
+````
+
+Expected `["green","blue"]`. Actual result is `expected string for docs element, got nil`. Assigning the list to `var.docs` and passing that fails too. The same two inputs failed in `bm25`, `excerpt`, `fuzzy_match`, `similar_pairs`, `cluster`, `keywords` and `dedup`. All seven accepted a literal list, a copy made with `ipairs`, and a list from `json.decode`.
+
+The likely cause is `read_string_sequence` in `runvil-core/crates/plugin-lexical/src/lua.rs`. It reads elements with `raw_get` from tables whose ordinary indexed access works. The current help shows how to copy the list. The runtime still needs a fix and a regression test comparing these five input forms.
+
+### URL serialization rejects a host accepted by the parser
+
+**Reproduced offline.** With `uses: [urls]`, call `local p = urls.parse("https://%5Btest.example/")`, then `urls.serialize(p)`. The unedited parts should produce an equivalent URI. Instead the serializer raises `invalid IP literal host`. The parser decodes the registered name to `[test.example`. The serializer treats every host starting with `[` as an IP literal. See `parse.rs` and `serialize.rs` under `runvil-plugin-urls/crates/plugin-urls/src`. Keep the input string when an exact round trip matters. Round 5 documented the limitation.
+
+### Stepping over a store write prints "stepped effect effect"
+
+**Confirmed display bug.** Pause after Prepare in the round 9 example with `store.write("msg", var.msg)` as the next effect. Run `runvil step 1 --effect --offline`, substituting the parent ID. The journal records a `Vfs` answer. The CLI prints `stepped effect effect` instead of identifying the filesystem operation. In `runvil-core/crates/runvil-journal/src/debug.rs`, `effect_answer_label` checks for `VfsReceipt` and falls back to `effect`. The cutoff was correct. Inspect the child's effects to identify the operation.
+
 ## Round 1 - Finding help and debugging a prompt
 
 Twelve independent CLI tasks used the original release, then twelve fresh agents repeated them with the first revision. Each agent had access to built-in help and its task. The baseline solved 11 tasks and the revision solved 12. The missed prediction concerned an absolute path passed to `call`.
@@ -217,3 +255,14 @@ Twelve workers using a literal Markdown placeholder in a Lua string hit a determ
 Two baseline readers inferred that a section's source included the whole subtree. A third inferred the correct negative fence index but could not confirm it. All three revised readings answered from narrower topics. The example uses the same two indices as the fence task.
 
 An offline probe selected the last Guide and its last direct fence, skipped a nested fence, and rendered the body including subsections. Ambiguous lookups raised and a missing section returned nil with `section_or`. Edits to title and text left rendering unchanged. Editing the intro source changed that paragraph and preserved the child. Core `136b5ce3` passed 3,862 selected tests.
+
+## Round 14 - Ranking and deduplication
+
+| Measure | Before | After |
+|---|---:|---:|
+| Lexical topic tokens | 1,669 | 1,281 |
+| Complete manual tokens | 22,838 | 22,450 |
+
+Three readers per version predicted ranking and grouping results or wrote an offline retrieval prompt. Both authors passed five queries, including a miss and a duplicate. The new example closely matches this task. Both groups predicted the right ordering. The new topic documents the strict score cutoff, tie order and empty vectors. One reader still had to assume that a term occurring in half the documents has positive weight. The Rust formula confirms it.
+
+The first draft used a validated input array directly. Running it exposed the list bug tracked above. The corrected example copied the strings and passed four local cases. The first core suite also caught an altered heading required by the Plugin test. Restoring it and rerunning all checks passed 3,862 selected tests. Core `21cec1` is included in the integrated release. The Agent integration suite passed too.
