@@ -59,3 +59,18 @@ Round 1 landed in runvil-agent `e43283b` and runvil-core `c9341b0e`. Round 2 rev
 Six fresh agents paged through a file, counted matching Markdown lines, or replaced two occurrences and read the result. A trailing newline adds an empty line to `std/read`. The first reader lost a line with `offset = -3`. The second used the known line count and handled both endings immediately. Both searchers verified that two hits on one line count once. The second editor found the mount instructions in `std/read` and skipped `run --help`.
 
 All seven examples extracted from the rendered manual ran against temporary files. The std workspace tests, lint, formatting, documentation and release build passed. The measurements use the local Plugin and core sources. Each task had one agent per revision.
+
+## Round 3 — Model replies and stop tools
+
+The old reference described plain-text exit and stop-tool acceptance separately. An agent inferred that an ordinary reply could bypass a required stop call and proposed a fallback after the loop. In a scripted loopback run, the rejected call sent `retry` as a tool message. The model's plain reply then triggered a reminder. Only the third response, a valid call, completed the prompt.
+
+| Measure | Before | After |
+|---|---:|---:|
+| Correct task outcomes | 2/3 | 3/3 |
+| Models and tools combined, tokens | 1,276 | 1,384 |
+| Engine tokens | 7,800 | 7,908 |
+| Complete manual tokens | 23,677 | 23,785 |
+
+Two groups of three fresh agents tested the stop sequence, changing tool offers after clearing messages, and calling a local tool directly. Both direct calls returned 21. The revised help let the reader explain the retry and why fallback code would never run. Scripted Gateway responses verified that plain replies exhausted a four-round limit, clearing messages left offers frozen, and a second section could offer a tool independently. No external inference was used.
+
+Core commit `4396836b` passed the workspace checks, including 3,860 selected tests. A practice worth carrying forward is to choose the exit condition before writing a tool loop. Use an offered stop tool when the caller requires a validated result.
