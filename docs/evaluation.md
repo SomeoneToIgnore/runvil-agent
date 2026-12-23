@@ -189,3 +189,17 @@ Three readers per version used just the server instructions, tool descriptions a
 | Complete manual tokens | 22,735 | 22,785 |
 
 The schemas now describe flags the server already handled. The daemon returned a null run ID without a journal or breakpoint. With recording enabled it paused at 7, stepped to 16, and returned record 15 as the last event at that cutoff. Continuing the child wrote three bytes to disk. Replaying the edited stage reused seven records. The MCP error for a bad topic now gives a tool-based recovery path. The integrated workspace tests passed, including a check of all four execution schemas.
+
+## Round 12 - File contents, paths and JSON shape
+
+| Measure | Before | After |
+|---|---:|---:|
+| Correct predictions for four globs and two reads | 2/6 | 6/6 |
+| Readers consulting the full manual | 3/3 | 0/3 |
+| Store and JSON topics, tokens | 775 | 766 |
+| Engine tokens | 8,306 | 8,297 |
+| Complete manual tokens | 22,785 | 22,776 |
+
+One reader per revision predicted the six store results. The other readers handled concurrent writes and JSON encoding. The original help incorrectly promised to strip a trailing newline on a full read. The CLI preserved every byte. Ranged reads preserved internal CRLF and omitted the last terminator. Globs without a trailing slash returned files only.
+
+Twelve workers using a literal Markdown placeholder in a Lua string hit a determinism error. The replacement wrote distinct files, and the parent recovered their paths in input order. Sparse and mixed tables failed JSON encoding as the original reader guessed. An empty array and a null slot survived the section boundary. The new JSON example covers this exact case. Core `6a06bbad` passed 3,862 selected tests.
