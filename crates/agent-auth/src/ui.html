@@ -375,6 +375,21 @@ html, body {
   box-shadow: inset 2px 0 0 0 var(--cursor-accent);
 }
 
+/* Role rows and discovered model cards share the same header layout. */
+.row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+.row-identity {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2-5);
+  min-width: 200px;
+}
+
 .row-summary {
   display: grid;
   grid-template-columns: 14px minmax(140px, 185px) minmax(0, 1fr) 108px 104px 86px;
