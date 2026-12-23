@@ -1,5 +1,26 @@
 # Runvil help evaluation
 
+## Current results through round 18
+
+The integrated release renders a 22,694-token manual, 1,659 tokens below the starting release. The new `practices` topic takes 877 tokens on its own. The entry card plus index is at its soft limit. Keep the existing topic boundaries unless a new reading trial identifies a specific gap.
+
+| Scope | Original | Current | Soft limit |
+|---|---:|---:|---:|
+| Full manual | 24,353 | 22,694 | 27,000 |
+| Engine | 7,703 | 8,416 | 8,500 |
+| CLI | 3,858 | 4,142 | 4,250 |
+| Entry card and index | 847 | 950 | 950 |
+| Standard tools | 4,856 | 3,973 | |
+| URLs | 3,962 | 2,081 | |
+| Web | 2,122 | 1,732 | |
+| Lexical | 1,669 | 1,284 | |
+
+Counts use o200k_base on the rendered CLI output with the built-in Packs. The readings below are small independent trials. Tasks, lookup choices and examples vary by round. The manual size is directly comparable across rounds. The task totals are only comparable within each matched trial.
+
+The local release at `prompts/_work/help-candidate/runvil.exe` links the edited workspaces. The normal Agent manifest still pins published Git revisions. A regular build needs updated pins to pick up the other repositories' changes.
+
+For future rounds, record suspected tool defects below with the observed result, expected result, reproduction steps and any workaround. Keep open defects distinct from fixed documentation errors.
+
 ## Open bugs
 
 ### MCP can omit the path of a recording it created
@@ -329,3 +350,19 @@ An independent editorial reader favored retaining the current topic sizes. The C
 **Fixed help bug.** Every scalar `uses` example generated in the Pack headings failed validation. Adding brackets by hand worked for all except the CLI, which the Agent registers only for documentation. Core `0ffe61ae` emits YAML lists, qualifying names outside the default vendor. The Agent marks its CLI entry as documentation only and adapts scalar headings from pinned Harness versions. This compatibility code depends on the generated heading format. Both builds passed the declaration sweep. All 48 tested scope names resolved in the integrated build, including aliases. A fresh reader correctly omitted the CLI and Engine from a combined prompt declaration.
 
 All 3,862 selected core tests passed. The integrated Agent release and workspace tests passed. The separate Agent build against the pinned dependencies resolved 47 scope names. It lacks the new practices topic until the Core pin advances.
+
+## Round 18 - Read limits and release verification
+
+| Measure | Before | After |
+|---|---:|---:|
+| Standard read topic tokens | 739 | 690 |
+| Complete manual tokens | 22,743 | 22,694 |
+| Entry card and index | 948 | 950 |
+
+Both readers anticipated the line 10 prefix and the size message. The first flagged contradictory wording about the two size limits. The second correctly distinguished both and noted the introductory word "error" needs the Lua-specific explanation below it. The opening now names supported formats. The description is shared with models that receive the tool. Standard Plugin `dfceb75` changes the description and help, leaving argument validation and file access unchanged.
+
+An oversized selection of 100,001 characters returned a message through successful `pcall`. A file over 16,777,216 bytes raised even for one line. Missing paths and a binary file raised. An empty file returned its documented message. The 12-line fixture received a line number prefix on line 10.
+
+The integrated release passed 18 final checks covering the entry card, all seven standard tool examples, inputs, tasks, URL and lexical examples, messages, simulated Web results, the design guide, four isolated MCP sessions, journal creation, advertised scopes and declarations, two read fixtures and a manual scan. The checks included 48 successful scope lookups. Replaying the guide reused 31 records without additional inference. The MCP sessions closed their bridges and stopped their daemons. The Agent workspace tests passed against the edited dependencies. The rendered manual and all added lines across the five repositories were ASCII.
+
+The final cross-topic tasks worked. Remaining issues listed above concern tool behavior, diagnostics or reported metadata. Further compression would need fresh evidence of a reading problem to justify losing detail.
