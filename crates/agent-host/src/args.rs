@@ -67,7 +67,7 @@ fn resolve_args_from(
     omitted_policy: OmittedArgsPolicy,
     stdin: impl Read,
 ) -> Result<String, Error> {
-    let schema = prompt.frontmatter().args().as_json();
+    let schema = prompt.tool_info().input_schema();
     match input {
         None => {
             if omitted_policy == OmittedArgsPolicy::Validate {

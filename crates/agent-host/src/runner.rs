@@ -17,7 +17,7 @@ use runvil::plugin::{Pack, PackInfo, ToolContext};
 use runvil::vfs::{RealBackend, VfsRef};
 use runvil::{
     BoxFuture, Error, ErrorCode, ErrorFact, Harness, HelpScope, Host, Prompt, PromptFinder,
-    RunControl, RunReport, RunSetup, ToolInfo, ToolOutput, make_tool_error,
+    RunControl, RunReport, RunSetup, ToolInfo, ToolOutput,
 };
 use runvil_client::{make_failure_error, with_fact};
 use runvil_journal::{
@@ -337,10 +337,8 @@ impl Pack for CliDocPack {
         _args: Value,
     ) -> BoxFuture<'a, Result<ToolOutput, Error>> {
         Box::pin(async {
-            Err(make_tool_error(
-                ErrorCode::ToolBackend,
-                "runvil/cli offers no tools",
-            ))
+            let message = "runvil/cli offers no tools";
+            Err(Error::new(ErrorCode::ToolBackend, message, message))
         })
     }
 }
