@@ -374,37 +374,27 @@ async fn handle_task_result(
 fn format_tool_result(outcome: ToolOutcome, session_version: &str) -> Value {
     let supports_structured = matches!(session_version, "2025-06-18" | "2025-11-25");
 
-    if outcome.is_error {
-        let raw_text = outcome
-            .payload
-            .get("error_text")
-            .and_then(Value::as_str)
-            .map_or_else(
-                || {
-                    serde_json::to_string_pretty(&outcome.payload)
-                        .unwrap_or_else(|_| String::from("{}"))
-                },
-                str::to_owned,
-            );
-        let text = truncate_chars(&raw_text, MAX_ERROR_TEXT_CHARS);
-        return json!({
-            "isError": true,
-            "content": [{ "type": "text", "text": text }],
-        });
-    }
-
-    // For `runvil_doc`, return clean raw Markdown in `content[0].text` while
-    // keeping `structuredContent` as the full JSON object on 2025-06-18+.
-    let raw_text = if let Some(md) = outcome.payload.get("markdown").and_then(Value::as_str)
-        && outcome.payload.as_object().is_some_and(|m| m.len() == 1)
-    {
-        md.to_owned()
+    // Text-only clients get the human-readable diagnostic or Markdown.
+    // On newer versions keep the structured object for errors as well.
+    let inline = if outcome.is_error {
+        outcome.payload.get("error_text")
+    } else if outcome.payload.as_object().is_some_and(|m| m.len() == 1) {
+        outcome.payload.get("markdown")
     } else {
-        serde_json::to_string_pretty(&outcome.payload).unwrap_or_else(|_| String::from("{}"))
+        None
     };
-    let text = truncate_chars(&raw_text, MAX_INLINE_TEXT_CHARS);
-
+    let raw_text = inline.and_then(Value::as_str).map_or_else(
+        || serde_json::to_string_pretty(&outcome.payload).unwrap_or_else(|_| String::from("{}")),
+        str::to_owned,
+    );
     let mut result = Map::new();
+    let cap = if outcome.is_error {
+        result.insert(String::from("isError"), Value::Bool(true));
+        MAX_ERROR_TEXT_CHARS
+    } else {
+        MAX_INLINE_TEXT_CHARS
+    };
+    let text = truncate_chars(&raw_text, cap);
     result.insert(
         String::from("content"),
         json!([{ "type": "text", "text": text }]),
@@ -441,4 +431,30 @@ pub(crate) fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
         json!({ "code": code, "message": message }),
     );
     Value::Object(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_responses_preserve_diagnostics_on_structured_protocols() {
+        for version in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
+            let payload = json!({"error_text":"failed", "diagnostic":{"code":"lua.runtime"}});
+            let result = format_tool_result(
+                ToolOutcome {
+                    payload: payload.clone(),
+                    is_error: true,
+                },
+                version,
+            );
+            assert_eq!(result["isError"], true);
+            assert_eq!(result["content"][0]["text"], "failed");
+            if matches!(version, "2025-06-18" | "2025-11-25") {
+                assert_eq!(result["structuredContent"], payload);
+            } else {
+                assert!(result.get("structuredContent").is_none());
+            }
+        }
+    }
 }

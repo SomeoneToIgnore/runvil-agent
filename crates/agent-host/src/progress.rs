@@ -229,7 +229,7 @@ fn apply_payload_event(snap: &mut ProgressSnapshot, payload: &Value, redactor: &
     match kind {
         "section_started" => {
             if let Some(name) = payload.get("section").and_then(Value::as_str) {
-                snap.current_section = Some(name.to_owned());
+                snap.current_section = Some(redactor.redact_str(name).into_owned());
                 push_log(snap, &format!("section started: {name}"), redactor);
                 return true;
             }

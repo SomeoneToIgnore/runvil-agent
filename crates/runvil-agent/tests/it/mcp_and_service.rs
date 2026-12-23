@@ -47,6 +47,8 @@ fn check_implicit_recording(from_env: bool) {
         .args(["mcp", "--port", "0", "--no-keyring", "--idle-timeout", "20"])
         .env("RUNVIL_RUN_DIR", &run_dir)
         .env_remove("RUNVIL_JOURNAL")
+        .env("RUNVIL_GATEWAY_API_KEY", "private-test-marker")
+        .env("RUNPOD_API_KEY", "extra-test-marker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     let mut args =
@@ -82,10 +84,10 @@ fn check_implicit_recording(from_env: bool) {
     writeln!(stdin, "{replay}").unwrap();
     stdin.flush().unwrap();
     let replayed = read_json_line(&mut stdout);
-    fs::write(workdir.join("fail.md"),
-        "---\nname: fail\ndescription: Error\nrunvil: 0\n---\n\n## Fail\n\n```lua\nerror(string.rep('x', 10000))\n```\n").unwrap();
+    fs::write(workdir.join("extra-test-marker.md"),
+        "---\nname: fail\ndescription: Error\nrunvil: 0\n---\n\n## private-test-marker\n\n```lua\nerror(string.rep('x', 10000))\n```\n").unwrap();
     let failure = json!({"jsonrpc":"2.0", "id":4, "method":"tools/call", "params":{
-        "name":"runvil_run", "arguments":{"prompt":"fail.md","journal":expected,"workdir":workdir,"offline":true,"wait_seconds":10}
+        "name":"runvil_run", "arguments":{"prompt":"extra-test-marker.md","journal":expected,"workdir":workdir,"offline":true,"wait_seconds":10}
     }});
     writeln!(stdin, "{failure}").unwrap();
     stdin.flush().unwrap();
@@ -108,6 +110,14 @@ fn check_implicit_recording(from_env: bool) {
     assert_eq!(child["run_id"], 2, "{replayed}");
     assert_eq!(child["output"], "hello", "{replayed}");
     assert_eq!(failed["result"]["isError"], true);
+    let error = &failed["result"]["structuredContent"];
+    assert_eq!(error["status"], "failed", "{failed}");
+    assert_eq!(error["run_id"], 3, "{failed}");
+    assert_eq!(error["diagnostic"]["facts"]["run_id"], 3);
+    assert_eq!(error["journal"], json!(expected));
+    assert!(error["job_id"].is_string());
+    assert!(!failed.to_string().contains("private-test-marker"));
+    assert!(!failed.to_string().contains("extra-test-marker"));
     let text = failed["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
         text.contains("recorded: run 3") && text.contains(&*expected.to_string_lossy()),

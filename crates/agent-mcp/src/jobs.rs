@@ -231,10 +231,13 @@ impl JobRegistry {
         let cancel = RunCancel::new();
         let progress = RunProgress::new();
         let done_notify = Arc::new(Notify::new());
+        let redactor = request.redactor();
         let entry = Arc::new(Mutex::new(JobRecord {
             id: job_id.clone(),
-            label: spec.label,
-            journal_path: spec.journal_path,
+            label: redactor.redact_str(&spec.label).into_owned(),
+            journal_path: spec
+                .journal_path
+                .map(|p| redactor.redact_str(&p).into_owned()),
             no_journal_note: spec.no_journal_note,
             state: JobState::Running,
             started_at: Instant::now(),
@@ -268,10 +271,13 @@ impl JobRegistry {
                     } else {
                         JobState::Failed
                     };
-                    let body = json!({
+                    let mut body = json!({
                         "diagnostic": diag.to_json_value(failure.redactor()),
                         "error_text": diag.render_text(failure.redactor()),
                     });
+                    if let Some((id, _)) = failure.recording() {
+                        body["run_id"] = Value::from(id.get());
+                    }
                     (state, body, true)
                 }
             };

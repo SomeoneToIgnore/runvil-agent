@@ -71,6 +71,26 @@ pub struct RunRequest {
     pub journal: JournalOptions,
 }
 
+impl RunRequest {
+    /// Scrub job metadata and diagnostics with the same configured credentials.
+    #[must_use]
+    pub fn redactor(&self) -> Redactor {
+        let mut redactor = Redactor::from_env(
+            self.model.gateway_key.as_deref(),
+            self.model.brave_key.as_deref(),
+        );
+        for stored_key in self.model.provider_keys.values() {
+            redactor.add_secret(stored_key);
+        }
+        for provider in &self.model.extra_providers {
+            if let Some(key) = broker::non_empty_env(&provider.key_env) {
+                redactor.add_secret(key);
+            }
+        }
+        redactor
+    }
+}
+
 /// Successful completion state of [`execute`].
 #[derive(Debug, PartialEq)]
 pub enum RunOutcome {
@@ -468,13 +488,7 @@ async fn prepare_host_and_env(
     mut request: RunRequest,
     hooks: SharedHooks,
 ) -> Result<(Arc<Host>, ExecEnv), HostFailure> {
-    let mut redactor = Redactor::from_env(
-        request.model.gateway_key.as_deref(),
-        request.model.brave_key.as_deref(),
-    );
-    for stored_key in request.model.provider_keys.values() {
-        redactor.add_secret(stored_key);
-    }
+    let redactor = request.redactor();
     let offline = request.model.offline;
     let initial_display = request
         .prompt
