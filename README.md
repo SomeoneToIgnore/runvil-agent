@@ -15,12 +15,62 @@
 
 </div>
 
-Runvil pairs Markdown prose with sandboxed Lua 5.5 to turn agent prompts into fast, repeatable programs:
+Stop hoping a wall of prose follows instructions on the fifth turn. Runvil pairs Markdown prose with sandboxed Lua 5.5 so your prompts run like real software: deterministic control flow, parallel fan-out, time-travel debugging, and hard token accounting in a single standalone binary.
 
-- **Deterministic prompting engine:** Prose drives model reasoning while Lua controls branching, parallel fan-out, tools, and state.
-- **Time-travel debugging and rewind:** Record runs in SQLite (`--journal`), pause at breakpoints (`--stop-after`), inspect intermediate state (`inspect`), and prefix-replay (`replay`) downstream edits without re-running prior LLM or search calls.
+- **Deterministic prompting engine:** Prose drives model reasoning while Lua controls branching, loops, parallel fan-out, tools, and state.
+- **Time-travel debugging and rewind:** Record runs in SQLite (`--journal`), pause at breakpoints (`--stop-after`), inspect intermediate state (`inspect`), and prefix-replay (`replay`) downstream edits without re-running prior LLM or web search calls.
 - **Token optimization:** Built-in per-section token accounting, top-call attribution, run diffs, and deterministic Lua filtering cut wasted rounds.
-- **Automated prompt engineering:** Instant static checks (`--check`), structured diagnostics (`--error-format json`), self-hosted docs, and a built-in localhost Streamable HTTP + `stdio` MCP server (`runvil serve`, `runvil mcp`, `runvil service install`) let coding agents write, run, and debug prompts autonomously while sharing rate-limit pacers across concurrent runs.
+- **Automated prompt engineering:** Instant static checks (`--check`), structured JSON diagnostics, self-hosted docs, and a built-in MCP server let your coding agent write, test, debug, and optimize prompts in a tight loop.
+
+## Use Your Existing AI Harness via MCP
+
+You do not need to learn a new IDE or hand-write Runvil prompts from scratch. Connect the built-in Runvil MCP server to the harness you already use - **Cursor**, **Grok Build**, **Claude Code**, **Codex**, or any MCP client - and let your agent do the heavy lifting.
+
+```sh
+# Install once as a lightweight background service (or use `runvil mcp` on demand)
+runvil service install
+```
+
+Add one block to `.cursor/mcp.json` (or your client's MCP config):
+
+```json
+{
+  "mcpServers": {
+    "runvil": { "url": "http://127.0.0.1:8190/mcp" }
+  }
+}
+```
+
+Now just open a chat and say:
+
+> *"Help me write a Runvil prompt that researches a topic, deduplicates sources, and writes a brief."*
+
+Because your harness sees the Runvil MCP tools (`runvil_doc`, `runvil_check`, `runvil_run`, `runvil_inspect`, `runvil_replay`, `runvil_step`, `runvil_models`), it can explore the live documentation on its own, draft the prompt, check syntax, run it against real models, inspect intermediate state and token spend, and iterate in a loop until your prompt is fast, reliable, and tuned for quality.
+
+## Configure Keys and Local Models Once
+
+Run `runvil login` to open the local credentials console in your browser. Paste a key, click **Test**, and you are done. Runvil stores everything securely in your native OS keyring (Windows Credential Manager, macOS Keychain, Linux Secret Service, or an encrypted fallback vault on headless machines) and remembers your setup across every project and MCP session.
+
+<div align="center">
+<img src="images/credentials-console.png" alt="Runvil Credentials Console showing Anthropic, OpenAI, Google Gemini, and local Unsloth Studio" width="88%">
+</div>
+
+- **Frontier cloud providers:** Anthropic, OpenAI (ChatGPT), Google Gemini, OpenRouter (1-click OAuth PKCE), xAI, DeepSeek, Groq, Mistral, Cohere, and more.
+- **Local models and Unsloth:** First-class support for **Unsloth Studio** (`unsloth/<model>`), RunPod, and any custom OpenAI-, Anthropic-, or Gemini-compatible local endpoint.
+- **Mix models by role:** Bind `default`, `strong`, `fast`, `small`, and `creative` roles once (for example, Claude Opus for `strong`, Gemini Flash for `fast`, and a local Unsloth model for `small`) and switch providers without touching prompt code.
+
+## Self-Hosted Documentation Built Right In
+
+No hunting through stale wikis or stuffing megabytes of docs into context. Every `runvil` binary ships a compact, scoped help system that both you and your AI harness can query by exact topic (`runvil doc` on the CLI, or `runvil_doc` over MCP):
+
+<div align="center">
+<img src="images/docs-preview.png" alt="Terminal preview of runvil doc showing built-in scopes and installed packs" width="88%">
+</div>
+
+```sh
+runvil --help-model                    # Compact entry card + live scope index
+runvil doc engine/language engine/tasks # Pull only the exact topics you need
+```
 
 ## Hello World
 
@@ -48,7 +98,7 @@ runvil hello.md --model anthropic/claude-sonnet-4-6 --input "Ada"
 
 ## Install
 
-One command installs `runvil` onto your `PATH` so both you and any coding agent can invoke it (`x86_64` and `arm64` on Linux, macOS, and Windows, verified with `SHA256SUMS`):
+One command puts `runvil` on your `PATH` (`x86_64` and `arm64` on Linux, macOS, and Windows, verified with `SHA256SUMS`):
 
 **macOS and Linux**
 
@@ -78,16 +128,7 @@ sh -c 'script="$(curl -fsSL https://raw.githubusercontent.com/cppalliance/runvil
 </details>
 
 <div align="center">
-<img src="images/ribbon-artifacts.jpg" alt="Runvil Robotic Blacksmith Forge" width="100%">
+<img src="images/artifacts-ribbon.jpg" alt="Runvil Robotic Blacksmith Forge" width="100%">
 </div>
-
-## Explore and Docs
-
-`runvil` ships live documentation directly inside the binary:
-
-```sh
-runvil --help-model   # Start exploring CLI workflows and live help scopes
-runvil doc all        # Print the complete language, tool, and Pack manual
-```
 
 Full documentation and guides live at **[runvil.org](https://runvil.org)**.
