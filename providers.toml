@@ -1,9 +1,12 @@
-# Declarative catalog of Runvil inference, web-search, and Gateway credentials.
+# COMPILE-TIME PROVIDER CATALOG — NO LIVE CONFIGURATION DATA
+# URLs below are built-in defaults. Environment variable names and key prefixes
+# describe how Runvil finds or identifies credentials. To determine which
+# providers or endpoints are active, inspect the running instance.
 #
 # Embedded at compile time into `agent-auth` (`include_str!`) and validated at
 # test time against `harness_client::ALL_PROVIDERS`. Editing a URL, console
 # link, key prefix, or environment variable name here updates `runvil auth`
-# and runtime resolution across the entire workspace.
+# and runtime resolution across the entire workspace after a rebuild.
 
 [[provider]]
 id = "anthropic"
