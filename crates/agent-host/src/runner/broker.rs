@@ -10,8 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use harness_client::{
-    DEFAULT_BRAVE_BASE_URL, Dialect, DirectBroker, DirectClient, ProviderSpec, RateLimit,
-    WebSearchResource,
+    DEFAULT_BRAVE_BASE_URL, DirectBroker, DirectClient, RateLimit, WebSearchResource,
 };
 use runvil::effect::Round;
 use runvil::harness::{InferenceBroker, OfflineBroker, PieceSink};
@@ -20,7 +19,9 @@ use runvil::model::{
     ModelRole,
 };
 use runvil::{BoxFuture, Error, ErrorCode, ErrorFact, ToolInfo};
-use runvil_client::{Gateway, GatewayClient, GatewayEndpoint, SecretString, with_fact};
+use runvil_client::{
+    BaseUrl, Endpoint, Gateway, GatewayClient, GatewayEndpoint, SecretString, with_fact,
+};
 use runvil_journal::JournalError;
 use sha2::{Digest as _, Sha256};
 use url::Url;
@@ -204,20 +205,6 @@ const MODEL_MAX_RESPONSE_BYTES: NonZeroU64 = {
     bytes
 };
 
-/// Extra direct model endpoint (such as `unsloth`, `runpod`, or a user-defined
-/// custom endpoint) registered outside `harness_client::ALL_PROVIDERS`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CustomProviderSpec {
-    /// Provider prefix in `--model <id>/<model>`.
-    pub id: String,
-    /// Wire dialect (`"openai"`, `"anthropic"`, `"gemini"`).
-    pub dialect: String,
-    /// Effective HTTP(S) base URL.
-    pub base_url: String,
-    /// Environment / keyring variable holding the API key.
-    pub key_env: String,
-}
-
 /// Model routing, role bindings, and web-search configuration supplied by the caller.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelOptions {
@@ -239,12 +226,10 @@ pub struct ModelOptions {
     pub brave_key: Option<String>,
     /// Explicit `--search-rps` positive finite rate limit override.
     pub search_rps: Option<f64>,
-    /// Stored direct-provider keys keyed by `spec.key_env` (`"GEMINI_API_KEY"`).
-    pub provider_keys: BTreeMap<String, String>,
-    /// Direct-provider base URL overrides keyed by canonical provider `name` (`"gemini"`).
-    pub provider_urls: BTreeMap<String, String>,
-    /// Extra direct model endpoints (`unsloth`, `runpod`, and custom endpoints).
-    pub extra_providers: Vec<CustomProviderSpec>,
+    /// Resolved direct routes, selected by the first segment of a model slug.
+    pub endpoints: Vec<Endpoint>,
+    /// Routes that must fail locally instead of falling back to another server.
+    pub invalid_endpoint_urls: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -602,24 +587,34 @@ fn resolve_direct_composite(
     }))
 }
 
-fn is_direct_slug(slug: &str, options: &ModelOptions) -> bool {
-    if harness_client::resolve_model_slug(slug).is_some() {
-        return true;
-    }
-    let Some((prefix, rest)) = slug.trim().split_once('/') else {
-        return false;
-    };
-    if rest.trim().is_empty() {
-        return false;
-    }
-    let canonical = match prefix.trim().to_ascii_lowercase().as_str() {
-        "unsloth-studio" | "unsloth-desktop" => String::from("unsloth"),
-        other => other.to_owned(),
-    };
-    options
-        .extra_providers
+fn direct_parts(slug: &str) -> Option<(&str, &str)> {
+    let (id, model) = slug.trim().split_once('/')?;
+    let id = id.trim();
+    let model = model.trim();
+    let id = runvil_keys::catalog()
         .iter()
-        .any(|p| p.id.eq_ignore_ascii_case(&canonical))
+        .find(|entry| {
+            entry
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(id))
+        })
+        .map_or(id, |entry| entry.id.as_str());
+    (!model.is_empty()).then_some((id, model))
+}
+
+fn is_direct_slug(slug: &str, options: &ModelOptions) -> bool {
+    direct_parts(slug).is_some_and(|(id, _)| {
+        options
+            .endpoints
+            .iter()
+            .any(|ep| ep.id().eq_ignore_ascii_case(id))
+            || options
+                .invalid_endpoint_urls
+                .iter()
+                .any(|bad| bad.eq_ignore_ascii_case(id))
+            || harness_client::provider_by_name(id).is_some()
+    })
 }
 
 struct BuiltDirectClient {
@@ -634,90 +629,21 @@ fn build_single_direct_client(
     options: &ModelOptions,
     redactor: &mut Redactor,
 ) -> Result<BuiltDirectClient, Error> {
-    if let Some((spec, upstream)) = harness_client::resolve_model_slug(slug) {
-        let (client, url, key_hash) = resolve_direct_provider(
-            spec,
-            upstream,
-            slug,
-            &options.provider_keys,
-            &options.provider_urls,
-            redactor,
-        )?;
-        let scope = pacer_host_scope(&url, spec.name);
-        return Ok(BuiltDirectClient {
-            client,
-            url,
-            key_env: spec.key_env.to_owned(),
-            pacer_key: (scope, key_hash),
-        });
-    }
-
-    let Some((prefix, rest)) = slug.trim().split_once('/') else {
-        let err = Error::setup(
-            "provider_config",
-            format!("expected `<provider>/<model>` direct model slug, got `{slug}`"),
-        )
-        .with_prose(ErrorCode::InvalidValue.prose());
-        return Err(with_fact(err, ErrorFact::Reason, "provider_config"));
-    };
-    let upstream_raw = rest.trim();
-    let canonical = match prefix.trim().to_ascii_lowercase().as_str() {
-        "unsloth-studio" | "unsloth-desktop" => String::from("unsloth"),
-        other => other.to_owned(),
-    };
-    let Some(extra) = options
-        .extra_providers
-        .iter()
-        .find(|item| item.id.eq_ignore_ascii_case(&canonical))
-    else {
-        let err = Error::setup(
-            "provider_config",
-            format!("unknown direct provider `{prefix}` in `{slug}`"),
-        )
-        .with_prose(ErrorCode::InvalidValue.prose());
-        return Err(with_fact(err, ErrorFact::Reason, "provider_config"));
-    };
-
-    let raw_key = non_empty_env(&extra.key_env).or_else(|| {
-        options
-            .provider_keys
-            .get(&extra.key_env)
-            .filter(|val| !val.is_empty())
-            .cloned()
+    let (endpoint, upstream) = resolve_endpoint(options, slug)?;
+    let key_env = endpoint.provider().key_env.clone();
+    let url = endpoint.base_url().url().to_owned();
+    let scope = pacer_host_scope(&url, endpoint.id());
+    let key_hash = endpoint.key().map_or([0; 32], |key| {
+        redactor.add_secret(key.expose_secret());
+        Sha256::digest(key.expose_secret().as_bytes()).into()
     });
-    let Some(raw_key) = raw_key else {
-        let err = Error::setup(
-            "provider_auth",
-            format!(
-                "direct provider model `{slug}` requires `{}` in the environment or credential store",
-                extra.key_env
-            ),
-        )
-        .with_prose("The model backend credentials are not configured.");
-        let err = with_fact(err, ErrorFact::Name, extra.key_env.as_str());
-        return Err(with_fact(err, ErrorFact::Path, slug));
-    };
-    let key_hash: [u8; 32] = Sha256::digest(raw_key.as_bytes()).into();
-    let secret = SecretString::new(raw_key).map_err(|err| {
-        let err = with_fact(err, ErrorFact::Name, extra.key_env.as_str());
-        with_fact(err, ErrorFact::Reason, "provider_empty_key")
-    })?;
-    redactor.add_secret(secret.expose_secret());
-
-    let (base_url, upstream_model) = resolve_extra_url_and_model(extra, upstream_raw, slug)?;
-    let dialect = match extra.dialect.as_str() {
-        "anthropic" => Dialect::Anthropic,
-        "gemini" => Dialect::Gemini,
-        _ => Dialect::OpenAi,
-    };
-    let client = DirectClient::with_endpoint(&extra.id, dialect, &base_url, upstream_model, secret)
+    let client = DirectClient::from_endpoint(endpoint, upstream)
         .map(|c| c.with_request_limits(MODEL_RECEIVE_TIMEOUT, MODEL_MAX_RESPONSE_BYTES))
         .map_err(|err| with_fact(err, ErrorFact::Reason, "provider_config"))?;
-    let scope = pacer_host_scope(&base_url, &extra.id);
     Ok(BuiltDirectClient {
         client,
-        url: base_url,
-        key_env: extra.key_env.clone(),
+        url,
+        key_env,
         pacer_key: (scope, key_hash),
     })
 }
@@ -739,54 +665,55 @@ fn pacer_host_scope(base_url: &str, fallback_provider: &str) -> String {
     }
 }
 
-pub(super) fn resolve_direct_provider(
-    spec: &'static ProviderSpec,
-    upstream: &str,
-    slug: &str,
-    provider_keys: &BTreeMap<String, String>,
-    provider_urls: &BTreeMap<String, String>,
-    redactor: &mut Redactor,
-) -> Result<(DirectClient, String, [u8; 32]), Error> {
-    let raw_key = non_empty_env(spec.key_env).or_else(|| {
-        provider_keys
-            .get(spec.key_env)
-            .filter(|val| !val.is_empty())
-            .cloned()
-    });
-    let Some(raw_key) = raw_key else {
+pub(super) fn resolve_endpoint<'a>(
+    options: &ModelOptions,
+    slug: &'a str,
+) -> Result<(Endpoint, &'a str), Error> {
+    let (id, upstream_raw) = direct_parts(slug)
+        .ok_or_else(|| Error::setup("provider_config", "expected an endpoint/model slug"))?;
+    if options
+        .invalid_endpoint_urls
+        .iter()
+        .any(|bad| bad.eq_ignore_ascii_case(id))
+    {
+        return Err(Error::setup(
+            "provider_config",
+            format!("invalid base URL for endpoint `{id}`"),
+        ));
+    }
+    let endpoint = if let Some(ep) = options
+        .endpoints
+        .iter()
+        .find(|ep| ep.id().eq_ignore_ascii_case(id))
+    {
+        ep.clone()
+    } else if let Some(spec) = harness_client::provider_by_name(id) {
+        // Standalone callers can supply just a built-in slug and an environment key.
+        let key = non_empty_env(&spec.key_env)
+            .map(SecretString::new)
+            .transpose()?;
+        Endpoint::from_provider(spec, key)?
+    } else {
+        return Err(Error::setup(
+            "provider_config",
+            format!("unknown direct model `{slug}`"),
+        ));
+    };
+    if endpoint.key().is_none() && !endpoint.base_url().is_loopback() {
+        let key_env = &endpoint.provider().key_env;
         let err = Error::setup(
             "provider_auth",
             format!(
-                "direct provider model `{slug}` requires `{}` in the environment or credential store",
-                spec.key_env
+                "direct model `{slug}` requires `{key_env}` in the environment or credential store"
             ),
         )
         .with_prose("The model backend credentials are not configured.");
-        let err = with_fact(err, ErrorFact::Name, spec.key_env);
+        let err = with_fact(err, ErrorFact::Name, key_env.as_str());
         return Err(with_fact(err, ErrorFact::Path, slug));
-    };
-    let key_hash: [u8; 32] = Sha256::digest(raw_key.as_bytes()).into();
-    let secret = SecretString::new(raw_key).map_err(|err| {
-        let err = with_fact(err, ErrorFact::Name, spec.key_env);
-        with_fact(err, ErrorFact::Reason, "provider_empty_key")
-    })?;
-    redactor.add_secret(secret.expose_secret());
-    let base_url = provider_urls
-        .get(spec.name)
-        .filter(|val| !val.is_empty())
-        .map_or(spec.base_url, String::as_str);
-    let client = DirectClient::with_endpoint(spec.name, spec.dialect, base_url, upstream, secret)
-        .map(|client| client.with_request_limits(MODEL_RECEIVE_TIMEOUT, MODEL_MAX_RESPONSE_BYTES))
-        .map_err(|err| with_fact(err, ErrorFact::Reason, "provider_config"))?;
-    Ok((client, base_url.to_owned(), key_hash))
-}
-
-fn resolve_extra_url_and_model<'a>(
-    extra: &CustomProviderSpec,
-    upstream_raw: &'a str,
-    slug: &str,
-) -> Result<(String, &'a str), Error> {
-    if extra.id == "runpod" && extra.base_url == "https://api.runpod.ai/v2" {
+    }
+    if endpoint.provider().name == "runpod"
+        && endpoint.base_url().url() == "https://api.runpod.ai/v2"
+    {
         let Some((endpoint_id, model_name)) = upstream_raw.split_once('/') else {
             let err = Error::setup(
                 "provider_config",
@@ -809,9 +736,16 @@ fn resolve_extra_url_and_model<'a>(
             .with_prose("The model backend endpoint URL is incomplete.");
             return Err(with_fact(err, ErrorFact::Reason, "provider_config"));
         }
-        return Ok((format!("https://api.runpod.ai/v2/{ep}/openai/v1"), mdl));
+        let url = BaseUrl::new(&format!("https://api.runpod.ai/v2/{ep}/openai/v1"))?;
+        let route = Endpoint::new(
+            endpoint.id(),
+            Arc::clone(endpoint.provider()),
+            url,
+            endpoint.key().cloned(),
+        )?;
+        return Ok((route, mdl));
     }
-    Ok((extra.base_url.clone(), upstream_raw))
+    Ok((endpoint, upstream_raw))
 }
 
 pub(super) fn resolve_search_rps(cli_rps: Option<f64>) -> Result<Option<f64>, Error> {

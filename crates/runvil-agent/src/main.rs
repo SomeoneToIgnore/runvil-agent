@@ -173,17 +173,12 @@ async fn run_with_credentials(
     no_keyring: bool,
     error_format: ErrorFormat,
 ) -> ExitCode {
-    let mut redactor = Redactor::from_env(
-        request.model.gateway_key.as_deref(),
-        request.model.brave_key.as_deref(),
-    );
-    if let Err(diag) = auth_cmd::inject_stored_credentials(&mut request, no_keyring, &mut redactor)
-    {
-        return render_error(&diag, error_format, &redactor);
-    }
-
+    // Retry from the caller's original options so recovery reads fresh credentials.
     let retry_template = (!no_keyring && request.input != Some(agent_host::InputSource::Stdin))
         .then(|| request.clone());
+    if let Err(diag) = auth_cmd::inject_stored_credentials(&mut request, no_keyring) {
+        return render_error(&diag, error_format, &request.redactor());
+    }
 
     match runtime.execute(request).await {
         Ok(outcome) => finish_run(Ok(outcome), error_format),
@@ -193,15 +188,8 @@ async fn run_with_credentials(
                     .await
                     .is_some()
             {
-                retry_req.model.provider_keys.clear();
-                let mut retry_redactor = Redactor::from_env(
-                    retry_req.model.gateway_key.as_deref(),
-                    retry_req.model.brave_key.as_deref(),
-                );
-                if let Err(diag) =
-                    auth_cmd::inject_stored_credentials(&mut retry_req, false, &mut retry_redactor)
-                {
-                    return render_error(&diag, error_format, &retry_redactor);
+                if let Err(diag) = auth_cmd::inject_stored_credentials(&mut retry_req, false) {
+                    return render_error(&diag, error_format, &retry_req.redactor());
                 }
                 return finish_run(runtime.execute(retry_req).await, error_format);
             }

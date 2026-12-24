@@ -33,7 +33,6 @@ pub use crate::progress::ProgressSnapshot;
 pub use crate::progress::RunCancel;
 pub use crate::progress::RunProgress;
 pub use crate::redact::Redactor;
-pub use crate::runner::CustomProviderSpec;
 pub use crate::runner::HostError;
 pub use crate::runner::HostFailure;
 pub use crate::runner::JournalOptions;

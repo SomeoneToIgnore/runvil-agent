@@ -5,7 +5,6 @@ use std::cmp::Reverse;
 use std::env;
 use std::fmt;
 
-use harness_client::ALL_PROVIDERS;
 use serde_json::{Map, Value};
 
 const REDACTED: &str = "[REDACTED]";
@@ -89,14 +88,10 @@ impl Redactor {
         if let Some(key) = brave_key {
             secrets.push(key.to_owned());
         }
-        if let Some(env_key) = read_env("RUNVIL_GATEWAY_API_KEY") {
-            secrets.push(env_key);
-        }
-        if let Some(brave_env_key) = read_env("BRAVE_API_KEY") {
-            secrets.push(brave_env_key);
-        }
-        for spec in ALL_PROVIDERS {
-            if let Some(provider_key) = read_env(spec.key_env) {
+        // Offline diagnostics also need the Gateway, Brave, Unsloth and
+        // RunPod variables, independently of which routes a run selected.
+        for entry in runvil_keys::catalog() {
+            if let Some(provider_key) = read_env(&entry.key_env) {
                 secrets.push(provider_key);
             }
         }

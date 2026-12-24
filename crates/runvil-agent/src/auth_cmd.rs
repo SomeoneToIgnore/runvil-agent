@@ -10,7 +10,7 @@ use agent_auth::{
     ProviderEntry, VALID_ROLES, VerifyOutcome, catalog, discover_models, find_provider,
     login_openrouter_pkce, read_secret_line, run_console, verify_credential,
 };
-use agent_host::{CustomProviderSpec, HostFailure, Redactor, RunRequest};
+use agent_host::{HostFailure, Redactor, RunRequest};
 use runvil::{Error, ErrorCode, ErrorFact};
 use serde::Serialize;
 use serde_json::Value;
@@ -72,89 +72,19 @@ pub(crate) async fn execute_models(
 pub(crate) fn inject_stored_credentials(
     request: &mut RunRequest,
     no_keyring: bool,
-    redactor: &mut Redactor,
 ) -> Result<(), Diagnostic> {
     let store = CredentialStore::open_default();
-    let include_store = !no_keyring && !request.check && !request.model.offline;
-    let resolved = store.resolve_for_run(include_store).map_err(|err| {
-        Diagnostic::new(
-            ExitKind::Gateway,
-            "auth.store_error",
-            err.to_string(),
-            "Failed to read credentials from local store.",
-            "Run `runvil auth status` to inspect your credential store or pass `--no-keyring`.",
-        )
-    })?;
-
-    for (id, url) in resolved.provider_urls {
-        request.model.provider_urls.entry(id).or_insert(url);
-    }
-    request.model.extra_providers = resolved
-        .extra_endpoints
-        .into_iter()
-        .map(|ep| CustomProviderSpec {
-            id: ep.id,
-            dialect: String::from(ep.dialect),
-            base_url: ep.base_url,
-            key_env: ep.key_env,
+    request
+        .resolve_credentials(&store, no_keyring)
+        .map_err(|err| {
+            Diagnostic::new(
+                ExitKind::Gateway,
+                "auth.store_error",
+                err.to_string(),
+                "Failed to read credentials from local store.",
+                "Run `runvil auth status` to inspect your credential store or pass `--no-keyring`.",
+            )
         })
-        .collect();
-
-    if !include_store {
-        return Ok(());
-    }
-
-    let explicit_cli_or_env_model =
-        request.model.model.is_some() || std::env::var("RUNVIL_MODEL").is_ok_and(|v| !v.is_empty());
-    for (role, target) in resolved.role_models {
-        if role == "default" && explicit_cli_or_env_model {
-            continue;
-        }
-        request
-            .model
-            .stored_role_models
-            .entry(role)
-            .or_insert(target);
-    }
-
-    for (env_name, secret) in resolved.provider_keys {
-        redactor.add_secret(&secret);
-        request
-            .model
-            .provider_keys
-            .entry(env_name)
-            .or_insert(secret);
-    }
-    if request.model.brave_key.is_none()
-        && let Some(brave) = resolved.brave_key
-    {
-        redactor.add_secret(&brave);
-        request.model.brave_key = Some(brave);
-    }
-    if request.model.stored_gateway_url.is_none() {
-        request
-            .model
-            .stored_gateway_url
-            .clone_from(&resolved.gateway_url);
-    }
-    let has_gateway_url = request
-        .model
-        .gateway_url
-        .as_deref()
-        .is_some_and(|v| !v.is_empty())
-        || resolved
-            .gateway_url
-            .as_deref()
-            .is_some_and(|v| !v.is_empty())
-        || std::env::var("RUNVIL_GATEWAY_URL").is_ok_and(|v| !v.is_empty());
-    if has_gateway_url
-        && request.model.gateway_key.is_none()
-        && let Some(gw_key) = resolved.gateway_key
-    {
-        redactor.add_secret(&gw_key);
-        request.model.gateway_key = Some(gw_key);
-    }
-    Ok(())
 }
 
 /// Checks if `failure` is a missing or HTTP-rejected direct provider key in an
@@ -361,7 +291,7 @@ fn run_remove(args: &AuthRemoveArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
 
 fn run_add_endpoint(args: &AuthAddEndpointArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
     let dialect = match args.dialect.trim().to_ascii_lowercase().as_str() {
-        "openai" => CustomDialect::Openai,
+        "openai" => CustomDialect::OpenAi,
         "anthropic" => CustomDialect::Anthropic,
         "gemini" => CustomDialect::Gemini,
         other => {

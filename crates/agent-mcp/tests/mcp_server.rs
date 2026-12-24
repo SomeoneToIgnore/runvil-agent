@@ -540,7 +540,7 @@ async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_
             "mock-ep",
             "Mock Ep",
             &format!("http://{}/v1", llm_mock.addr),
-            agent_auth::CustomDialect::Openai,
+            agent_auth::CustomDialect::OpenAi,
             Some("sk-shared-key-12345"),
         )
         .expect("ep");

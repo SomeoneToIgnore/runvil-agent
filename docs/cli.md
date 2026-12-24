@@ -85,6 +85,8 @@ Routing priority order on live runs:
 3. Explicit Gateway - `--gateway-url <URL>` (or `RUNVIL_GATEWAY_URL`), with `--gateway-key <KEY>` (or `RUNVIL_GATEWAY_API_KEY`).
 4. Local Gateway discovery - reads `<home>/.runvil/run/gateway.json`.
 
+The first segment selects a configured endpoint. The rest names the upstream model, including any nested path such as `google/model` in `openrouter/google/model`. To use Unsloth on another port, set `UNSLOTH_BASE_URL` to the API root, for example `http://127.0.0.1:9999/v1`. Direct requests to loopback servers can omit the API key. Model discovery checks keyless local model servers only when you configure their URL.
+
 Built-in direct provider prefixes (from `providers.toml` in `runvil-keys`):
 
 | Prefix | Env Var |

@@ -946,7 +946,44 @@ mod tests {
     use url::Url;
 
     use super::{ConsoleOptions, saved_response, start_console};
-    use crate::{CredentialStore, CustomDialect};
+    use crate::{CredentialStore, CustomDialect, discover_models};
+
+    #[tokio::test]
+    async fn discovers_custom_loopback_models_without_authentication() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store = CredentialStore::in_memory();
+        let id = format!("test-discovery-{}", addr.port());
+        store
+            .upsert_custom_endpoint(
+                &id,
+                "Local",
+                &format!("http://{addr}/v1/"),
+                CustomDialect::OpenAi,
+                None,
+            )
+            .unwrap();
+        let probe = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = super::read_http_request(&mut stream)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.target, "/v1/models");
+            for header in ["authorization", "x-api-key", "x-goog-api-key"] {
+                assert!(!request.headers.contains_key(header));
+            }
+            let response = super::json_ok(&serde_json::json!({"data": [{"id": "tiny"}]}));
+            super::write_http_response(&mut stream, &response)
+                .await
+                .unwrap();
+        });
+        let results = discover_models(&store, Some(&id)).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].error, None);
+        assert_eq!(results[0].models[0].slug, format!("{id}/tiny"));
+        probe.await.unwrap();
+    }
 
     #[tokio::test]
     async fn save_probes_the_submitted_url_even_when_status_reports_a_different_url() {
@@ -971,7 +1008,7 @@ mod tests {
                 "local-probe",
                 "Local",
                 "http://127.0.0.1:1/unselected",
-                CustomDialect::Openai,
+                CustomDialect::OpenAi,
                 None,
             )
             .unwrap();
@@ -1161,9 +1198,11 @@ mod tests {
             .expect("resolve");
         assert_eq!(
             resolved
-                .provider_keys
-                .get("OPENROUTER_API_KEY")
-                .map(String::as_str),
+                .endpoints
+                .iter()
+                .find(|endpoint| endpoint.id() == "openrouter")
+                .and_then(runvil_client::Endpoint::key)
+                .map(runvil_client::SecretString::expose_secret),
             Some("sk-or-v1-minted-pkce-secret-9999")
         );
 

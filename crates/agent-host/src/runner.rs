@@ -36,7 +36,7 @@ use crate::redact::Redactor;
 use crate::sys;
 use crate::trace::{NoopRecorder, TraceRecorder, TraceRunHeader, TraceTarget};
 
-pub use self::broker::{CustomProviderSpec, ModelOptions, SharedRuntime};
+pub use self::broker::{ModelOptions, SharedRuntime};
 pub use self::journal::{
     JournalOptions, ReplaySpec, configured_journal_path, resolve_journal_path,
 };
@@ -73,6 +73,43 @@ pub struct RunRequest {
 }
 
 impl RunRequest {
+    /// Apply the Host's credential sources before launching a CLI or daemon run.
+    /// An explicit model takes priority over a stored default role.
+    ///
+    /// # Errors
+    /// Returns a store error if settings or credentials cannot be resolved.
+    pub fn resolve_credentials(
+        &mut self,
+        store: &runvil_keys::KeyStore,
+        no_keyring: bool,
+    ) -> Result<(), Error> {
+        if self.check || self.model.offline {
+            return Ok(());
+        }
+        let resolved = store.resolve_for_run(!no_keyring)?;
+        let options = &mut self.model;
+        options.endpoints = resolved.endpoints;
+        options.invalid_endpoint_urls = resolved.invalid_endpoint_urls;
+        if no_keyring {
+            return Ok(());
+        }
+        let explicit = options.model.is_some() || broker::non_empty_env("RUNVIL_MODEL").is_some();
+        for (role, target) in resolved.role_models {
+            if role != "default" || !explicit {
+                options.stored_role_models.entry(role).or_insert(target);
+            }
+        }
+        options.brave_key = options.brave_key.take().or(resolved.brave_key);
+        options.stored_gateway_url = options.stored_gateway_url.take().or(resolved.gateway_url);
+        if [&options.gateway_url, &options.stored_gateway_url]
+            .into_iter()
+            .any(|url| url.as_ref().is_some_and(|url| !url.is_empty()))
+        {
+            options.gateway_key = options.gateway_key.take().or(resolved.gateway_key);
+        }
+        Ok(())
+    }
+
     /// Scrub job metadata and diagnostics with the same configured credentials.
     #[must_use]
     pub fn redactor(&self) -> Redactor {
@@ -80,13 +117,8 @@ impl RunRequest {
             self.model.gateway_key.as_deref(),
             self.model.brave_key.as_deref(),
         );
-        for stored_key in self.model.provider_keys.values() {
-            redactor.add_secret(stored_key);
-        }
-        for provider in &self.model.extra_providers {
-            if let Some(key) = broker::non_empty_env(&provider.key_env) {
-                redactor.add_secret(key);
-            }
+        for key in self.model.endpoints.iter().filter_map(|ep| ep.key()) {
+            redactor.add_secret(key.expose_secret());
         }
         redactor
     }
@@ -1610,7 +1642,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::env;
     use std::fs;
 
     use runvil_journal::{ForkPoint, StopCondition};
@@ -1927,24 +1958,62 @@ mod tests {
 
     #[test]
     fn direct_provider_slug_without_api_key_preserves_prose() {
-        let (spec, upstream) =
-            harness_client::resolve_model_slug("stepfun/step-2").expect("stepfun spec");
-        if env::var_os(spec.key_env).is_none() {
-            let empty = BTreeMap::new();
-            let mut redactor = Redactor::default();
-            let err = broker::resolve_direct_provider(
-                spec,
-                upstream,
-                "stepfun/step-2",
-                &empty,
-                &empty,
-                &mut redactor,
-            )
-            .expect_err("missing STEPFUN_API_KEY should return error");
-            assert_eq!(err.code, ErrorCode::InvalidValue);
-            assert!(err.message.contains(spec.key_env));
-            assert!(!err.prose.is_empty());
+        let options = ModelOptions {
+            endpoints: runvil_keys::KeyStore::in_memory()
+                .resolve_for_run_with_env(false, |_| None)
+                .unwrap()
+                .endpoints,
+            ..Default::default()
+        };
+        let err = broker::resolve_endpoint(&options, "stepfun/step-2").unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidValue);
+        assert!(err.message.contains("STEPFUN_API_KEY"));
+        assert!(!err.prose.is_empty());
+    }
+
+    #[test]
+    fn invalid_override_rejects_only_the_selected_endpoint_including_aliases() {
+        let options = ModelOptions {
+            invalid_endpoint_urls: vec!["gemini".into(), "lab".into()],
+            ..Default::default()
+        };
+        for slug in ["gemini/test", "google/test", "lab/private"] {
+            let err = broker::resolve_endpoint(&options, slug).unwrap_err();
+            assert_eq!(err.facts[&ErrorFact::Reason], "provider_config");
+            assert!(err.message.contains("URL"));
         }
+    }
+
+    #[test]
+    fn endpoint_routes_keep_model_paths_and_local_ports() {
+        let options = ModelOptions {
+            endpoints: runvil_keys::KeyStore::in_memory()
+                .resolve_for_run_with_env(false, |key| match key {
+                    "UNSLOTH_BASE_URL" => Some("http://localhost:9999/v1".into()),
+                    "GEMINI_API_KEY" | "OPENROUTER_API_KEY" | "RUNPOD_API_KEY" => {
+                        Some("test-only".into())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+                .endpoints,
+            ..Default::default()
+        };
+        let route = |slug| broker::resolve_endpoint(&options, slug).unwrap();
+        let (local, model) = route("unsloth-desktop/qwen3");
+        assert_eq!((local.id(), model), ("unsloth", "qwen3"));
+        assert_eq!(local.base_url().url(), "http://localhost:9999/v1");
+        assert!(local.key().is_none());
+        assert_eq!(route("google/model").0.id(), "gemini");
+        assert_eq!(route("openrouter/google/model").1, "google/model");
+        let (pod, model) = route("runpod/lab/team/model");
+        assert_eq!(
+            pod.base_url().url(),
+            "https://api.runpod.ai/v2/lab/openai/v1"
+        );
+        assert_eq!(model, "team/model");
+        assert!(broker::resolve_endpoint(&options, "runpod/model").is_err());
+        assert!(!format!("{options:?}").contains("test-only"));
     }
 
     #[tokio::test]

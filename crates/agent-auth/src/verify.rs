@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use reqwest::Client;
 use runvil_client::{
-    Dialect, DirectClient, ErrorCode, GatewayClient, GatewayEndpoint, ModelInfo, SecretString,
+    BaseUrl, DirectClient, Endpoint, ErrorCode, GatewayClient, ModelInfo, SecretString,
 };
 use runvil_keys::{ProbeKind, ProviderEntry, ProviderKind, validate_http_base, validate_secret};
 use serde::Serialize;
@@ -117,24 +117,16 @@ pub async fn verify_credential(
             probe_special_http(entry, &base, secret).await
         }
         ProbeKind::GatewayModels => {
-            let client =
-                GatewayClient::new(GatewayEndpoint::new(&base)?, SecretString::new(secret)?)
-                    .with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES);
+            let client = GatewayClient::new(BaseUrl::new(&base)?, SecretString::new(secret)?)
+                .with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES);
             Ok(outcome_from_models_result(
                 &entry.display_name,
                 client.fetch_models().await,
             ))
         }
         ProbeKind::OpenaiModels | ProbeKind::AnthropicModels | ProbeKind::GeminiModels => {
-            let dialect = probe_dialect(entry.probe);
-            let client = DirectClient::with_endpoint(
-                &entry.id,
-                dialect,
-                &base,
-                "probe",
-                SecretString::new(secret)?,
-            )?
-            .with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES);
+            let key = SecretString::new(secret)?;
+            let client = direct_probe(entry, BaseUrl::new(&base)?, Some(key))?;
             Ok(outcome_from_models_result(
                 &entry.display_name,
                 client.fetch_models().await,
@@ -143,8 +135,19 @@ pub async fn verify_credential(
     }
 }
 
+fn direct_probe(
+    entry: &ProviderEntry,
+    base: BaseUrl,
+    key: Option<SecretString>,
+) -> Result<DirectClient, Error> {
+    let endpoint = Endpoint::new(&entry.id, entry.model_provider()?, base, key)?;
+    Ok(DirectClient::from_endpoint(endpoint, "probe")?
+        .with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES))
+}
+
 /// Queries `/models` in parallel across configured model/gateway providers
-/// (filtered optionally to `provider_filter`).
+/// (filtered optionally to `provider_filter`). Keyless discovery uses the
+/// loopback Gateway or an explicitly configured loopback model endpoint.
 ///
 /// # Errors
 /// Returns an error for an unknown explicit filter, a failed status listing
@@ -153,19 +156,18 @@ pub async fn discover_models(
     store: &CredentialStore,
     provider_filter: Option<&str>,
 ) -> Result<Vec<ProviderModels>, Error> {
-    let targets: Vec<ProviderEntry> = if let Some(filter) = provider_filter {
-        let (entry, _) = store.lookup_provider(filter)?;
-        vec![entry]
+    let targets = if let Some(filter) = provider_filter {
+        vec![store.lookup_provider(filter)?]
     } else {
         let statuses = store.list_status()?;
         let mut list = Vec::new();
         for status in statuses {
             // Custom endpoints can disappear between listing and lookup.
-            let Ok((entry, _)) = store.lookup_provider(&status.id) else {
+            let Ok((entry, is_custom)) = store.lookup_provider(&status.id) else {
                 continue;
             };
             if matches!(entry.kind, ProviderKind::Model | ProviderKind::Gateway) {
-                list.push(entry);
+                list.push((entry, is_custom));
             }
         }
         list
@@ -173,25 +175,20 @@ pub async fn discover_models(
 
     let mut out = Vec::new();
     let mut tasks = tokio::task::JoinSet::new();
-    for entry in targets {
-        let (base_url, resolved_secret) = match discovery_inputs(store, &entry) {
-            Ok(inputs) => inputs,
-            Err(err) => {
-                out.push(ProviderModels::failed(entry, err.prose));
-                continue;
+    for (entry, is_custom) in targets {
+        match discovery_inputs(store, &entry, is_custom) {
+            Ok(Some((base_url, key))) => {
+                tasks.spawn(fetch_provider_models(entry, base_url, key));
             }
-        };
-        let allow_keyless_gw = entry.kind == ProviderKind::Gateway
-            && resolved_secret.is_none()
-            && GatewayEndpoint::new(&base_url).is_ok_and(|ep| ep.is_loopback());
-        if resolved_secret.is_none() && !allow_keyless_gw {
-            if provider_filter.is_some() {
+            Ok(None) if provider_filter.is_some() => {
                 let message = format!("`{}` is not configured yet", entry.key_env);
                 out.push(ProviderModels::failed(entry, message));
             }
-            continue;
+            Ok(None) => {}
+            Err(err) => {
+                out.push(ProviderModels::failed(entry, err.prose));
+            }
         }
-        tasks.spawn(fetch_provider_models(entry, base_url, resolved_secret));
     }
 
     while let Some(joined) = tasks.join_next().await {
@@ -208,48 +205,45 @@ pub async fn discover_models(
 fn discovery_inputs(
     store: &CredentialStore,
     entry: &ProviderEntry,
-) -> Result<(String, Option<SecretString>), Error> {
-    let secret = match store.resolve_entry(entry)? {
-        Some((value, _)) => Some(SecretString::new(validate_secret(&value)?)?),
-        None => None,
-    };
-    Ok((store.effective_base_url(entry)?, secret))
+    is_custom: bool,
+) -> Result<Option<(BaseUrl, Option<SecretString>)>, Error> {
+    // Resolve one provider at a time so a bad route cannot block other probes.
+    let url = store.effective_base_url(entry)?;
+    let base = BaseUrl::new(&url)?;
+    if let Some((value, _)) = store.resolve_entry(entry)? {
+        let key = SecretString::new(validate_secret(&value)?)?;
+        return Ok(Some((base, Some(key))));
+    }
+    if !base.is_loopback() || entry.kind == ProviderKind::Search {
+        return Ok(None);
+    }
+    // Saved overrides differ from the catalog default. An explicit environment
+    // override can also select the exact same URL as the default.
+    let explicit = entry.kind == ProviderKind::Gateway
+        || is_custom
+        || url != entry.base_url
+        || std::env::var(&entry.url_env).is_ok_and(|value| value == url);
+    Ok(explicit.then_some((base, None)))
 }
 
 async fn fetch_provider_models(
     entry: ProviderEntry,
-    base_url: String,
+    base_url: BaseUrl,
     secret_opt: Option<SecretString>,
 ) -> ProviderModels {
     let result = match entry.kind {
-        ProviderKind::Gateway => match GatewayEndpoint::new(&base_url) {
-            Ok(ep) => {
-                let client = match secret_opt {
-                    Some(sec) => GatewayClient::new(ep, sec),
-                    None => GatewayClient::keyless(ep),
-                }
-                .with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES);
-                client.fetch_models().await
+        ProviderKind::Gateway => {
+            let client = match secret_opt {
+                Some(sec) => GatewayClient::new(base_url, sec),
+                None => GatewayClient::keyless(base_url),
             }
+            .with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES);
+            client.fetch_models().await
+        }
+        ProviderKind::Model => match direct_probe(&entry, base_url, secret_opt) {
+            Ok(client) => client.fetch_models().await,
             Err(err) => Err(err),
         },
-        ProviderKind::Model => {
-            let dialect = probe_dialect(entry.probe);
-            match secret_opt {
-                Some(sec) => {
-                    match DirectClient::with_endpoint(&entry.id, dialect, &base_url, "probe", sec) {
-                        Ok(client) => {
-                            client
-                                .with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES)
-                                .fetch_models()
-                                .await
-                        }
-                        Err(err) => Err(err),
-                    }
-                }
-                None => return ProviderModels::failed(entry, String::from("missing API key")),
-            }
-        }
         ProviderKind::Search => {
             return ProviderModels {
                 provider_id: entry.id,
@@ -295,17 +289,6 @@ fn to_discovered(provider_id: &str, info: ModelInfo) -> DiscoveredModel {
         kind,
         context: info.context.map(std::num::NonZeroU32::get),
         max_output: info.max_output.map(std::num::NonZeroU32::get),
-    }
-}
-
-const fn probe_dialect(probe: ProbeKind) -> Dialect {
-    match probe {
-        ProbeKind::AnthropicModels => Dialect::Anthropic,
-        ProbeKind::GeminiModels => Dialect::Gemini,
-        ProbeKind::OpenaiModels
-        | ProbeKind::OpenrouterKey
-        | ProbeKind::BraveSearch
-        | ProbeKind::GatewayModels => Dialect::OpenAi,
     }
 }
 
@@ -400,5 +383,42 @@ async fn probe_special_http(
                 entry.display_name
             ),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::discovery_inputs;
+    use crate::{CredentialStore, find_provider};
+
+    #[test]
+    fn default_loopback_gateway_still_supports_keyless_discovery() {
+        let store = CredentialStore::in_memory();
+        let mut entry = find_provider("gateway").unwrap().clone();
+        entry.key_env = "RUNVIL_TEST_DISCOVERY_GATEWAY_KEY".into();
+        entry.url_env = "RUNVIL_TEST_DISCOVERY_GATEWAY_URL".into();
+        let (base, key) = discovery_inputs(&store, &entry, false).unwrap().unwrap();
+        assert!(base.is_loopback());
+        assert!(key.is_none());
+    }
+
+    #[test]
+    fn keyless_discovery_requires_an_explicit_loopback_url() {
+        let store = CredentialStore::in_memory();
+        let mut entry = find_provider("unsloth").unwrap().clone();
+        entry.key_env = "RUNVIL_TEST_DISCOVERY_KEY".into();
+        entry.url_env = "RUNVIL_TEST_DISCOVERY_URL".into();
+        assert!(discovery_inputs(&store, &entry, false).unwrap().is_none());
+
+        store
+            .set_base_url(&entry.id, Some("http://[::1]:12345/v1"))
+            .unwrap();
+        assert!(discovery_inputs(&store, &entry, false).unwrap().is_some());
+
+        store
+            .set_base_url(&entry.id, Some("https://localhost.example.test/v1"))
+            .unwrap();
+        assert!(discovery_inputs(&store, &entry, false).unwrap().is_none());
+        assert!(discovery_inputs(&store, &entry, true).unwrap().is_none());
     }
 }

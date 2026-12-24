@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use agent_auth::{CredentialStore, discover_models};
 use agent_host::{
-    CustomProviderSpec, Diagnostic, InputSource, InspectKind, InspectQuery, JournalOptions,
-    ModelOptions, PluginOptions, Redactor, ReplaySpec, RunOutcome, RunRequest, SharedRuntime,
-    inspect_run_json, list_runs_json,
+    Diagnostic, InputSource, InspectKind, InspectQuery, JournalOptions, ModelOptions,
+    PluginOptions, Redactor, ReplaySpec, RunOutcome, RunRequest, SharedRuntime, inspect_run_json,
+    list_runs_json,
 };
 use runvil::harness::RunId;
 use runvil_journal::{ForkPoint, StopCondition};
@@ -831,76 +831,14 @@ fn inject_credentials(
     args: &Map<String, Value>,
 ) -> Result<(), ToolOutcome> {
     let no_keyring = ctx.no_keyring || optional_bool(args, "no_keyring").unwrap_or(false);
-    let include_store = !no_keyring && !request.check && !request.model.offline;
     let store = ctx.open_store();
-    let resolved = store.resolve_for_run(include_store).map_err(|err| {
+    request.resolve_credentials(&store, no_keyring).map_err(|err| {
         ToolOutcome::err(
             "auth.store_error",
             err.to_string(),
             "Run `runvil auth status` to inspect your credential store or pass `no_keyring: true`.",
         )
-    })?;
-
-    for (id, url) in resolved.provider_urls {
-        request.model.provider_urls.entry(id).or_insert(url);
-    }
-    request.model.extra_providers = resolved
-        .extra_endpoints
-        .into_iter()
-        .map(|ep| CustomProviderSpec {
-            id: ep.id,
-            dialect: String::from(ep.dialect),
-            base_url: ep.base_url,
-            key_env: ep.key_env,
-        })
-        .collect();
-
-    if !include_store {
-        return Ok(());
-    }
-
-    let explicit_model =
-        request.model.model.is_some() || std::env::var("RUNVIL_MODEL").is_ok_and(|v| !v.is_empty());
-    for (role, target) in resolved.role_models {
-        if role == "default" && explicit_model {
-            continue;
-        }
-        request
-            .model
-            .stored_role_models
-            .entry(role)
-            .or_insert(target);
-    }
-    for (env_name, secret) in resolved.provider_keys {
-        request
-            .model
-            .provider_keys
-            .entry(env_name)
-            .or_insert(secret);
-    }
-    if request.model.brave_key.is_none() {
-        request.model.brave_key = resolved.brave_key;
-    }
-    if request.model.stored_gateway_url.is_none() {
-        request
-            .model
-            .stored_gateway_url
-            .clone_from(&resolved.gateway_url);
-    }
-    let has_gw = request
-        .model
-        .gateway_url
-        .as_deref()
-        .is_some_and(|v| !v.is_empty())
-        || resolved
-            .gateway_url
-            .as_deref()
-            .is_some_and(|v| !v.is_empty())
-        || std::env::var("RUNVIL_GATEWAY_URL").is_ok_and(|v| !v.is_empty());
-    if has_gw && request.model.gateway_key.is_none() {
-        request.model.gateway_key = resolved.gateway_key;
-    }
-    Ok(())
+    })
 }
 
 fn parse_stop_condition(
