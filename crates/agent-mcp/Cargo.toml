@@ -1,6 +1,6 @@
 [package]
 name = "agent-mcp"
-description = "Streamable HTTP MCP daemon, shared Brave Search multiplexer, and stdio bridge for Runvil"
+description = "Streamable HTTP MCP daemon, background jobs and stdio bridge for Runvil"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -24,7 +24,6 @@ runvil-client.workspace = true
 runvil-journal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

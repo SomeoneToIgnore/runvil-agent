@@ -41,6 +41,7 @@ For JSON objects, use `--input` or `--input-file data.json`.
 - Use `engine/tasks` for `tasks.fanout`, `urls` for `urls.parse`, and `std/read` for a single tool.
 - `runvil doc cli` covers setup and debugging. Use `runvil <command> --help` for flags.
 - Use `endpoint/model` to select a direct model. For a local Unsloth server on another port, set `UNSLOTH_BASE_URL` to its API root, such as `http://localhost:9999/v1`.
+- Direct `web/search` uses the Web Plugin's shared limiter per Brave key. Trusted Plugins receiving the run's resources can read the key. Start a new run to use a rotated key.
 - `runvil auth set <PROVIDER> --verify` checks the key before saving. Supply `--url <URL>` to test a specific endpoint. Canceling an OpenRouter login with Ctrl+C exits with code `4`.
 
 ## Debug a recorded run

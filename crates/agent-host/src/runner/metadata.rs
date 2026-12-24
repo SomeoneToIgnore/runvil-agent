@@ -39,8 +39,11 @@ impl EndpointId {
     }
 
     pub(super) fn brave(options: &ModelOptions) -> Result<Self, Error> {
-        let base = options.brave_url();
-        let url = GatewayEndpoint::new(base.as_deref().unwrap_or(DEFAULT_BRAVE_BASE_URL))?;
+        let base = options
+            .stored_brave_url
+            .as_deref()
+            .unwrap_or(DEFAULT_BRAVE_BASE_URL);
+        let url = GatewayEndpoint::new(base)?;
         Self::new(url.url())
     }
 }

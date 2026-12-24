@@ -1,7 +1,7 @@
 //! End-to-end integration tests for `agent-mcp`: protocol negotiation, harness
 //! quirk hardening, tool schema audit, multi-hour background jobs, disconnect
 //! survival, explicit cancel, windowed journal forensics, and 5-way concurrent
-//! rate-limit + Brave Search multiplexing.
+//! rate limiting and direct Brave Search.
 
 #![expect(
     clippy::expect_used,
@@ -213,6 +213,14 @@ async fn protocol_negotiation_and_http_harness_quirks() {
         .expect("json");
     assert_eq!(health["status"], "ok");
     assert_eq!(health["active_jobs"], 0);
+
+    let retired = client
+        .post(format!("{}/internal/web_search", handle.base_url()))
+        .json(&json!({"query": "retired"}))
+        .send()
+        .await
+        .expect("retired search route");
+    assert_eq!(retired.status(), reqwest::StatusCode::NOT_FOUND);
 
     for path in ["/mcp", "/mcp/"] {
         let resp = client
@@ -564,7 +572,7 @@ fn assert_job_routes(requests: &[String]) {
 
 // Run just this test in a clean process. Provider and Brave environment
 // settings otherwise override the test vault, even with credentials_dir set.
-fn run_isolated_jobs() {
+fn run_isolated_jobs(test: &str, check_models: impl FnOnce(&[String])) {
     let home = TempDir::new().expect("isolated home");
     let requests = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&requests);
@@ -578,10 +586,7 @@ fn run_isolated_jobs() {
     });
     let origin = format!("http://{}", llm_mock.addr);
     let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
-        .args([
-            "--exact",
-            "five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_plane",
-        ])
+        .args(["--exact", test])
         .env_clear()
         .envs(
             [
@@ -605,13 +610,32 @@ fn run_isolated_jobs() {
         .expect("isolated MCP fixture");
     llm_mock.stop();
     assert!(child.status.success(), "{child:?}");
-    assert_job_routes(&requests.lock().expect("log"));
+    check_models(&requests.lock().expect("log"));
+}
+
+async fn assert_control_plane(client: &reqwest::Client, handle: &ServerHandle, sid: &str) {
+    let (status, _, raw) = tokio::time::timeout(
+        Duration::from_secs(5),
+        post_rpc(
+            client,
+            &handle.mcp_url(),
+            Some(sid),
+            &json!({"jsonrpc": "2.0", "id": 999, "method": "tools/list"}),
+        ),
+    )
+    .await
+    .expect("control plane blocked");
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert!(serde_json::from_str::<Value>(&raw).expect("list")["result"]["tools"].is_array());
 }
 
 #[tokio::test]
 async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_plane() {
     let Ok(origin) = std::env::var("RUNVIL_TEST_LLM_ORIGIN") else {
-        run_isolated_jobs();
+        run_isolated_jobs(
+            "five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_plane",
+            assert_job_routes,
+        );
         return;
     };
     let temp = TempDir::new().expect("tempdir");
@@ -730,19 +754,7 @@ async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_
     tokio::time::timeout(Duration::from_secs(20), waiting.notified())
         .await
         .expect("fifth search");
-    let (status, _, raw) = tokio::time::timeout(
-        Duration::from_secs(5),
-        post_rpc(
-            &client,
-            &handle.mcp_url(),
-            Some(&sid),
-            &json!({"jsonrpc": "2.0", "id": 999, "method": "tools/list"}),
-        ),
-    )
-    .await
-    .expect("control plane blocked");
-    assert_eq!(status.as_u16(), 200);
-    assert!(serde_json::from_str::<Value>(&raw).expect("list")["result"]["tools"].is_array());
+    assert_control_plane(&client, &handle, &sid).await;
     configure(ROTATED_KEY);
     release.send(()).expect("release search");
 
@@ -799,6 +811,202 @@ async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_
 
     handle.shutdown().await;
     brave_mock.stop();
+}
+
+const BRAVE_A: &str = "BSA-first-search-only";
+const BRAVE_B: &str = "BSA-next-search-only";
+const BRAVE_PATH: &str = "private-brave-deployment";
+
+fn assert_brave_sends(calls: &[(Instant, String)]) {
+    let mut queries = Vec::new();
+    for (i, (_, raw)) in calls.iter().enumerate() {
+        let (request, headers) = raw.split_once("\r\n").expect("request line");
+        let target = request.strip_prefix("GET ").expect("Brave GET");
+        let (path, _) = target.split_once(' ').expect("request target");
+        let url = reqwest::Url::parse(&format!("http://localhost{path}")).expect("URL");
+        assert_eq!(url.path(), format!("/{BRAVE_PATH}/web/search"));
+        let params: BTreeMap<_, _> = url.query_pairs().collect();
+        assert_eq!(params["count"], "3"); // Brave overfetches for one cleaned result.
+        queries.push(params["q"].to_string());
+        let tokens: Vec<_> = headers
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("x-subscription-token")
+                    .then(|| value.trim())
+            })
+            .collect();
+        let expected = match params["q"].as_ref() {
+            "next" | "rejected" => BRAVE_B,
+            _ => BRAVE_A,
+        };
+        assert!(
+            matches!(tokens.as_slice(), [token] if *token == expected),
+            "unexpected credential on send {i}: {}",
+            params["q"]
+        );
+        assert!(
+            !headers
+                .lines()
+                .any(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+        );
+    }
+    assert_eq!(calls.len(), 8);
+    queries[..5].sort_unstable();
+    assert_eq!(
+        queries,
+        [
+            "job2", "job3", "job4", "job5", "job6", "again", "next", "rejected"
+        ]
+    );
+    // Allow loopback scheduling jitter, but catch both bursts and the 1 RPS default.
+    for pair in calls[..5].windows(2) {
+        let gap = pair[1].0.duration_since(pair[0].0);
+        assert!(gap >= Duration::from_millis(160), "5 RPS gap: {gap:?}");
+    }
+    let span = calls[4].0.duration_since(calls[0].0);
+    assert!(span < Duration::from_secs(2), "5 RPS span: {span:?}");
+}
+
+fn assert_search_error(reply: &Value, expected: &str) {
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let text = reply.to_string();
+    assert!(text.contains(expected), "{text}");
+    for private in [BRAVE_A, BRAVE_B, BRAVE_PATH] {
+        assert!(!text.contains(private), "private Brave data in MCP error");
+    }
+}
+
+#[tokio::test]
+async fn five_search_only_jobs_share_brave_spacing_and_pin_credentials() {
+    if std::env::var_os("RUNVIL_TEST_LLM_ORIGIN").is_none() {
+        run_isolated_jobs(
+            "five_search_only_jobs_share_brave_spacing_and_pin_credentials",
+            |requests| assert!(requests.is_empty(), "unexpected model call"),
+        );
+        return;
+    }
+    let temp = TempDir::new().expect("tempdir");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&calls);
+    let (gate, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+    let ok = http_ok("application/json", r#"{"web":{"results":[]}}"#);
+    let success = ok.clone();
+    let brave = MockHttp::start(move |mut stream| {
+        let Some(raw) = read_req(&mut stream) else {
+            return;
+        };
+        let rejected = raw.contains("q=rejected");
+        let first_wave = {
+            let mut sends = log.lock().expect("search log");
+            sends.push((Instant::now(), raw));
+            sends.len() <= 5
+        };
+        if first_wave {
+            let _ = gate.send(stream);
+        } else if rejected {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\nrejected {BRAVE_B} at /{BRAVE_PATH}/web/search"
+            );
+        } else {
+            let _ = stream.write_all(&success);
+        }
+    });
+
+    let creds = temp.path().join("creds");
+    let store = agent_auth::CredentialStore::open_vault_only(creds.clone());
+    store.set("brave", BRAVE_A).expect("initial key");
+    store
+        .set_base_url(
+            "brave",
+            Some(&format!("http://{}/{BRAVE_PATH}", brave.addr)),
+        )
+        .expect("Brave URL");
+    let prompt = temp.path().join("search.md");
+    std::fs::write(
+        &prompt,
+        "---\nname: search\ndescription: Search only\nrunvil: 0\nuses: [web]\n---\n\n\
+         ## Go\n\n```lua\n\
+         local function search(q)\n\
+           return json.decode(tools.call('web/search', {query = q, count = 1})).query\n\
+         end\n\
+         local result = search(args.text)\n\
+         if args.text == 'job2' then assert(search('again') == 'again') end\n\
+         return result\n\
+         ```\n",
+    )
+    .expect("write search prompt");
+    let handle = start_server(ServeOptions {
+        port: 0,
+        search_rps: Some(5.0),
+        credentials_dir: Some(creds.clone()),
+        publish_daemon_file: false,
+        ..ServeOptions::default()
+    })
+    .await
+    .expect("start");
+    let client = loopback_client();
+    let (sid, _) = init_session(&client, &handle).await;
+    // Select direct routing without letting model pacing space the searches.
+    let run = |id, input: &str, no_keyring: bool| {
+        call_tool(
+            &client,
+            &handle,
+            &sid,
+            id,
+            "runvil_run",
+            json!({"prompt": prompt, "input": input, "model": "openai/unused",
+                   "no_keyring": no_keyring, "wait_seconds": 30}),
+        )
+    };
+    let start = tokio::sync::Barrier::new(5);
+    let job = |id| {
+        let input = format!("job{id}");
+        let call = run(id, &input, false);
+        let ready = start.wait();
+        async move {
+            ready.await;
+            let reply = call.await;
+            assert_eq!(
+                reply["result"]["structuredContent"]["output"], input,
+                "{reply}"
+            );
+        }
+    };
+    // Hold every first response until all five Hosts are live. Job 2 searches
+    // again only after rotation, using its original resource.
+    let rotate = async {
+        let mut pending = Vec::new();
+        for _ in 0..5 {
+            pending.push(waiting.recv().await.expect("blocked search"));
+        }
+        assert_control_plane(&client, &handle, &sid).await;
+        store.set("brave", BRAVE_B).expect("rotate Brave key");
+        for mut stream in pending {
+            stream.write_all(&ok).expect("release search");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(job(2), job(3), job(4), job(5), job(6), rotate);
+    })
+    .await
+    .expect("five searches");
+    let next = run(8, "next", false).await;
+    assert_eq!(
+        next["result"]["structuredContent"]["output"], "next",
+        "{next}"
+    );
+    assert_search_error(&run(9, "rejected", false).await, "403");
+    let missing = "the host offers no web search";
+    assert_search_error(&run(10, "environment", true).await, missing);
+    assert!(store.remove("brave").expect("remove Brave key"));
+    assert_search_error(&run(11, "removed", false).await, missing);
+    std::fs::write(creds.join("credentials.vault.toml"), "[").expect("break vault");
+    assert_search_error(&run(12, "environment", true).await, missing);
+    handle.shutdown().await;
+    brave.stop();
+    assert_brave_sends(&calls.lock().expect("search log"));
 }
 
 #[tokio::test]

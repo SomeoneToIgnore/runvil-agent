@@ -95,7 +95,11 @@ impl SharedRuntime {
         mut options: ModelOptions,
         mut redactor: Redactor,
     ) -> Result<ModelOptions, Error> {
-        let Some(policy) = self.credentials.clone().filter(|_| !options.offline) else {
+        if options.offline {
+            return Ok(options);
+        }
+        let Some(policy) = self.credentials.clone() else {
+            options.capture_brave_env(broker::non_empty_env);
             return Ok(options);
         };
         tokio::task::spawn_blocking(move || {
@@ -327,12 +331,7 @@ impl Services {
                 if EndpointId::brave(options)? != *endpoint {
                     return Err(conflict("web search endpoint changed"));
                 }
-                broker::direct_search(
-                    options,
-                    self.search_rps,
-                    &mut self.redactor.clone(),
-                    &self.runtime,
-                )?
+                broker::direct_search(options, self.search_rps, &mut self.redactor.clone())?
             }
         };
         resource.ok_or_else(Error::unavailable)

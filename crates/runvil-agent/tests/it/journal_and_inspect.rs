@@ -2,8 +2,9 @@
 //! breakpoints, divergence handling, lock contention, and token usage inspection.
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use harness_client::TokioTimer;
@@ -13,7 +14,7 @@ use runvil_journal::{Journal, Launch};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::common::{MockGateway, bin};
+use crate::common::{MockGateway, MockHttpServer, bin, http_ok_response, read_http_request};
 
 const PIPELINE_PROMPT: &str = "\
 ---
@@ -159,6 +160,138 @@ fn recorded_gateway_roles_survive_offline_replay_and_reject_live_rerouting() {
     assert!(String::from_utf8_lossy(&conflict.stderr).contains("role changed"));
     assert_eq!(other.chat_count(), 0);
     other.stop();
+}
+
+const BRAVE_PATH: &str = "private-brave-deployment-canary";
+const ORIGINAL_KEY: &str = "BSA-original-brave-canary";
+const ROTATED_KEY: &str = "BSA-rotated-brave-canary";
+
+fn assert_brave_redacted(text: &str) {
+    for canary in [ORIGINAL_KEY, ROTATED_KEY, BRAVE_PATH] {
+        assert!(!text.contains(canary), "leaked {canary}");
+    }
+}
+
+fn brave_recorder(tx: mpsc::Sender<String>) -> MockHttpServer {
+    MockHttpServer::start(move |mut stream| {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (headers, _) = read_http_request(&mut stream).unwrap_or_default();
+        tx.send(headers).unwrap();
+        let body = r#"{"web":{"results":[]}}"#;
+        let _ = stream.write_all(&http_ok_response("application/json", body));
+    })
+}
+
+fn assert_brave_requests(requests: &mpsc::Receiver<String>, expected: &[(&str, &str)]) {
+    let sent: Vec<_> = requests.try_iter().collect();
+    assert_eq!(sent.len(), expected.len());
+    for (headers, &(query, key)) in sent.iter().zip(expected) {
+        let line = headers.lines().next().unwrap();
+        assert!(line.starts_with(&format!("GET /{BRAVE_PATH}/web/search?")));
+        assert!(line.contains(&format!("q={query}")));
+        let token = headers.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("x-subscription-token")
+                .then(|| value.trim())
+        });
+        assert_eq!(token, Some(key));
+    }
+}
+
+#[tokio::test]
+async fn direct_brave_replay_defers_credentials_and_pins_deployment_and_rate() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("brave.md"),
+        "---\nname: brave\ndescription: Replay direct search\nrunvil: 0\nuses: [web]\n---\n\n\
+         ## Saved\n\n```lua\nvar.first = json.decode(tools.call('web/search', {query = 'first'})).query\n```\n\n\
+         ## Suffix\n\n```lua\nreturn var.first .. ':' .. json.decode(tools.call('web/search', {query = 'second'})).query\n```\n",
+    ).unwrap();
+    let (tx, requests) = mpsc::channel();
+    let server = brave_recorder(tx);
+    let origin = format!("http://{}", server.addr());
+    let endpoint = format!("{origin}/{BRAVE_PATH}");
+    let run = |args: &[&str], vault: &Path, url: &str, error: Option<&str>| {
+        let mut cmd = bin();
+        for entry in agent_auth::catalog() {
+            cmd.env_remove(&entry.key_env).env_remove(&entry.url_env);
+        }
+        let output = cmd
+            .current_dir(dir)
+            .env("RUNVIL_CREDENTIALS_DIR", vault)
+            .env("BRAVE_SEARCH_BASE_URL", url)
+            .env("OPENAI_BASE_URL", format!("{origin}/unused/v1"))
+            .env("RUNVIL_SEARCH_RPS", "2")
+            .env("NO_PROXY", "*")
+            .env_remove("RUNVIL_MODEL")
+            .env_remove("RUNVIL_INCLUDE_DIRS")
+            .args(args)
+            .args(["--no-user-plugins", "--no-system-plugins"])
+            .args(["--error-format", "json"])
+            .args(["--journal", "brave.db", "--trace", "trace.jsonl"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_brave_redacted(&stderr);
+        assert_eq!(output.status.success(), error.is_none(), "{stderr}");
+        if let Some(code) = error {
+            let diagnostic: Value = serde_json::from_str(&stderr).unwrap();
+            assert_eq!(diagnostic["code"], code, "{stderr}");
+        } else {
+            assert_eq!(output.stdout, b"first:second\n");
+        }
+        let trace = fs::read_to_string(dir.join("trace.jsonl")).unwrap();
+        assert!(trace.contains("run_end"));
+        assert_brave_redacted(&trace);
+    };
+
+    let store = agent_auth::CredentialStore::open_vault_only(dir.into());
+    store.set("brave", ORIGINAL_KEY).unwrap();
+    let record = ["run", "brave.md", "--model=openai/unused", "--search-rps=5"];
+    run(&record, dir, &endpoint, None);
+    assert_brave_requests(
+        &requests,
+        &[("first", ORIGINAL_KEY), ("second", ORIGINAL_KEY)],
+    );
+
+    let broken = TempDir::new().unwrap();
+    fs::write(broken.path().join("credentials.vault.toml"), "[").unwrap();
+    run(&["replay", "1"], broken.path(), &endpoint, None);
+    assert_brave_requests(&requests, &[]);
+
+    let suffix = ["replay", "1", "--until-before", "Suffix"];
+    store.set("brave", ROTATED_KEY).unwrap();
+    let overridden = [&suffix[..], &["--search-rps=8"]].concat();
+    for args in [&suffix[..], &overridden] {
+        run(args, dir, &endpoint, None);
+        assert_brave_requests(&requests, &[("second", ROTATED_KEY)]);
+    }
+    run(&suffix, broken.path(), &endpoint, Some("auth.store_error"));
+    run(
+        &suffix,
+        dir,
+        &format!("{endpoint}/changed"),
+        Some("journal.route_conflict"),
+    );
+    assert_brave_requests(&requests, &[]);
+
+    let journal = Journal::open_existing(&dir.join("brave.db"))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut rates = Vec::new();
+    for run in journal.runs().await.unwrap() {
+        let manifest = journal.manifest(run.id).await.unwrap().unwrap();
+        assert_brave_redacted(&manifest.to_string());
+        assert_brave_redacted(run.result.as_deref().unwrap_or_default());
+        let agent = &manifest["agent"];
+        assert_eq!(agent["routes"]["brave"]["origin"], origin);
+        rates.push(agent["activation"]["search_rps"].as_f64().unwrap());
+    }
+    assert_eq!(rates, [5.0, 5.0, 5.0, 8.0, 5.0, 5.0]);
 }
 
 #[test]

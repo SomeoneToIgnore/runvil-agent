@@ -116,6 +116,7 @@ impl ModelOptions {
         let resolved = store.resolve_for_run(!no_keyring)?;
         self.endpoints = resolved.endpoints;
         self.invalid_endpoint_urls = resolved.invalid_endpoint_urls;
+        self.capture_brave_env(broker::non_empty_env);
         if no_keyring {
             return Ok(());
         }
@@ -126,9 +127,7 @@ impl ModelOptions {
             }
         }
         self.brave_key = self.brave_key.take().or(resolved.brave_key);
-        if self.stored_brave_url.is_none()
-            && (self.brave_key.is_some() || broker::non_empty_env("BRAVE_API_KEY").is_some())
-        {
+        if self.stored_brave_url.is_none() && self.brave_key.is_some() {
             self.stored_brave_url =
                 Some(store.effective_base_url(runvil_keys::find_provider("brave")?)?);
         }
@@ -572,8 +571,8 @@ pub async fn execute(request: RunRequest) -> Result<RunOutcome, HostFailure> {
 }
 
 /// Executes, checks, or replays a Runvil prompt using a process-wide
-/// [`SharedRuntime`] (sharing the direct broker, optional loopback web-search
-/// proxy, and in-process journal path locking), external [`RunCancel`], and
+/// [`SharedRuntime`] (sharing the direct broker, loaded Plugins and
+/// in-process journal path locking), external [`RunCancel`], and
 /// optional live [`RunProgress`] observer.
 ///
 /// Unlike [`execute`], this does not install per-run OS signal cancellation
@@ -2317,24 +2316,22 @@ mod tests {
         );
 
         let mut redactor = Redactor::default();
+        let mut options = ModelOptions::default();
         assert!(
-            broker::resolve_brave_web_search_with(None, None, &mut redactor, |_| None)
+            broker::direct_search(&options, None, &mut redactor)
                 .unwrap()
                 .is_none()
         );
-
-        let resource = broker::resolve_brave_web_search_with(
-            Some("override-brave-key-99"),
-            Some(3.0),
-            &mut redactor,
-            |k| match k {
-                "BRAVE_API_KEY" => Some(String::from("ignored-env-brave-key")),
-                "BRAVE_SEARCH_BASE_URL" => Some(String::from("http://127.0.0.1:18080/res/v1/")),
-                _ => None,
-            },
-        )
-        .unwrap()
-        .expect("expected brave resource");
+        options.brave_key = Some("override-brave-key-99".into());
+        options.stored_brave_url = Some("https://saved.invalid".into());
+        options.capture_brave_env(|k| match k {
+            "BRAVE_API_KEY" => Some("ignored-env-brave-key".into()),
+            "BRAVE_SEARCH_BASE_URL" => Some("http://127.0.0.1:18080/res/v1/".into()),
+            _ => None,
+        });
+        let resource = broker::direct_search(&options, Some(3.0), &mut redactor)
+            .unwrap()
+            .expect("expected brave resource");
         assert!(resource.is_brave());
         assert_eq!(
             redactor.redact_str("leaked override-brave-key-99!"),
@@ -2342,13 +2339,12 @@ mod tests {
         );
         let serialized = serde_json::to_value(&resource).unwrap();
         assert_eq!(serialized["provider"], json!("brave"));
+        assert_eq!(serialized["base_url"], "http://127.0.0.1:18080/res/v1");
+        assert_eq!(serialized["api_key"], "override-brave-key-99");
         assert_eq!(serialized["max_rps"], json!(3.0));
 
-        let bad_base =
-            broker::resolve_brave_web_search_with(Some("key"), None, &mut redactor, |k| {
-                (k == "BRAVE_SEARCH_BASE_URL").then(|| String::from("ftp://bad.example.com"))
-            })
-            .unwrap_err();
+        options.stored_brave_url = Some("ftp://bad.example.com".into());
+        let bad_base = broker::direct_search(&options, None, &mut redactor).unwrap_err();
         assert!(!bad_base.prose.is_empty());
     }
 

@@ -1,5 +1,5 @@
 //! Localhost `127.0.0.1` `hyper` 1.x Streamable HTTP MCP server with
-//! `TCP_NODELAY`, DNS-rebinding guards, live-reloading Brave Search proxy,
+//! `TCP_NODELAY`, DNS-rebinding guards,
 //! `daemon.json` publication, and active-job-safe idle shutdown.
 
 use std::convert::Infallible;
@@ -23,7 +23,6 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use hyper_util::server::graceful::GracefulShutdown;
-use runvil_client::{SearchRequest, SecretString};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq as _;
 use tokio::net::TcpListener;
@@ -36,7 +35,6 @@ use crate::protocol::{
     is_streaming_tool_call, is_supported_protocol_version, jsonrpc_error, progress_notification,
     serialize_json_safe,
 };
-use crate::search_proxy::SearchProxy;
 use crate::tools::ToolContext;
 
 const MAX_POST_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -54,7 +52,7 @@ pub struct ServeOptions {
     pub port: u16,
     /// Optional idle shutdown window (seconds) once `active_jobs == 0`.
     pub idle_timeout_secs: Option<u64>,
-    /// Optional default global Brave Search RPS limit across all concurrent runs.
+    /// Optional per-key search rate passed to the Web Plugin for each run.
     pub search_rps: Option<f64>,
     /// Disable OS keyring / encrypted vault credential reads.
     pub no_keyring: bool,
@@ -131,10 +129,8 @@ struct DaemonState {
     started_at: Instant,
     build_id: String,
     daemon_token: String,
-    search_token: String,
     sessions: Arc<SessionStore>,
     tools: Arc<ToolContext>,
-    search_proxy: Arc<SearchProxy>,
     last_activity_secs: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -168,26 +164,15 @@ pub async fn start_server(options: ServeOptions) -> Result<ServerHandle, McpErro
     let port = addr.port();
 
     let daemon_token = random_hex(24);
-    let search_token = random_hex(24);
     let build_id = current_build_id();
 
-    let search_secret =
-        SecretString::new(search_token.clone()).map_err(|err| McpError::Config(err.message))?;
-    let proxy_url = format!("http://127.0.0.1:{port}/internal/web_search");
-    let runtime = SharedRuntime::new().with_direct_web_search_proxy(proxy_url, search_secret);
-    let jobs = JobRegistry::new();
     let tools = Arc::new(ToolContext {
-        runtime,
-        jobs,
+        runtime: SharedRuntime::new(),
+        jobs: JobRegistry::new(),
         no_keyring: options.no_keyring,
         default_search_rps: options.search_rps,
-        credentials_dir: options.credentials_dir.clone(),
+        credentials_dir: options.credentials_dir,
     });
-    let search_proxy = Arc::new(SearchProxy::new(
-        options.search_rps,
-        options.no_keyring,
-        options.credentials_dir,
-    ));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let state = Arc::new(DaemonState {
@@ -195,10 +180,8 @@ pub async fn start_server(options: ServeOptions) -> Result<ServerHandle, McpErro
         started_at: Instant::now(),
         build_id: build_id.clone(),
         daemon_token: daemon_token.clone(),
-        search_token,
         sessions: Arc::new(SessionStore::default()),
         tools,
-        search_proxy,
         last_activity_secs: AtomicU64::new(0),
         shutdown_tx: shutdown_tx.clone(),
     });
@@ -340,7 +323,6 @@ async fn handle_http(
         }
         (Method::DELETE, "/mcp" | "/mcp/") => Ok(handle_mcp_delete(req.headers(), &state)),
         (Method::POST, "/mcp" | "/mcp/") => Ok(handle_mcp_post(req, &state).await),
-        (Method::POST, "/internal/web_search") => Ok(handle_internal_search(req, &state).await),
         (Method::POST, "/internal/shutdown") => Ok(handle_internal_shutdown(req.headers(), &state)),
         _ => Ok(empty_response(StatusCode::NOT_FOUND)),
     }
@@ -561,36 +543,6 @@ fn single_event_sse_response(body: &Value, session_id: Option<&str>) -> Response
 fn format_sse_data(value: &Value) -> String {
     let json_line = serialize_json_safe(value);
     format!("event: message\ndata: {json_line}\n\n")
-}
-
-async fn handle_internal_search(req: Request<Incoming>, state: &DaemonState) -> Response<RespBody> {
-    if !valid_bearer(req.headers(), &state.search_token) {
-        return empty_response(StatusCode::UNAUTHORIZED);
-    }
-    let body_bytes = match read_bounded_body(req.into_body(), 256 * 1024).await {
-        Ok(b) => b,
-        Err(status) => return empty_response(status),
-    };
-    let search_req: SearchRequest = match serde_json::from_slice(&body_bytes) {
-        Ok(r) => r,
-        Err(err) => {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": format!("invalid SearchRequest: {err}") }),
-                None,
-            );
-        }
-    };
-    match state.search_proxy.execute(&search_req).await {
-        Ok(results) => {
-            let val = serde_json::to_value(results).unwrap_or_else(|_| json!({}));
-            json_response(StatusCode::OK, &val, None)
-        }
-        Err((code, msg)) => {
-            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
-            json_response(status, &json!({ "error": msg }), None)
-        }
-    }
 }
 
 fn handle_internal_shutdown(headers: &HeaderMap, state: &DaemonState) -> Response<RespBody> {

@@ -187,7 +187,13 @@ Copy just the main file after a successful checkpoint while writers stay idle th
 
 ## MCP Server, `stdio` Bridge, and OS Service (`serve`, `mcp`, `service`)
 
-Runvil exposes a single-process localhost Streamable HTTP MCP daemon (`http://127.0.0.1:8190/mcp`) so multiple Cursor windows, Claude Code sessions, and concurrent prompt runs share one `TokenRatePacer` per `(service_host, api_key)` and one global Brave Search RPS queue. Multi-hour prompts (30m-2h+) run as detached background jobs inside `runvil serve` that survive client disconnects.
+Runvil exposes a single-process localhost Streamable HTTP MCP daemon (`http://127.0.0.1:8190/mcp`). Concurrent jobs share model pacing by service and credential. Multi-hour prompts run as detached background jobs inside `runvil serve` that survive client disconnects.
+
+In both CLI and MCP runs, the Web Plugin sends direct searches to Brave. Its client shares one rate limit per Brave key across prompts, including retries. Brave defaults to one request per second. The configured rate overrides `RUNVIL_SEARCH_RPS`. A key keeps its remaining wait even if the API root or rate changes. Other keys and the Gateway proceed independently.
+
+Agent uses an explicit Brave key first, then `BRAVE_API_KEY`, then the saved key. Environment-only jobs skip saved credentials. A fresh job keeps its search settings through completion. Rotate or remove a key to affect the next job. Every Plugin receiving the run's search resource can read that key, so load only trusted Plugins.
+
+Recorded searches replay from the journal. A live suffix uses current credentials for the recorded deployment and inherits its recorded rate unless explicitly overridden. Changing the deployment requires a fresh run or a fork at record zero.
 
 | Command | Meaning |
 |---|---|

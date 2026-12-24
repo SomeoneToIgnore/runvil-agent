@@ -29,8 +29,8 @@ use crate::redact::Redactor;
 ///   application explicitly opens a scope with [`Self::open_host_scope`].
 /// - One direct broker for the current defaults. Overrides and replay share
 ///   its HTTP connections and credential-scoped pacing through [`BrokerPool`].
-/// - Optional loopback direct Brave Search proxy (`POST /internal/web_search`),
-///   activated only for direct runs that actually have a Brave key configured.
+/// - The loaded Web Plugin shares search connections and pacing by Brave
+///   key. Each run supplies its own resource to the Plugin.
 /// - In-process active SQLite journal path guard preventing intra-process
 ///   lock races when two concurrent runs target the same journal file.
 #[derive(Clone, Default)]
@@ -40,7 +40,6 @@ pub struct SharedRuntime {
     pub(super) credentials: Option<CredentialPolicy>,
     pub(super) pool: BrokerPool,
     pub(super) default_broker: Arc<tokio::sync::Mutex<Option<Arc<Broker>>>>,
-    direct_web_search_proxy: Option<(String, SecretString)>,
     active_journals: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
@@ -55,10 +54,6 @@ impl fmt::Debug for SharedRuntime {
             .field("pool", &self.pool)
             .field("active_journals", &active_journals)
             .field("scoped", &self.scope.is_some())
-            .field(
-                "has_direct_web_search_proxy",
-                &self.direct_web_search_proxy.is_some(),
-            )
             .finish_non_exhaustive()
     }
 }
@@ -68,29 +63,6 @@ impl SharedRuntime {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Configures a loopback web-search proxy URL and bearer token used by
-    /// direct runs that have Brave Search configured.
-    #[must_use]
-    pub fn with_direct_web_search_proxy(mut self, url: String, token: SecretString) -> Self {
-        self.direct_web_search_proxy = Some((url, token));
-        self
-    }
-
-    pub(super) fn direct_web_search_proxy(&self) -> Option<(&str, &SecretString)> {
-        // A job can opt out even when the daemon can read saved credentials.
-        // The shared proxy resolves keys using the daemon-wide policy.
-        if self
-            .credentials
-            .as_ref()
-            .is_some_and(|policy| policy.no_keyring)
-        {
-            return None;
-        }
-        self.direct_web_search_proxy
-            .as_ref()
-            .map(|(url, tok)| (url.as_str(), tok))
     }
 
     pub(super) fn acquire_journal_path(
@@ -171,7 +143,7 @@ pub struct ModelOptions {
     pub gateway_key: Option<String>,
     /// Explicit `--brave-key` override for direct Brave Search.
     pub brave_key: Option<String>,
-    /// Configured Brave API root, independent of the daemon's loopback proxy.
+    /// Effective Brave API root for this run, including an environment override.
     pub stored_brave_url: Option<String>,
     /// Explicit `--search-rps` positive finite rate limit override.
     pub search_rps: Option<f64>,
@@ -195,8 +167,11 @@ impl fmt::Debug for ModelOptions {
 }
 
 impl ModelOptions {
-    pub(super) fn brave_url(&self) -> Option<String> {
-        non_empty_env("BRAVE_SEARCH_BASE_URL").or_else(|| self.stored_brave_url.clone())
+    // Freeze the same inputs for both the recorded route and the live call.
+    pub(super) fn capture_brave_env(&mut self, read: impl Fn(&str) -> Option<String>) {
+        self.brave_key = self.brave_key.take().or_else(|| read("BRAVE_API_KEY"));
+        self.stored_brave_url =
+            read("BRAVE_SEARCH_BASE_URL").or_else(|| self.stored_brave_url.take());
     }
 }
 
@@ -271,7 +246,7 @@ pub(super) async fn resolve_broker(
             }
             targets.push(Target::new(slug, id, endpoint)?);
         }
-        let web_search = direct_search(options, search_rps, redactor, runtime)?;
+        let web_search = direct_search(options, search_rps, redactor)?;
         let brave = web_search
             .as_ref()
             .map(|_| EndpointId::brave(options))
@@ -435,34 +410,6 @@ fn direct_config(
         return Err(err);
     }
     Ok(has_selection.then_some(config))
-}
-
-pub(super) fn direct_search(
-    options: &ModelOptions,
-    search_rps: Option<f64>,
-    redactor: &mut Redactor,
-    runtime: &SharedRuntime,
-) -> Result<Option<WebSearchResource>, Error> {
-    let mut web_search = resolve_brave_web_search_with(
-        options.brave_key.as_deref(),
-        search_rps,
-        redactor,
-        |name| match name {
-            "BRAVE_SEARCH_BASE_URL" => options.brave_url(),
-            _ => non_empty_env(name),
-        },
-    )?;
-    if web_search.is_some()
-        && let Some((proxy_url, proxy_token)) = runtime.direct_web_search_proxy()
-    {
-        redactor.add_secret(proxy_token.expose_secret());
-        web_search = Some(
-            WebSearchResource::gateway_url(proxy_url, Some(proxy_token.clone()))
-                .map_err(|err| with_fact(err, ErrorFact::Reason, "plugin_resources"))?,
-        );
-    }
-
-    Ok(web_search)
 }
 
 pub(super) fn direct_parts(slug: &str) -> Option<(&str, &str)> {
@@ -633,25 +580,20 @@ fn env_rps_error(message: String) -> Error {
     Error::setup("env_search_rps", message).with_prose(ErrorCode::InvalidValue.prose())
 }
 
-pub(super) fn resolve_brave_web_search_with(
-    cli_brave_key: Option<&str>,
+pub(super) fn direct_search(
+    options: &ModelOptions,
     search_rps: Option<f64>,
     redactor: &mut Redactor,
-    read_env: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<WebSearchResource>, Error> {
-    let raw_key = match cli_brave_key {
-        Some(key) => Some(key.to_owned()),
-        None => read_env("BRAVE_API_KEY"),
-    };
-    let Some(raw_key) = raw_key else {
+    let Some(raw_key) = options.brave_key.as_deref() else {
         return Ok(None);
     };
     let secret = SecretString::new(raw_key)
         .map_err(|err| with_fact(err, ErrorFact::Reason, "brave_auth"))?;
     redactor.add_secret(secret.expose_secret());
     let mut resource = WebSearchResource::brave(secret);
-    if let Some(base_url) = read_env("BRAVE_SEARCH_BASE_URL") {
-        resource = resource.with_base_url(&base_url).map_err(|mut err| {
+    if let Some(base_url) = options.stored_brave_url.as_deref() {
+        resource = resource.with_base_url(base_url).map_err(|mut err| {
             err.message = format!("invalid BRAVE_SEARCH_BASE_URL: {}", err.message);
             let err = with_fact(err, ErrorFact::Name, DEFAULT_BRAVE_BASE_URL);
             with_fact(err, ErrorFact::Reason, "brave_base_url")

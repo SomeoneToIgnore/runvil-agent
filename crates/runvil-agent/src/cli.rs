@@ -54,7 +54,7 @@ pub(crate) struct ServeArgs {
         long = "search-rps",
         value_name = "RPS",
         value_parser = parse_search_rps,
-        help = "Global Brave web_search requests-per-second cap shared across all concurrent runs"
+        help = "Brave requests per second per key, shared across concurrent runs and retries"
     )]
     pub(crate) search_rps: Option<f64>,
     #[arg(
@@ -103,7 +103,7 @@ pub(crate) struct McpArgs {
         long = "search-rps",
         value_name = "RPS",
         value_parser = parse_search_rps,
-        help = "Global Brave web_search RPS cap passed when auto-starting `runvil serve`"
+        help = "Brave requests per second per key when auto-starting `runvil serve`"
     )]
     pub(crate) search_rps: Option<f64>,
     #[arg(
@@ -137,7 +137,7 @@ pub(crate) struct ServiceArgs {
         global = true,
         value_name = "RPS",
         value_parser = parse_search_rps,
-        help = "Global Brave web_search RPS cap for the installed background service"
+        help = "Brave requests per second per key for the installed background service"
     )]
     pub(crate) search_rps: Option<f64>,
     #[arg(
@@ -1024,7 +1024,7 @@ enum RawCommand {
     )]
     Models(Box<ModelsArgs>),
     #[command(
-        about = "Run the single-process localhost Streamable HTTP MCP daemon (shared rate pacers & Brave Search queue)"
+        about = "Run the localhost Streamable HTTP MCP daemon with shared model and Web Plugin clients"
     )]
     Serve(Box<ServeArgs>),
     #[command(
@@ -1212,7 +1212,7 @@ struct RawCommonRunArgs {
         long = "brave-key",
         value_name = "KEY",
         value_parser = parse_non_empty_string,
-        help = "Brave Search API key for direct web/search (overrides BRAVE_API_KEY)"
+        help = "Brave key for direct web/search (overrides BRAVE_API_KEY). Trusted Plugins receiving the run's resources can read it"
     )]
     brave_key: Option<String>,
     #[arg(
@@ -1220,7 +1220,7 @@ struct RawCommonRunArgs {
         value_name = "RPS",
         allow_hyphen_values = true,
         value_parser = parse_search_rps,
-        help = "Positive finite web/search requests-per-second limit (overrides RUNVIL_SEARCH_RPS)"
+        help = "Positive web/search requests per second (per Brave key, overrides RUNVIL_SEARCH_RPS)"
     )]
     search_rps: Option<f64>,
     #[arg(

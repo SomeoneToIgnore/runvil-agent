@@ -82,6 +82,42 @@ async fn check_gateway_key(default_key: &str) {
     assert!(request.model.gateway_key.is_none());
 }
 
+#[test]
+fn direct_search_captures_the_environment_before_stored_brave_settings() {
+    let root = "https://env.invalid/private-search";
+    if !isolated(
+        "direct_search_captures_the_environment_before_stored_brave_settings",
+        &[
+            ("BRAVE_API_KEY", "env-brave-key"),
+            ("BRAVE_SEARCH_BASE_URL", root),
+        ],
+    ) {
+        return;
+    }
+    let store = runvil_keys::KeyStore::in_memory();
+    store.set("brave", "saved-brave-key").unwrap();
+    store
+        .set_base_url("brave", Some("https://saved.invalid"))
+        .unwrap();
+    for (no_keyring, explicit, expected) in [
+        (false, None, "env-brave-key"),
+        (true, None, "env-brave-key"),
+        (false, Some("explicit-brave-key"), "explicit-brave-key"),
+    ] {
+        let mut request = RunRequest::default();
+        request.model.brave_key = explicit.map(str::to_owned);
+        request.resolve_credentials(&store, no_keyring).unwrap();
+        let mut redactor = Redactor::default();
+        let resource = broker::direct_search(&request.model, None, &mut redactor)
+            .unwrap()
+            .unwrap();
+        let entry = serde_json::to_value(resource).unwrap();
+        assert_eq!(entry["api_key"], expected);
+        assert_eq!(entry["base_url"], root);
+        assert_eq!(redactor.redact_str(expected), "[REDACTED]");
+    }
+}
+
 #[tokio::test]
 async fn pinned_replay_validates_search_rps_without_credentials() {
     if !isolated(
