@@ -679,19 +679,22 @@ fn lookup_store_file<'a>(
 
 fn render_file_slice(path: &str, bytes: &[u8], max_bytes: usize, redactor: &Redactor) -> Value {
     let total_bytes = bytes.len();
-    let Ok(text) = std::str::from_utf8(bytes) else {
+    // Only invalid bytes inside the window make it binary. Redact the entire
+    // valid prefix so secrets crossing the window boundary still match.
+    let text = bytes.utf8_chunks().next().map_or("", |chunk| chunk.valid());
+    if text.len() < total_bytes.min(max_bytes) {
         return json!({
             "path": path,
             "total_bytes": total_bytes,
             "binary": true,
         });
-    };
+    }
     let clean = redactor.redact_str(text);
     let end = clean.floor_char_boundary(max_bytes);
     json!({
         "path": path,
         "total_bytes": total_bytes,
-        "truncated": end < clean.len(),
+        "truncated": text.len() < total_bytes || end < clean.len(),
         "text": &clean[..end],
     })
 }
@@ -812,4 +815,33 @@ fn record_json(seq: usize, record: &Record, metrics: Option<&Value>) -> Value {
         obj.insert(String::from("metrics"), metrics.clone());
     }
     Value::Object(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_preview_classifies_only_visible_bytes_and_respects_char_boundaries() {
+        let bytes = b"ab\xc3\xa9\xff";
+        let preview = |limit| render_file_slice("note", bytes, limit, &Redactor::default());
+        assert_eq!(preview(3)["text"], "ab");
+        assert_eq!(
+            preview(4),
+            json!({"path": "note", "total_bytes": 5, "truncated": true, "text": "abé"})
+        );
+        assert_eq!(
+            preview(5),
+            json!({"path": "note", "total_bytes": 5, "binary": true})
+        );
+    }
+
+    #[test]
+    fn file_preview_redacts_across_cutoff_before_invalid_tail() {
+        let redactor = Redactor::new(["opaque-provider-value".into()]);
+        let bytes = b"value: opaque-provider-value\xff";
+        let preview = render_file_slice("note", bytes, 12, &redactor);
+        assert_eq!(preview["text"], "value: [REDA");
+        assert_eq!(preview["truncated"], true);
+    }
 }

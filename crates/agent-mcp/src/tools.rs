@@ -546,7 +546,7 @@ async fn handle_inspect(
 
     let workdir = optional_path(args, "workdir");
     let journal = journal_argument(args, workdir.as_deref());
-    let redactor = Redactor::default();
+    let redactor = Redactor::from_env(None, None);
 
     if let Some(raw_run_id) = optional_i64(args, "run_id") {
         if raw_run_id <= 0 {
@@ -1016,6 +1016,56 @@ fn string_array(map: &Map<String, Value>, key: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inspect_redacts_opaque_provider_keys() -> Result<(), Box<dyn std::error::Error>> {
+        const KEY: &str = "opaque-provider-value";
+        // Give only this test process a provider key, never the parallel test runner.
+        if std::env::var("OPENAI_API_KEY").as_deref() != Ok(KEY) {
+            let child = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "tools::tests::inspect_redacts_opaque_provider_keys",
+                ])
+                .env("OPENAI_API_KEY", KEY)
+                .output()?;
+            assert!(child.status.success(), "{child:?}");
+            return Ok(());
+        }
+
+        let dir = tempfile::tempdir()?;
+        let prompt = dir.path().join("note.md");
+        let journal = dir.path().join("note.db");
+        std::fs::write(
+            &prompt,
+            format!(
+                "---\nname: note\ndescription: Save a note\nrunvil: 0\n---\n\n\
+                 ## Save\n\n```lua\nstore.write('note', 'value: {KEY}')\nreturn 'ok'\n```\n"
+            ),
+        )?;
+        let ctx = ToolContext {
+            runtime: SharedRuntime::new(),
+            jobs: JobRegistry::new(),
+            no_keyring: true,
+            default_search_rps: None,
+            credentials_dir: Some(dir.path().join("credentials")),
+        };
+        let mut args = Map::new();
+        args.insert("journal".into(), json!(journal));
+        args.insert("prompt".into(), json!(prompt));
+        args.insert("offline".into(), json!(true));
+        let run = handle_run(&ctx, &args, None).await;
+        assert!(!run.is_error, "{run:?}");
+
+        args.remove("prompt");
+        args.remove("offline");
+        args.insert("run_id".into(), json!(1));
+        args.insert("read_store".into(), json!("note"));
+        let result = handle_inspect(&ctx, &args, None).await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(result.payload["store_file"]["text"], "value: [REDACTED]");
+        Ok(())
+    }
 
     #[test]
     fn memory_journal_is_never_a_disk_path() {
