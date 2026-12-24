@@ -8,10 +8,12 @@ use std::sync::Arc;
 
 use harness_client::WebSearchResource;
 use runvil::effect::Round;
-use runvil::harness::{HostResources, InferenceBroker, LiveServices, PieceSink, RunModels};
+use runvil::harness::{
+    HostResources, InferenceBroker, LiveServices, LiveTarget, PieceSink, RunModels,
+};
 use runvil::model::{Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ModelId};
 use runvil::vfs::{AcquireContext, ExecId, RealBackend, Vfs, VfsAccess, VfsError, VfsRef};
-use runvil::{BoxFuture, Error, ErrorCode, ErrorFact, ToolId, ToolInfo};
+use runvil::{BoxFuture, Error, ErrorCode, ErrorFact, ToolInfo};
 use runvil_client::with_fact;
 use runvil_keys::KeyStore;
 use tokio::sync::OnceCell;
@@ -273,32 +275,28 @@ impl LiveServices for Services {
         self.continuation.check(packs)
     }
 
-    fn prepare<'a>(
-        &'a self,
-        model: Option<&'a ModelId>,
-        tool: Option<&'a ToolId>,
-    ) -> BoxFuture<'a, Result<(), Error>> {
+    fn prepare<'a>(&'a self, target: LiveTarget<'a>) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
-            if model.is_some() == tool.is_some() {
-                return Err(conflict("expected exactly one live model or tool"));
-            }
-            if let Some(id) = model {
-                let slot = self
-                    .models
-                    .get(id)
-                    .ok_or_else(|| conflict("unrecorded model"))?;
-                slot.get_or_init(|| self.model(id))
-                    .await
-                    .as_ref()
-                    .map_err(Clone::clone)?;
-            } else if let Some(tool) = tool {
-                self.continuation.check(&[tool.pack()])?;
-                if tool.to_string() == "web/search" {
-                    self.search
-                        .get_or_init(|| self.web_search())
+            match target {
+                LiveTarget::Model(id) => {
+                    let slot = self
+                        .models
+                        .get(id)
+                        .ok_or_else(|| conflict("unrecorded model"))?;
+                    slot.get_or_init(|| self.model(id))
                         .await
                         .as_ref()
                         .map_err(Clone::clone)?;
+                }
+                LiveTarget::Tool(tool) => {
+                    self.continuation.check(&[tool.pack()])?;
+                    if tool.to_string() == "web/search" {
+                        self.search
+                            .get_or_init(|| self.web_search())
+                            .await
+                            .as_ref()
+                            .map_err(Clone::clone)?;
+                    }
                 }
             }
             Ok(())
@@ -306,6 +304,8 @@ impl LiveServices for Services {
     }
 }
 
+// A pinned run restores its catalog from history. Asking for a live catalog
+// could change the selected model before the first recorded effect.
 impl InferenceBroker for Services {
     fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
         Box::pin(async { Err(conflict("the recorded catalog was not restored")) })
@@ -378,6 +378,7 @@ pub(super) fn vfs(env: &ExecEnv) -> Result<VfsRef, Error> {
 mod tests {
     use std::fs;
 
+    use runvil::ToolId;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -429,14 +430,14 @@ mod tests {
         let foreign = ModelId::gateway("not-in-catalog").unwrap();
         let local = ToolId::parse("std/read").unwrap();
         let web = ToolId::parse("web/search").unwrap();
-        assert!(services.prepare(Some(&foreign), None).await.is_err());
-        assert!(services.prepare(Some(&foreign), Some(&web)).await.is_err());
-        services.prepare(None, Some(&local)).await.unwrap();
+        assert!(services.models().await.is_err());
+        assert!(services.prepare(LiveTarget::Model(&foreign)).await.is_err());
+        services.prepare(LiveTarget::Tool(&local)).await.unwrap();
         assert!(!services.credentials.initialized());
         assert_eq!(redactor.redact_str(secret), secret);
         let (a, b) = tokio::join!(
-            services.prepare(None, Some(&web)),
-            services.prepare(None, Some(&web))
+            services.prepare(LiveTarget::Tool(&web)),
+            services.prepare(LiveTarget::Tool(&web))
         );
         a.unwrap();
         b.unwrap();

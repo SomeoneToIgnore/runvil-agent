@@ -9,9 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use harness_client::{
-    DEFAULT_BRAVE_BASE_URL, DirectBroker, DirectClient, RateLimit, WebSearchResource,
-};
+use harness_client::{DEFAULT_BRAVE_BASE_URL, DirectClient, RateLimit, WebSearchResource};
 use runvil::effect::Round;
 use runvil::harness::{InferenceBroker, OfflineBroker, PieceSink};
 use runvil::model::{
@@ -19,9 +17,7 @@ use runvil::model::{
     ModelRole,
 };
 use runvil::{BoxFuture, Error, ErrorCode, ErrorFact, ToolInfo};
-use runvil_client::{
-    BaseUrl, Endpoint, Gateway, GatewayClient, GatewayEndpoint, SecretString, with_fact,
-};
+use runvil_client::{BaseUrl, Endpoint, Gateway, GatewayEndpoint, SecretString, with_fact};
 use runvil_journal::JournalError;
 use sha2::{Digest as _, Sha256};
 use url::Url;
@@ -266,11 +262,8 @@ impl ModelOptions {
 }
 
 #[derive(Debug)]
-struct ConfiguredGatewayBroker(GatewayClient);
-
-#[derive(Debug)]
 struct DirectEntry {
-    broker: DirectBroker,
+    client: DirectClient,
     key_env: String,
     slug: String,
     target: Target,
@@ -302,7 +295,7 @@ impl InferenceBroker for CompositeDirectBroker {
         let futs: Vec<_> = self
             .by_model
             .values()
-            .map(|entry| entry.broker.models())
+            .map(|entry| entry.client.models())
             .collect();
         Box::pin(async move {
             let mut infos: Vec<ModelInfo> = Vec::with_capacity(futs.len());
@@ -341,7 +334,7 @@ impl InferenceBroker for CompositeDirectBroker {
             });
         };
         let fut = entry
-            .broker
+            .client
             .chat(binding, messages, tools, options, round, on_piece);
         let key_env = entry.key_env.clone();
         let slug = entry.slug.clone();
@@ -358,30 +351,6 @@ pub(super) struct BrokerResolution {
     pub(super) web_search: Option<WebSearchResource>,
     pub(super) selected_model: Option<ModelId>,
     pub(super) role_models: BTreeMap<ModelRole, ModelId>,
-}
-
-impl InferenceBroker for ConfiguredGatewayBroker {
-    fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
-        runvil_client::InferenceBroker::models(&self.0)
-    }
-
-    fn supports_streaming(&self) -> bool {
-        runvil_client::InferenceBroker::supports_streaming(&self.0)
-    }
-
-    fn chat(
-        &self,
-        binding: ModelBinding,
-        messages: Vec<Message>,
-        tools: Vec<Arc<ToolInfo>>,
-        options: CompletionOptions,
-        round: Round,
-        on_piece: Option<PieceSink>,
-    ) -> BoxFuture<'static, Result<Box<Completion>, Error>> {
-        runvil_client::InferenceBroker::chat(
-            &self.0, binding, messages, tools, options, round, on_piece,
-        )
-    }
 }
 
 pub(super) async fn resolve_broker(
@@ -492,7 +461,7 @@ pub(super) async fn gateway_broker(
         .client()
         .with_request_limits(MODEL_RECEIVE_TIMEOUT, MODEL_MAX_RESPONSE_BYTES);
     Ok(BrokerResolution {
-        broker: Arc::new(ConfiguredGatewayBroker(client)),
+        broker: Arc::new(client),
         routes: Routes::Gateway {
             endpoint: EndpointId::new(&url)?,
         },
@@ -693,7 +662,7 @@ struct BuiltDirectClient {
 impl BuiltDirectClient {
     fn into_entry(self, slug: &str, target: Target, runtime: &SharedRuntime) -> DirectEntry {
         DirectEntry {
-            broker: DirectBroker::new(runtime.attach_pacer(self.pacer_key, self.client)),
+            client: runtime.attach_pacer(self.pacer_key, self.client),
             key_env: self.key_env,
             slug: slug.to_owned(),
             target,
