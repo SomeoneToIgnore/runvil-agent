@@ -20,6 +20,7 @@ use runvil_journal::JournalError;
 use super::live::CredentialPolicy;
 use super::metadata::{EndpointId, Routes, Target, conflict};
 use super::plugin_sets::{HostScopeId, PluginSets};
+use crate::progress::RunCancel;
 use crate::redact::Redactor;
 
 /// Process-wide shared runtime state hoisted across concurrent
@@ -214,6 +215,7 @@ pub(super) async fn resolve_broker(
     redactor: &mut Redactor,
     runtime: &SharedRuntime,
     mut default: Option<tokio::sync::MutexGuard<'_, Option<Arc<Broker>>>>,
+    cancel: Option<&RunCancel>,
 ) -> Result<BrokerResolution, Error> {
     let explicit_gateway_url = options
         .gateway_url
@@ -277,7 +279,13 @@ pub(super) async fn resolve_broker(
         // The caller locked before reading credentials. Publish only after
         // every part of this run's direct configuration has succeeded.
         if let Some(slot) = default.as_deref_mut() {
-            *slot = Some(Arc::clone(&broker));
+            let next = Arc::clone(&broker);
+            if let Some(cancel) = cancel {
+                // Drop the old broker after releasing the cancellation lock.
+                cancel.while_active(|| slot.replace(next))?;
+            } else {
+                *slot = Some(next);
+            }
         }
         return Ok(BrokerResolution {
             broker,
@@ -804,6 +812,7 @@ mod tests {
             &mut redactor,
             &runtime,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -861,6 +870,7 @@ mod tests {
             &mut redactor,
             &runtime,
             Some(runtime.default_broker.lock().await),
+            None,
         )
         .await
         .err()
@@ -875,6 +885,7 @@ mod tests {
             &mut redactor,
             &runtime,
             Some(runtime.default_broker.lock().await),
+            None,
         )
         .await
         .unwrap();

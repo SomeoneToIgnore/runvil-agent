@@ -1092,6 +1092,9 @@ async fn build_run_setup(
     let vfs = live::vfs(env)
         .map_err(|error| enrich_parse_error(error, &env.assets.discovery, &[], &[]))?;
     let routing = live::Routing::new(env).await.map_err(|error| {
+        if error.code == ErrorCode::Canceled {
+            return HostError::Interrupted { signal: "CANCEL" };
+        }
         let packs = collect_pack_fqns(host);
         enrich_parse_error(
             error,
@@ -2222,6 +2225,7 @@ mod tests {
                 &mut Redactor::default(),
                 &SharedRuntime::new(),
                 None,
+                None,
             )
             .await
             .is_err()
@@ -2443,6 +2447,34 @@ mod tests {
             .await
             .expect("events");
         assert_eq!(events["events"]["returned"], 2);
+    }
+
+    #[tokio::test]
+    async fn canceled_shared_job_never_publishes_a_default() {
+        let dir = TempDir::new().unwrap();
+        let prompt = dir.path().join("cancel.md");
+        fs::write(
+            &prompt,
+            "---\nname: cancel\ndescription: Cancel before inference\nrunvil: 0\n---\n\n## Step\n\n```lua\nreturn 'done'\n```\n",
+        ).unwrap();
+        let mut request = test_request(prompt);
+        request.model.endpoints = runvil_keys::KeyStore::in_memory()
+            .resolve_for_run_with_env(false, |_| None)
+            .unwrap()
+            .endpoints;
+        request
+            .model
+            .stored_role_models
+            .insert("default".into(), "unsloth/test".into());
+        let runtime = SharedRuntime::new();
+        let cancel = RunCancel::new();
+        cancel.cancel();
+        let result = execute_shared(request, &runtime, cancel, None).await;
+        assert!(runtime.default_broker.try_lock().unwrap().is_none());
+        assert!(matches!(
+            result.unwrap_err().kind(),
+            HostError::Interrupted { signal: "CANCEL" }
+        ));
     }
 
     fn test_request(prompt: PathBuf) -> RunRequest {

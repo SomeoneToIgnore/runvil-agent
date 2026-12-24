@@ -21,7 +21,7 @@ use tokio::sync::OnceCell;
 use self::continuation::Continuation;
 use super::broker::{self, BrokerResolution};
 use super::metadata::{EndpointId, Routes, conflict};
-use super::{ExecEnv, ModelOptions, Redactor, SharedRuntime};
+use super::{ExecEnv, ModelOptions, Redactor, RunCancel, SharedRuntime};
 
 #[derive(Clone)]
 pub(super) struct CredentialPolicy {
@@ -53,6 +53,7 @@ impl SharedRuntime {
         raw_model: Option<String>,
         search_rps: Option<f64>,
         redactor: &mut Redactor,
+        cancel: Option<&RunCancel>,
         read: impl AsyncFnOnce(ModelOptions, Redactor) -> Result<ModelOptions, Error>,
     ) -> Result<BrokerResolution, Error> {
         // The read belongs inside the publication gate. Otherwise a slow
@@ -65,13 +66,28 @@ impl SharedRuntime {
                 .credentials
                 .as_ref()
                 .is_some_and(|policy| policy.no_keyring);
-        let default = if shared {
-            Some(self.default_broker.lock().await)
-        } else {
-            None
+        let resolve = async {
+            let default = if shared {
+                Some(self.default_broker.lock().await)
+            } else {
+                None
+            };
+            *options = read(std::mem::take(options), redactor.clone()).await?;
+            broker::resolve_broker(
+                options, raw_model, search_rps, redactor, self, default, cancel,
+            )
+            .await
         };
-        *options = read(std::mem::take(options), redactor.clone()).await?;
-        broker::resolve_broker(options, raw_model, search_rps, redactor, self, default).await
+        let Some(cancel) = cancel else {
+            return resolve.await;
+        };
+        // Stop waiting for the gate or the store. A blocking lookup may
+        // finish on its worker, but only this future can publish the result.
+        tokio::select! {
+            biased;
+            () = cancel.canceled() => Err(Error::canceled()),
+            result = resolve => result,
+        }
     }
 
     async fn resolve_options(
@@ -145,6 +161,7 @@ impl Routing {
                 env.assets.raw_model.take(),
                 search_rps,
                 &mut env.redactor,
+                env.hooks.cancel.as_ref(),
                 async |options, redactor| runtime.resolve_options(options, redactor).await,
             )
             .await?;
@@ -454,10 +471,76 @@ mod tests {
                 raw,
                 None,
                 &mut Redactor::default(),
+                None,
                 async |_, _| read.await,
             )
             .await?
             .broker)
+    }
+
+    #[tokio::test]
+    async fn run_cancel_releases_a_blocked_read_and_prevents_a_late_swap() {
+        let runtime = SharedRuntime::new();
+        let initial = refresh(&runtime, ModelOptions::default(), async {
+            Ok(defaults(Some("initial")))
+        })
+        .await
+        .unwrap();
+        let cancel = RunCancel::new();
+        let mut options = ModelOptions::default();
+        let mut redactor = Redactor::default();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let pending = runtime.fresh(
+            &mut options,
+            None,
+            None,
+            &mut redactor,
+            Some(&cancel),
+            async |_, _| {
+                started.send(()).unwrap();
+                std::future::pending().await
+            },
+        );
+        tokio::pin!(pending);
+        tokio::select! {
+            result = &mut pending => panic!("read returned early: {:?}", result.err()),
+            result = waiting => result.unwrap(),
+        }
+        assert!(runtime.default_broker.try_lock().is_err());
+        cancel.cancel();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), pending)
+            .await
+            .expect("cancel interrupts the store wait")
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::Canceled);
+        assert!(runtime.default_broker.try_lock().is_ok());
+
+        // Cancellation in the same poll as a successful read cannot rely on
+        // the select loop getting another chance to observe the token.
+        let late = RunCancel::new();
+        let error = runtime
+            .fresh(
+                &mut ModelOptions::default(),
+                None,
+                None,
+                &mut Redactor::default(),
+                Some(&late),
+                async |_, _| {
+                    late.cancel();
+                    Ok(defaults(Some("discarded")))
+                },
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::Canceled);
+        let unchanged = refresh(&runtime, ModelOptions::default(), async {
+            Ok(defaults(Some("initial")))
+        })
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&initial, &unchanged));
     }
 
     #[tokio::test]

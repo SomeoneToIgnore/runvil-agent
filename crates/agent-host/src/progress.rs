@@ -60,6 +60,17 @@ impl RunCancel {
         *self.rx.borrow()
     }
 
+    /// Order a short, synchronous swap against `cancel`. The read lock
+    /// keeps cancellation from completing between the check and the swap.
+    /// The closure must not block or call back into this token.
+    pub(crate) fn while_active<T>(&self, swap: impl FnOnce() -> T) -> Result<T, Error> {
+        let canceled = self.rx.borrow();
+        if *canceled {
+            return Err(Error::canceled());
+        }
+        Ok(swap())
+    }
+
     /// Resolves once [`Self::cancel`] has been triggered.
     pub async fn canceled(&self) {
         let mut rx = self.rx.clone();
