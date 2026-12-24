@@ -1,9 +1,9 @@
 //! Read-only MCP resources (`resources/list`, `resources/templates/list`,
-//! `resources/read`) backed by `Host::help`, `docs/model-card.md`, and
+//! `resources/read`) backed by `PluginSet::help`, `docs/model-card.md`, and
 //! masked `agent-auth` role/provider status.
 
 use agent_auth::CredentialStore;
-use agent_host::PluginOptions;
+use agent_host::{PluginOptions, SharedRuntime};
 use serde_json::{Value, json};
 
 const MODEL_CARD: &str = include_str!("../../../docs/model-card.md");
@@ -56,21 +56,22 @@ pub(crate) fn list_resource_templates() -> Value {
 pub(crate) async fn read_resource(
     uri: &str,
     no_keyring: bool,
+    runtime: &SharedRuntime,
 ) -> Result<(&'static str, String), String> {
     if uri == "runvil://docs/model-card" {
         return Ok(("text/markdown", String::from(MODEL_CARD)));
     }
     if uri == "runvil://docs/index" {
-        let md = render_doc_blocking(Vec::new()).await?;
+        let md = render_doc_blocking(runtime, Vec::new()).await?;
         return Ok(("text/markdown", md));
     }
     if let Some(topic) = uri.strip_prefix("runvil://docs/") {
         let trimmed = topic.trim().trim_matches('/');
         if trimmed.is_empty() {
-            let md = render_doc_blocking(Vec::new()).await?;
+            let md = render_doc_blocking(runtime, Vec::new()).await?;
             return Ok(("text/markdown", md));
         }
-        let md = render_doc_blocking(vec![trimmed.to_owned()]).await?;
+        let md = render_doc_blocking(runtime, vec![trimmed.to_owned()]).await?;
         return Ok(("text/markdown", md));
     }
     if uri == "runvil://models/roles" {
@@ -83,8 +84,12 @@ pub(crate) async fn read_resource(
     ))
 }
 
-async fn render_doc_blocking(topics: Vec<String>) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || agent_host::render_help(&PluginOptions::default(), &topics))
+async fn render_doc_blocking(
+    runtime: &SharedRuntime,
+    topics: Vec<String>,
+) -> Result<String, String> {
+    let runtime = runtime.clone();
+    tokio::task::spawn_blocking(move || runtime.render_help(&PluginOptions::default(), &topics))
         .await
         .map_err(|err| format!("doc worker failed: {err}"))?
         .map_err(|failure| {

@@ -3,21 +3,22 @@
 mod broker;
 mod journal;
 mod output;
+mod plugin_sets;
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use harness_client::{TokioTimer, WebSearchResource};
-use runvil::harness::{HostResources, Plugin, PromptSet, RunId, RunRecorder};
+use runvil::harness::{HostResources, RunId, RunRecorder};
 use runvil::plugin::{Pack, PackInfo, ToolContext};
 use runvil::vfs::{RealBackend, VfsRef};
 use runvil::{
-    BoxFuture, Error, ErrorCode, ErrorFact, Harness, HelpScope, Host, Prompt, PromptFinder,
-    RunControl, RunReport, RunSetup, ToolInfo, ToolOutput,
+    BoxFuture, Error, ErrorCode, ErrorFact, Harness, HelpScope, Host, Prompt, RunControl,
+    RunReport, RunSetup, ToolInfo, ToolOutput,
 };
 use runvil_client::{make_failure_error, with_fact};
 use runvil_journal::{
@@ -27,8 +28,7 @@ use serde_json::Value;
 
 use crate::args::{self, InputSource, OmittedArgsPolicy};
 use crate::plugins::{
-    DiscoveredPlugins, PluginOptions, PluginSearchConfig, PluginTier, default_user_plugin_dir,
-    discover_plugins,
+    DiscoveredPlugins, PluginOptions, PluginSearchConfig, default_user_plugin_dir, discover_plugins,
 };
 use crate::progress::{ProgressObserver, ProgressRecorder, RunCancel, RunProgress};
 use crate::prompts::{AgentPromptFinder, PromptDiscovery};
@@ -40,6 +40,7 @@ pub use self::broker::{CustomProviderSpec, ModelOptions, SharedRuntime};
 pub use self::journal::{
     JournalOptions, ReplaySpec, configured_journal_path, resolve_journal_path,
 };
+use self::plugin_sets::{Approved, Selection};
 
 const CANCEL_GRACE_WINDOW: Duration = Duration::from_secs(2);
 const DROP_GRACE_WINDOW: Duration = Duration::from_millis(250);
@@ -288,12 +289,11 @@ enum HostDropMode {
 
 struct PreparedAssets {
     discovery: PromptDiscovery,
-    step_tiers: Vec<PluginTier>,
+    plugins: Arc<Approved>,
     searched_plugin_dirs: Vec<PathBuf>,
     warnings: Vec<String>,
     raw_model: Option<String>,
     search_rps: Option<f64>,
-    web_search_cell: Arc<OnceLock<WebSearchResource>>,
 }
 
 struct JournalState {
@@ -304,9 +304,8 @@ struct JournalState {
     _path_guard: Option<broker::JournalPathGuard>,
 }
 
-#[derive(Default)]
 struct SharedHooks {
-    runtime: Option<SharedRuntime>,
+    runtime: SharedRuntime,
     cancel: Option<RunCancel>,
     progress: Option<RunProgress>,
 }
@@ -350,65 +349,92 @@ impl Pack for CliDocPack {
 /// Returns [`HostFailure`] if plugin discovery fails or any requested help
 /// scope is unknown or unavailable.
 pub fn render_help(plugins: &PluginOptions, topics: &[String]) -> Result<String, HostFailure> {
-    let redactor = Redactor::from_env(None, None);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let discovered = discover_plugins(&PluginSearchConfig {
-        prompt_dir: cwd,
-        cli_dirs: plugins.dirs.clone(),
-        cli_files: plugins.files.clone(),
-        user_dir: default_user_plugin_dir(),
-        system_dir: sys::default_system_plugin_dir(),
-        allow_user_dir: !plugins.no_user && !plugins.no_default,
-        allow_system_dir: !plugins.no_system && !plugins.no_default,
-        allow_builtins: !plugins.no_default,
-    })
-    .map_err(|error| {
-        HostFailure::new(
-            HostError::Plugin {
-                error: Box::new(error),
-                notes: Vec::new(),
-                extra_facts: Vec::new(),
-            },
-            redactor.clone(),
-            String::new(),
-            true,
-        )
-    })?;
-    let mut builder = Host::builder(Arc::new(PromptSet::new())).with_rust_plugin(|registry| {
-        registry.insert(CLI_DOC_PACK, |_: &runvil::packs::PackId| {
-            Ok(Arc::new(CliDocPack) as Arc<dyn Pack>)
+    SharedRuntime::new().render_help(plugins, topics)
+}
+
+impl SharedRuntime {
+    /// Renders documentation from an approved selection without attaching a Host.
+    ///
+    /// # Errors
+    /// Returns a failure for plugin discovery, loading or unknown help topics.
+    pub fn render_help(
+        &self,
+        plugins: &PluginOptions,
+        topics: &[String],
+    ) -> Result<String, HostFailure> {
+        let redactor = Redactor::from_env(None, None);
+        self.check_scope()
+            .map_err(|error| parse_failure(error, redactor.clone(), String::new(), true))?;
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let discovered = discover_plugins(&PluginSearchConfig {
+            prompt_dir: cwd,
+            cli_dirs: plugins.dirs.clone(),
+            cli_files: plugins.files.clone(),
+            user_dir: default_user_plugin_dir(),
+            system_dir: sys::default_system_plugin_dir(),
+            allow_user_dir: !plugins.no_user && !plugins.no_default,
+            allow_system_dir: !plugins.no_system && !plugins.no_default,
+            allow_builtins: !plugins.no_default,
         })
-    });
-    for file in &discovered.files {
-        builder = builder.with_plugin_file(&file.path);
+        .map_err(|error| {
+            HostFailure::new(
+                HostError::Plugin {
+                    error: Box::new(error),
+                    notes: Vec::new(),
+                    extra_facts: Vec::new(),
+                },
+                redactor.clone(),
+                String::new(),
+                true,
+            )
+        })?;
+        let approved = Selection::new(discovered.files, discovered.load_builtins)
+            .and_then(|selection| self.plugins.select(&selection, true))
+            .map_err(|errors| {
+                HostFailure::new(
+                    plugin_failure(errors, None),
+                    redactor.clone(),
+                    String::new(),
+                    true,
+                )
+            })?;
+        let scopes: Vec<HelpScope<'_>> =
+            topics.iter().map(|t| HelpScope::from(t.as_str())).collect();
+        let markdown = approved.set.help(&scopes).map_err(|error| {
+            let error = if error.code == ErrorCode::InvalidValue {
+                with_fact(error, ErrorFact::Reason, "help_scope")
+            } else {
+                error
+            };
+            HostFailure::new(
+                HostError::Parse {
+                    error: Box::new(error),
+                    notes: Vec::new(),
+                    extra_facts: Vec::new(),
+                },
+                redactor,
+                String::new(),
+                true,
+            )
+        })?;
+        Ok(markdown.split_inclusive('\n').map(pack_heading).collect())
     }
-    if discovered.load_builtins {
-        builder = builder
-            .with_plugin(runvil_plugin_sdk::entry::<std_plugin::Std>)
-            .with_plugin(runvil_plugin_sdk::entry::<web_plugin::Web>)
-            .with_plugin(runvil_plugin_sdk::entry::<urls_plugin::Urls>)
-            .with_plugin(runvil_plugin_sdk::entry::<lexical_plugin::Lexical>);
-    }
-    let host = builder.build();
-    let scopes: Vec<HelpScope<'_>> = topics.iter().map(|t| HelpScope::from(t.as_str())).collect();
-    let markdown = host.help(&scopes).map_err(|error| {
-        let error = if error.code == ErrorCode::InvalidValue {
-            with_fact(error, ErrorFact::Reason, "help_scope")
-        } else {
-            error
-        };
-        HostFailure::new(
-            HostError::Parse {
-                error: Box::new(error),
-                notes: Vec::new(),
-                extra_facts: Vec::new(),
+
+    /// Executes a request using this application and OS signal cancellation.
+    ///
+    /// # Errors
+    /// Returns the same failures as [`execute`].
+    pub async fn execute(&self, request: RunRequest) -> Result<RunOutcome, HostFailure> {
+        execute_with_hooks(
+            request,
+            SharedHooks {
+                runtime: self.clone(),
+                cancel: None,
+                progress: None,
             },
-            redactor,
-            String::new(),
-            true,
         )
-    })?;
-    Ok(markdown.split_inclusive('\n').map(pack_heading).collect())
+        .await
+    }
 }
 
 /// The CLI Pack exists only while rendering help. Older Harness versions
@@ -448,10 +474,7 @@ fn pack_heading(line: &str) -> std::borrow::Cow<'_, str> {
 /// discovery, journal opening/forking, prompt parsing, model/tool execution,
 /// or output writing fails, or if the run is canceled by timeout or signal.
 pub async fn execute(request: RunRequest) -> Result<RunOutcome, HostFailure> {
-    let (host, env) = prepare_host_and_env(request, SharedHooks::default()).await?;
-    let (result, drop_mode) = execute_with_host(&host, env).await;
-    drop_host(host, drop_mode).await;
-    result
+    SharedRuntime::new().execute(request).await
 }
 
 /// Executes, checks, or replays a Runvil prompt using a process-wide
@@ -472,10 +495,17 @@ pub async fn execute_shared(
     progress: Option<RunProgress>,
 ) -> Result<RunOutcome, HostFailure> {
     let hooks = SharedHooks {
-        runtime: Some(runtime.clone()),
+        runtime: runtime.clone(),
         cancel: Some(cancel),
         progress,
     };
+    execute_with_hooks(request, hooks).await
+}
+
+async fn execute_with_hooks(
+    request: RunRequest,
+    hooks: SharedHooks,
+) -> Result<RunOutcome, HostFailure> {
     let (host, env) = prepare_host_and_env(request, hooks).await?;
     let (result, drop_mode) = execute_with_host(&host, env).await;
     drop_host(host, drop_mode).await;
@@ -493,6 +523,9 @@ async fn prepare_host_and_env(
         .as_ref()
         .map_or_else(String::new, |p| p.to_string_lossy().into_owned());
 
+    if let Err(error) = hooks.runtime.check_scope() {
+        return Err(parse_failure(error, redactor, initial_display, offline));
+    }
     let search_rps = match broker::resolve_search_rps(request.model.search_rps) {
         Ok(rps) => rps,
         Err(error) => return Err(parse_failure(error, redactor, initial_display, offline)),
@@ -501,22 +534,19 @@ async fn prepare_host_and_env(
     let (replay_preflight, replay_guard) = match request.journal.replay.take() {
         Some(spec) => {
             let jpath = journal::resolve_journal_path(request.journal.journal.as_deref());
-            let guard = match hooks.runtime.as_ref() {
-                Some(rt) => match rt.acquire_journal_path(&jpath) {
-                    Ok(g) => Some(g),
-                    Err(source) => {
-                        return Err(HostFailure::new(
-                            HostError::Journal {
-                                code: "journal.in_use",
-                                source: Box::new(source),
-                            },
-                            redactor,
-                            initial_display,
-                            offline,
-                        ));
-                    }
-                },
-                None => None,
+            let guard = match hooks.runtime.acquire_journal_path(&jpath) {
+                Ok(g) => Some(g),
+                Err(source) => {
+                    return Err(HostFailure::new(
+                        HostError::Journal {
+                            code: "journal.in_use",
+                            source: Box::new(source),
+                        },
+                        redactor,
+                        initial_display,
+                        offline,
+                    ));
+                }
             };
             match journal::load_replay_preflight(request.journal.journal.as_deref(), spec).await {
                 Ok(pre) => (Some(pre), guard),
@@ -589,7 +619,7 @@ async fn assemble_host(
         fallback_args.as_deref(),
         replay.0,
         replay.1,
-        hooks.runtime.as_ref(),
+        &hooks.runtime,
     )
     .await
     {
@@ -607,38 +637,23 @@ async fn assemble_host(
         }
     };
 
-    let web_search_cell = Arc::new(OnceLock::<WebSearchResource>::new());
-    let resources = match build_resources(Arc::clone(&web_search_cell)) {
-        Ok(res) => res,
-        Err(error) => {
+    let searched_plugin_dirs = discovered_plugins.searched_dirs;
+    let runtime = hooks.runtime.clone();
+    let (host, plugins) = match tokio::task::spawn_blocking(move || {
+        let selection = Selection::new(discovered_plugins.files, discovered_plugins.load_builtins)?;
+        runtime.host_for(&selection)
+    })
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(errors)) => {
             return Err(HostFailure::new(
-                HostError::Plugin {
-                    error: Box::new(error),
-                    notes: Vec::new(),
-                    extra_facts: Vec::new(),
-                },
+                plugin_failure(errors, Some(&discovery)),
                 redactor,
                 discovery.prompt_display,
                 offline,
             ));
         }
-    };
-
-    let step_tiers: Vec<PluginTier> = discovered_plugins.files.iter().map(|f| f.tier).collect();
-    let searched_plugin_dirs = discovered_plugins.searched_dirs.clone();
-    let finder = Arc::clone(&discovery.finder);
-    let session_for_host = jstate.session.clone();
-    let host = match tokio::task::spawn_blocking(move || {
-        build_host(
-            finder,
-            resources,
-            &discovered_plugins,
-            session_for_host.as_ref(),
-        )
-    })
-    .await
-    {
-        Ok(host) => host,
         Err(join_err) => {
             let err = make_failure_error(
                 ErrorCode::Internal,
@@ -656,14 +671,14 @@ async fn assemble_host(
         }
     };
 
+    warnings.extend_from_slice(&plugins.warnings);
     let assets = PreparedAssets {
         discovery,
-        step_tiers,
+        plugins,
         searched_plugin_dirs,
         warnings,
         raw_model,
         search_rps,
-        web_search_cell,
     };
     Ok((
         host,
@@ -763,7 +778,7 @@ async fn prepare_journal_state(
     fallback_args: Option<&str>,
     replay_preflight: Option<journal::ReplayPreflight>,
     replay_guard: Option<broker::JournalPathGuard>,
-    runtime: Option<&SharedRuntime>,
+    runtime: &SharedRuntime,
 ) -> Result<(JournalState, Vec<String>), HostError> {
     let explicit_journal = journal::configured_journal_path(request.journal.journal.as_deref());
     let needs_journal = !request.check
@@ -812,16 +827,15 @@ async fn prepare_journal_state(
     let jpath = explicit_journal.unwrap_or_else(journal::default_journal_path);
     let path_guard = if replay_guard.is_some() {
         replay_guard
-    } else if let Some(rt) = runtime {
+    } else {
         Some(
-            rt.acquire_journal_path(&jpath)
+            runtime
+                .acquire_journal_path(&jpath)
                 .map_err(|source| HostError::Journal {
                     code: "journal.in_use",
                     source: Box::new(source),
                 })?,
         )
-    } else {
-        None
     };
 
     let launch = Launch {
@@ -879,13 +893,6 @@ async fn execute_with_host(
         )
     };
 
-    let (active_plugins, shadow_warnings) =
-        match inspect_plugin_reports(host, &env.assets.step_tiers, &env.assets.discovery) {
-            Ok(pair) => pair,
-            Err(kind) => return fail(kind, env.redactor),
-        };
-    env.assets.warnings.extend(shadow_warnings);
-
     let parsed = match parse_with_host(host, &env.assets).await {
         Ok(prompt) => prompt,
         Err(kind) => return fail(kind, env.redactor),
@@ -914,26 +921,18 @@ async fn execute_with_host(
             Ok(RunOutcome::CheckPassed {
                 prompt_name: env.assets.discovery.entry_name,
                 included_prompts,
-                plugins_loaded: active_plugins.len(),
+                plugins_loaded: env.assets.plugins.active.len(),
                 warnings: env.assets.warnings,
             }),
             HostDropMode::WaitGracefully,
         );
     }
 
-    let (setup, recorder) = match build_run_setup(
-        host,
-        &mut env,
-        &parsed,
-        included_prompts,
-        &active_plugins,
-        args_json,
-    )
-    .await
-    {
-        Ok(pair) => pair,
-        Err(kind) => return fail(kind, env.redactor),
-    };
+    let (setup, recorder) =
+        match build_run_setup(host, &mut env, &parsed, included_prompts, args_json).await {
+            Ok(pair) => pair,
+            Err(kind) => return fail(kind, env.redactor),
+        };
 
     drive_and_finalize(host, parsed, setup, recorder, env).await
 }
@@ -974,19 +973,21 @@ async fn parse_with_host(
 ) -> Result<Arc<Prompt>, HostError> {
     let parse_host = Arc::clone(host);
     let parse_name = assets.discovery.entry_name.clone();
-    let parsed_result = tokio::task::spawn_blocking(move || parse_host.parse(&parse_name))
-        .await
-        .map_err(|join_err| HostError::Runtime {
-            error: Box::new(with_fact(
-                make_failure_error(
-                    ErrorCode::Internal,
-                    format!("prompt parse task failed: {join_err}"),
-                ),
-                ErrorFact::Reason,
-                "host_parse",
-            )),
-            notes: Vec::new(),
-        })?;
+    let finder = Arc::clone(&assets.discovery.finder);
+    let parsed_result =
+        tokio::task::spawn_blocking(move || parse_host.parse_with(&*finder, &parse_name))
+            .await
+            .map_err(|join_err| HostError::Runtime {
+                error: Box::new(with_fact(
+                    make_failure_error(
+                        ErrorCode::Internal,
+                        format!("prompt parse task failed: {join_err}"),
+                    ),
+                    ErrorFact::Reason,
+                    "host_parse",
+                )),
+                notes: Vec::new(),
+            })?;
     parsed_result.map_err(|error| {
         let installed_packs = collect_pack_fqns(host);
         enrich_parse_error(
@@ -1021,7 +1022,6 @@ async fn build_run_setup(
     env: &mut ExecEnv,
     parsed: &Prompt,
     included_prompts: usize,
-    active_plugins: &[Arc<Plugin>],
     args_json: String,
 ) -> Result<(RunSetup, Option<Arc<TraceRecorder>>), HostError> {
     let vfs = build_vfs(env.request.workdir.as_deref())
@@ -1030,9 +1030,8 @@ async fn build_run_setup(
         &env.request.model,
         env.assets.raw_model.take(),
         env.assets.search_rps,
-        &env.assets.web_search_cell,
         &mut env.redactor,
-        env.hooks.runtime.as_ref(),
+        &env.hooks.runtime,
     )
     .await
     .map_err(|error| {
@@ -1045,12 +1044,13 @@ async fn build_run_setup(
         )
     })?;
 
+    let resources = build_resources(broker_res.web_search)
+        .map_err(|error| plugin_failure(vec![error], Some(&env.assets.discovery)))?;
     let trace_recorder = open_trace_recorder(
         env,
         parsed.frontmatter().name(),
         included_prompts,
         broker_res.gateway_url,
-        active_plugins,
     )
     .map_err(|error| HostError::Runtime {
         error: Box::new(error),
@@ -1073,6 +1073,7 @@ async fn build_run_setup(
         let mut setup = session
             .setup(broker_res.broker, Arc::new(TokioTimer))
             .map_err(|error| enrich_parse_error(error, &env.assets.discovery, &[], &[]))?
+            .pack_wrapper(session.pack_wrapper())
             .vfs(vfs)
             .role_models(broker_res.role_models);
         if let Some(model_id) = broker_res.selected_model {
@@ -1102,7 +1103,7 @@ async fn build_run_setup(
         setup
     };
 
-    Ok((setup, trace_recorder))
+    Ok((setup.resources(resources), trace_recorder))
 }
 
 async fn drive_and_finalize(
@@ -1346,11 +1347,11 @@ fn open_trace_recorder(
     prompt_name: &str,
     included_prompts: usize,
     gateway_url: Option<String>,
-    active_plugins: &[Arc<Plugin>],
 ) -> Result<Option<Arc<TraceRecorder>>, Error> {
     let Some(target) = env.request.trace.as_ref() else {
         return Ok(None);
     };
+    let active_plugins = &env.assets.plugins.active;
     let plugins = active_plugins
         .iter()
         .map(|plugin| format!("{}@{}", plugin.name(), plugin.version()))
@@ -1373,37 +1374,11 @@ fn open_trace_recorder(
     Ok(Some(Arc::new(recorder)))
 }
 
-fn build_resources(
-    web_search_cell: Arc<OnceLock<WebSearchResource>>,
-) -> Result<HostResources, Error> {
+fn build_resources(web_search: Option<WebSearchResource>) -> Result<HostResources, Error> {
     let mut resources = HostResources::new();
-    harness_client::provide_web_search(&mut resources, move || web_search_cell.get().cloned())
+    harness_client::provide_web_search(&mut resources, move || web_search.clone())
         .map_err(|err| with_fact(err, ErrorFact::Reason, "plugin_resources"))?;
     Ok(resources)
-}
-
-fn build_host(
-    prompts: Arc<AgentPromptFinder>,
-    resources: HostResources,
-    discovered: &DiscoveredPlugins,
-    session: Option<&Session>,
-) -> Arc<Host> {
-    let mut builder = Host::builder(prompts as Arc<dyn PromptFinder>).with_resources(resources);
-    for file in &discovered.files {
-        builder = builder.with_plugin_file(&file.path);
-    }
-    if discovered.load_builtins {
-        builder = builder
-            .with_plugin(runvil_plugin_sdk::entry::<std_plugin::Std>)
-            .with_plugin(runvil_plugin_sdk::entry::<web_plugin::Web>)
-            .with_plugin(runvil_plugin_sdk::entry::<urls_plugin::Urls>)
-            .with_plugin(runvil_plugin_sdk::entry::<lexical_plugin::Lexical>);
-        // .with_plugin(runvil_plugin_sdk::entry::<bashkit_plugin::Bashkit>);
-    }
-    if let Some(session) = session.cloned() {
-        builder = builder.with_rust_plugin(move |registry| session.wrap_packs(registry));
-    }
-    builder.build()
 }
 
 fn resolve_run_args(
@@ -1424,82 +1399,26 @@ fn resolve_run_args(
     args::resolve_args(prompt, input, policy)
 }
 
-fn inspect_plugin_reports(
-    host: &Host,
-    step_tiers: &[PluginTier],
-    discovery: &PromptDiscovery,
-) -> Result<(Vec<Arc<Plugin>>, Vec<String>), HostError> {
-    let mut active_plugins = Vec::new();
-    let mut fatal_failures = Vec::new();
-    let mut warnings = Vec::new();
-    let mut plugin_tiers = BTreeMap::<String, PluginTier>::new();
-
-    for (index, report) in host.plugin_reports().iter().enumerate() {
-        let step_tier = step_tiers.get(index).copied();
-        let mut shadowed = false;
-
-        for failure in report.failures() {
-            let is_pack_conflict = failure.code == ErrorCode::PluginLoadFailed
-                && failure
-                    .facts
-                    .get(&ErrorFact::Reason)
-                    .and_then(Value::as_str)
-                    == Some("pack");
-
-            let is_builtin_shadow = step_tier.is_none() && is_pack_conflict;
-            let is_lower_tier_shadow = step_tier.is_some_and(|tier| {
-                is_pack_conflict
-                    && report.plugins().iter().any(|plugin| {
-                        plugin_tiers
-                            .get(plugin.name())
-                            .is_some_and(|winner_tier| *winner_tier < tier)
-                    })
-            });
-
-            if is_builtin_shadow {
-                shadowed = true;
-            } else if is_lower_tier_shadow {
-                shadowed = true;
-                if let Some(plugin) = report.plugins().first() {
-                    warnings.push(format!(
-                        "shadowed duplicate plugin {:?} from lower-priority search tier",
-                        plugin.name(),
-                    ));
-                }
-            } else {
-                fatal_failures.push(failure);
-            }
-        }
-
-        if !shadowed {
-            for plugin in report.plugins() {
-                if let Some(tier) = step_tier {
-                    plugin_tiers.entry(plugin.name().to_owned()).or_insert(tier);
-                }
-                active_plugins.push(Arc::clone(plugin));
-            }
-        }
+fn plugin_failure(errors: Vec<Error>, discovery: Option<&PromptDiscovery>) -> HostError {
+    let mut failures = errors.into_iter();
+    let mut primary = failures
+        .next()
+        .unwrap_or_else(|| Error::specific(ErrorCode::Internal, "missing plugin error"));
+    if let Some(discovery) = discovery {
+        resolve_error_file_in_place(&mut primary, &discovery.finder.to_prompt_paths());
     }
-
-    let Some(first) = fatal_failures.first().copied() else {
-        return Ok((active_plugins, warnings));
-    };
-
-    let prompt_paths = discovery.finder.to_prompt_paths();
-    let mut primary = first.clone();
-    resolve_error_file_in_place(&mut primary, &prompt_paths);
     let mut notes = Vec::new();
     if let Some(path) = primary.facts.get(&ErrorFact::Path).and_then(Value::as_str) {
         notes.push(("plugin", path.to_owned()));
     }
-    for extra in fatal_failures.iter().skip(1) {
-        notes.push(("additional_plugin_error", extra.message.clone()));
+    for extra in failures {
+        notes.push(("additional_plugin_error", extra.message));
     }
-    Err(HostError::Plugin {
+    HostError::Plugin {
         error: Box::new(primary),
         notes,
         extra_facts: Vec::new(),
-    })
+    }
 }
 
 fn enrich_parse_error(
@@ -1739,6 +1658,155 @@ mod tests {
                 warnings: Vec::new(),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn scoped_runs_isolate_root_linked_prompts_workdirs_and_journals() {
+        let temp = TempDir::new().unwrap();
+        let runtime = SharedRuntime::new().open_host_scope();
+        let run = |name: &'static str| {
+            let dir = temp.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            let prompt = dir.join("main.md");
+            fs::write(&prompt, format!(
+                "---\nname: main\ndescription: Main\nrunvil: 0\nuses: [std]\nprompts: [worker.md]\n---\n\n\
+                 ## Run\n\n```lua\nlocal child = execute('worker.md', {{}})\nlocal text = tools.call('std/read', {{ path = '/note.txt' }})\nreturn '{name}:' .. child .. ':' .. text\n```\n"
+            )).unwrap();
+            fs::write(dir.join("worker.md"), format!(
+                "---\nname: worker\ndescription: Worker\nrunvil: 0\n---\n\n## Run\n\n```lua\nreturn '{name}'\n```\n"
+            )).unwrap();
+            fs::write(dir.join("note.txt"), name).unwrap();
+            let mut req = test_request(prompt);
+            req.model.offline = true;
+            req.journal.journal = Some(dir.join("journal.db"));
+            req.workdir = Some(dir);
+            let runtime = runtime.clone();
+            async move {
+                let journal = req.journal.journal.clone();
+                let RunOutcome::Completed {
+                    output,
+                    run_id: Some(id),
+                    ..
+                } = execute_shared(req, &runtime, RunCancel::new(), None)
+                    .await
+                    .unwrap()
+                else {
+                    panic!("expected recorded completion");
+                };
+                assert_eq!(output.unwrap(), format!("{name}:{name}:{name}"));
+                let query = crate::inspect::InspectQuery::summary(id, journal);
+                let summary = crate::inspect::inspect_run_json(&query, &Redactor::default())
+                    .await
+                    .unwrap();
+                assert_eq!(summary["usage"]["tool_calls"], 1);
+            }
+        };
+        tokio::join!(run("left"), run("right"));
+    }
+
+    #[tokio::test]
+    async fn help_check_retry_and_active_run_share_an_owner_but_not_credentials() {
+        let temp = TempDir::new().unwrap();
+        let prompt = temp.path().join("search.md");
+        fs::write(
+            &prompt,
+            "---\nname: search\ndescription: Search\nrunvil: 0\nuses: [web]\n---\n\n\
+             ## Run\n\n```lua\nreturn tools.call('web/search', { query = 'local' })\n```\n",
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut req = test_request(prompt);
+        req.model.gateway_url = Some(format!("http://{}/v1", listener.local_addr().unwrap()));
+        let app = SharedRuntime::new();
+        let scope = app.open_host_scope();
+        let other = app.open_host_scope();
+        let help = scope
+            .render_help(&req.plugins, &[String::from("web/search")])
+            .unwrap();
+        assert!(help.contains("web/search"));
+        req.check = true;
+        scope.execute(req.clone()).await.unwrap();
+        req.check = false;
+
+        let gateway = async {
+            use tokio::io::{
+                AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
+            };
+
+            for (key, search) in [
+                ("bad", false),
+                ("first", false),
+                ("first", true),
+                ("second", false),
+                ("second", true),
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut headers).await.unwrap(), 0);
+                }
+                let headers = headers.to_ascii_lowercase();
+                assert!(headers.contains(&format!("authorization: bearer {key}\r\n")));
+                assert_eq!(headers.starts_with("post /v1/tools/web_search "), search);
+                if let Some(size) = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                {
+                    reader
+                        .read_exact(&mut vec![0; size.parse().unwrap()])
+                        .await
+                        .unwrap();
+                }
+                let (status, body) = if key == "bad" {
+                    ("401 Unauthorized", json!({"error": {"message": "retry"}}))
+                } else if search {
+                    if key == "second" {
+                        scope.close_host_scope();
+                    }
+                    (
+                        "200 OK",
+                        json!({"query":"local", "results":[{"url":"https://example.org", "title":key}]}),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        json!({"object":"list", "data":[{"id":"mock-model","object":"model","kind":"chat","description":"Mock","context":32768,"thinking":"never"}]}),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.to_string().len()
+                );
+                reader
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        };
+        let exercise = async {
+            req.model.gateway_key = Some(String::from("bad"));
+            assert!(scope.execute(req.clone()).await.is_err());
+            for key in ["first", "second"] {
+                req.model.gateway_key = Some(key.to_owned());
+                let RunOutcome::Completed {
+                    output: Some(text), ..
+                } = scope.execute(req.clone()).await.unwrap()
+                else {
+                    panic!("expected search output");
+                };
+                assert!(text.contains(key));
+            }
+            req.check = true;
+            assert!(scope.execute(req.clone()).await.is_err());
+            other.execute(req).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(gateway, Box::pin(exercise));
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

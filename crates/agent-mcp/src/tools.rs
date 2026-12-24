@@ -11,7 +11,7 @@ use agent_auth::{CredentialStore, discover_models};
 use agent_host::{
     CustomProviderSpec, Diagnostic, InputSource, InspectKind, InspectQuery, JournalOptions,
     ModelOptions, PluginOptions, Redactor, ReplaySpec, RunOutcome, RunRequest, SharedRuntime,
-    execute, inspect_run_json, list_runs_json, render_help,
+    inspect_run_json, list_runs_json,
 };
 use runvil::harness::RunId;
 use runvil_journal::{ForkPoint, StopCondition};
@@ -25,6 +25,8 @@ const MAX_WAIT_SECONDS: u64 = 120;
 
 /// Context shared across tool calls inside one daemon process.
 pub(crate) struct ToolContext {
+    // Detached jobs can outlive a transport session. Share approved Plugins
+    // across calls but give each check and job its own Host.
     pub(crate) runtime: SharedRuntime,
     pub(crate) jobs: Arc<JobRegistry>,
     pub(crate) no_keyring: bool,
@@ -362,8 +364,8 @@ pub(crate) async fn dispatch_tool(
     };
 
     match name {
-        "runvil_doc" => Some(handle_doc(&args).await),
-        "runvil_check" => Some(handle_check(&args).await),
+        "runvil_doc" => Some(handle_doc(ctx, &args).await),
+        "runvil_check" => Some(handle_check(ctx, &args).await),
         "runvil_models" => Some(handle_models(ctx, &args).await),
         "runvil_cancel" => Some(handle_cancel(ctx, &args)),
         "runvil_inspect" => Some(handle_inspect(ctx, &args, progress_tx).await),
@@ -379,10 +381,13 @@ pub(crate) async fn dispatch_tool(
     }
 }
 
-async fn handle_doc(args: &Map<String, Value>) -> ToolOutcome {
+async fn handle_doc(ctx: &ToolContext, args: &Map<String, Value>) -> ToolOutcome {
     let topics = string_array(args, "topics");
-    let res =
-        tokio::task::spawn_blocking(move || render_help(&PluginOptions::default(), &topics)).await;
+    let runtime = ctx.runtime.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        runtime.render_help(&PluginOptions::default(), &topics)
+    })
+    .await;
     match res {
         Ok(Ok(markdown)) => ToolOutcome::ok(json!({ "markdown": markdown })),
         Ok(Err(failure)) => failure_outcome(&failure),
@@ -394,7 +399,7 @@ async fn handle_doc(args: &Map<String, Value>) -> ToolOutcome {
     }
 }
 
-async fn handle_check(args: &Map<String, Value>) -> ToolOutcome {
+async fn handle_check(ctx: &ToolContext, args: &Map<String, Value>) -> ToolOutcome {
     let workdir = optional_path(args, "workdir");
     let Some(prompt_raw) = optional_str(args, "prompt") else {
         return ToolOutcome::err(
@@ -427,7 +432,7 @@ async fn handle_check(args: &Map<String, Value>) -> ToolOutcome {
         ..RunRequest::default()
     };
 
-    match execute(request).await {
+    match ctx.runtime.execute(request).await {
         Ok(RunOutcome::CheckPassed {
             prompt_name,
             included_prompts,

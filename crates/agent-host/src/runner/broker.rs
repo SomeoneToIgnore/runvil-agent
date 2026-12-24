@@ -6,7 +6,7 @@ use std::env;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use harness_client::{
@@ -25,12 +25,15 @@ use runvil_journal::JournalError;
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
+use super::plugin_sets::{HostScopeId, PluginSets};
 use crate::redact::Redactor;
 
 const MAX_PACER_LEADERS: usize = 64;
 
 /// Process-wide shared runtime state hoisted across concurrent
 /// [`crate::execute_shared`] prompt runs:
+/// - Loaded Plugins and approved selections. Hosts are private unless the
+///   application explicitly opens a scope with [`Self::open_host_scope`].
 /// - Key-scoped `DirectClient` pacer leaders (`(host_scope, sha256(api_key))`,
 ///   bounded to 64 LRU entries) so concurrent runs multiplex onto one
 ///   `TokenRatePacer` and `reqwest::Client` pool per key.
@@ -40,6 +43,8 @@ const MAX_PACER_LEADERS: usize = 64;
 ///   lock races when two concurrent runs target the same journal file.
 #[derive(Clone, Default)]
 pub struct SharedRuntime {
+    pub(super) plugins: Arc<PluginSets>,
+    pub(super) scope: Option<Arc<HostScopeId>>,
     pacer_leaders: Arc<Mutex<LruPacerPool>>,
     direct_web_search_proxy: Option<(String, SecretString)>,
     active_journals: Arc<Mutex<HashSet<PathBuf>>>,
@@ -89,11 +94,12 @@ impl fmt::Debug for SharedRuntime {
         f.debug_struct("SharedRuntime")
             .field("pacer_leaders", &self.pacer_leader_count())
             .field("active_journals", &active_journals)
+            .field("scoped", &self.scope.is_some())
             .field(
                 "has_direct_web_search_proxy",
                 &self.direct_web_search_proxy.is_some(),
             )
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -338,6 +344,7 @@ impl InferenceBroker for CompositeDirectBroker {
 
 pub(super) struct BrokerResolution {
     pub(super) broker: Arc<dyn InferenceBroker>,
+    pub(super) web_search: Option<WebSearchResource>,
     pub(super) selected_model: Option<ModelId>,
     pub(super) role_models: BTreeMap<ModelRole, ModelId>,
     pub(super) gateway_url: Option<String>,
@@ -371,9 +378,8 @@ pub(super) async fn resolve_broker(
     options: &ModelOptions,
     raw_model: Option<String>,
     search_rps: Option<f64>,
-    web_search_cell: &OnceLock<WebSearchResource>,
     redactor: &mut Redactor,
-    runtime: Option<&SharedRuntime>,
+    runtime: &SharedRuntime,
 ) -> Result<BrokerResolution, Error> {
     let explicit_gateway_url = options
         .gateway_url
@@ -409,6 +415,7 @@ pub(super) async fn resolve_broker(
         }
         return Ok(BrokerResolution {
             broker: Arc::new(OfflineBroker) as Arc<dyn InferenceBroker>,
+            web_search: None,
             selected_model,
             role_models: gw_roles,
             gateway_url: None,
@@ -422,7 +429,6 @@ pub(super) async fn resolve_broker(
             &stored_roles,
             options,
             search_rps,
-            web_search_cell,
             redactor,
             runtime,
         )?
@@ -460,13 +466,13 @@ pub(super) async fn resolve_broker(
         WebSearchResource::gateway(gateway.endpoint(), gateway.key().cloned()),
         search_rps,
     )?;
-    let _ = web_search_cell.set(search_resource);
     let url = gateway.endpoint().url().to_owned();
     let client = gateway
         .client()
         .with_request_limits(MODEL_RECEIVE_TIMEOUT, MODEL_MAX_RESPONSE_BYTES);
     Ok(BrokerResolution {
         broker: Arc::new(ConfiguredGatewayBroker(client)),
+        web_search: Some(search_resource),
         selected_model,
         role_models: gw_roles,
         gateway_url: Some(url),
@@ -500,19 +506,14 @@ fn parse_role_entries(
     Ok(out)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal broker resolution threads explicit/stored roles, runtime pool, and search resources"
-)]
 fn resolve_direct_composite(
     raw_model: Option<&str>,
     cli_roles: &[(ModelRole, String)],
     stored_roles: &[(ModelRole, String)],
     options: &ModelOptions,
     search_rps: Option<f64>,
-    web_search_cell: &OnceLock<WebSearchResource>,
     redactor: &mut Redactor,
-    runtime: Option<&SharedRuntime>,
+    runtime: &SharedRuntime,
 ) -> Result<Option<BrokerResolution>, Error> {
     let primary_is_direct = raw_model.is_some_and(|s| is_direct_slug(s, options));
     let cli_role_is_direct = cli_roles.iter().any(|(_, s)| is_direct_slug(s, options));
@@ -521,20 +522,13 @@ fn resolve_direct_composite(
         return Ok(None);
     }
 
-    let mut local_leaders: BTreeMap<(String, [u8; 32]), DirectClient> = BTreeMap::new();
     let mut by_model: BTreeMap<ModelId, DirectEntry> = BTreeMap::new();
     let mut by_server: BTreeMap<String, ModelId> = BTreeMap::new();
     let mut first_url: Option<String> = None;
 
     let mut register_slug = |slug: &str| -> Result<ModelId, Error> {
         let mut built = build_single_direct_client(slug, options, redactor)?;
-        if let Some(shared) = runtime {
-            built.client = shared.attach_pacer(built.pacer_key, built.client);
-        } else if let Some(leader) = local_leaders.get(&built.pacer_key) {
-            built.client = built.client.share_pacer_from(leader);
-        } else {
-            local_leaders.insert(built.pacer_key, built.client.clone());
-        }
+        built.client = runtime.attach_pacer(built.pacer_key, built.client);
         if first_url.is_none() {
             first_url = Some(built.url);
         }
@@ -584,21 +578,20 @@ fn resolve_direct_composite(
         return Ok(None);
     }
 
-    if let Some(resource) =
-        resolve_brave_web_search(options.brave_key.as_deref(), search_rps, redactor)?
+    let mut web_search =
+        resolve_brave_web_search(options.brave_key.as_deref(), search_rps, redactor)?;
+    if web_search.is_some()
+        && let Some((proxy_url, proxy_token)) = runtime.direct_web_search_proxy()
     {
-        let final_resource = match runtime.and_then(SharedRuntime::direct_web_search_proxy) {
-            Some((proxy_url, proxy_token)) => {
-                redactor.add_secret(proxy_token.expose_secret());
-                WebSearchResource::gateway_url(proxy_url, Some(proxy_token.clone()))
-                    .map_err(|err| with_fact(err, ErrorFact::Reason, "plugin_resources"))?
-            }
-            None => resource,
-        };
-        let _ = web_search_cell.set(final_resource);
+        redactor.add_secret(proxy_token.expose_secret());
+        web_search = Some(
+            WebSearchResource::gateway_url(proxy_url, Some(proxy_token.clone()))
+                .map_err(|err| with_fact(err, ErrorFact::Reason, "plugin_resources"))?,
+        );
     }
 
     Ok(Some(BrokerResolution {
+        web_search,
         broker: Arc::new(CompositeDirectBroker {
             by_model,
             by_server,

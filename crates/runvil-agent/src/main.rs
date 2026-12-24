@@ -19,7 +19,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use agent_host::{HostFailure, PluginOptions, Redactor, RunOutcome, RunRequest};
+use agent_host::{HostFailure, PluginOptions, Redactor, RunOutcome, RunRequest, SharedRuntime};
 use runvil::ErrorCode;
 
 use crate::cli::ParseOutcome;
@@ -68,6 +68,7 @@ fn main() -> ExitCode {
 }
 
 async fn dispatch(outcome: ParseOutcome) -> ExitCode {
+    let app = SharedRuntime::new();
     match outcome {
         ParseOutcome::Help(_) => ExitCode::SUCCESS,
         ParseOutcome::Mcp(args) => {
@@ -95,8 +96,8 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
             }
         }
         ParseOutcome::HelpModel => {
-            let Ok(res) = tokio::task::spawn_blocking(|| {
-                agent_host::render_help(&PluginOptions::default(), &[])
+            let Ok(res) = tokio::task::spawn_blocking(move || {
+                app.render_help(&PluginOptions::default(), &[])
             })
             .await
             else {
@@ -114,8 +115,7 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
             let topics = args.topics;
             let error_format = args.error_format;
             let Ok(res) =
-                tokio::task::spawn_blocking(move || agent_host::render_help(&plugins, &topics))
-                    .await
+                tokio::task::spawn_blocking(move || app.render_help(&plugins, &topics)).await
             else {
                 return diagnostics::exit_code(ExitKind::Runtime);
             };
@@ -158,11 +158,17 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
             request,
             no_keyring,
             error_format,
-        } => run_with_credentials(*request, no_keyring, error_format).await,
+        } => {
+            let scope = app.open_host_scope();
+            let status = run_with_credentials(&scope, *request, no_keyring, error_format).await;
+            scope.close_host_scope();
+            status
+        }
     }
 }
 
 async fn run_with_credentials(
+    runtime: &SharedRuntime,
     mut request: RunRequest,
     no_keyring: bool,
     error_format: ErrorFormat,
@@ -179,7 +185,7 @@ async fn run_with_credentials(
     let retry_template = (!no_keyring && request.input != Some(agent_host::InputSource::Stdin))
         .then(|| request.clone());
 
-    match agent_host::execute(request).await {
+    match runtime.execute(request).await {
         Ok(outcome) => finish_run(Ok(outcome), error_format),
         Err(failure) => {
             if let Some(mut retry_req) = retry_template
@@ -197,7 +203,7 @@ async fn run_with_credentials(
                 {
                     return render_error(&diag, error_format, &retry_redactor);
                 }
-                return finish_run(agent_host::execute(retry_req).await, error_format);
+                return finish_run(runtime.execute(retry_req).await, error_format);
             }
             finish_run(Err(failure), error_format)
         }

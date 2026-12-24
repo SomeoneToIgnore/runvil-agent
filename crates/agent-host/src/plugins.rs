@@ -41,7 +41,7 @@ pub(crate) enum PluginTier {
     SystemDir,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct DiscoveredPluginFile {
     pub(crate) path: PathBuf,
     pub(crate) tier: PluginTier,

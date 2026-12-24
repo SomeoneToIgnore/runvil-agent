@@ -211,7 +211,7 @@ pub(crate) async fn dispatch_rpc(
             new_session_id: None,
         },
         "resources/read" => {
-            let body = handle_resources_read(req_id, params, ctx.no_keyring).await;
+            let body = handle_resources_read(req_id, params, ctx).await;
             RpcReply::Response {
                 body,
                 new_session_id: None,
@@ -304,11 +304,11 @@ async fn handle_tools_call(
     jsonrpc_ok(req_id, format_tool_result(outcome, session_version))
 }
 
-async fn handle_resources_read(req_id: Value, params: Option<&Value>, no_keyring: bool) -> Value {
+async fn handle_resources_read(req_id: Value, params: Option<&Value>, ctx: &ToolContext) -> Value {
     let Some(uri) = params.and_then(|p| p.get("uri")).and_then(Value::as_str) else {
         return jsonrpc_error(req_id, -32602, "missing required `params.uri`");
     };
-    match resources::read_resource(uri, no_keyring).await {
+    match resources::read_resource(uri, ctx.no_keyring, &ctx.runtime).await {
         Ok((mime, text)) => jsonrpc_ok(
             req_id,
             json!({
