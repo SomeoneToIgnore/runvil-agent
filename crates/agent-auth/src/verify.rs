@@ -162,8 +162,9 @@ pub async fn discover_models(
         let statuses = store.list_status()?;
         let mut list = Vec::new();
         for status in statuses {
-            // Custom endpoints can disappear between listing and lookup.
-            let Ok((entry, is_custom)) = store.lookup_provider(&status.id) else {
+            // A saved custom ID can now be a built-in alias. Its credential
+            // name still identifies the exact entry that produced this row.
+            let Ok((entry, is_custom)) = store.lookup_provider(&status.key_env) else {
                 continue;
             };
             if matches!(entry.kind, ProviderKind::Model | ProviderKind::Gateway) {
@@ -405,20 +406,38 @@ mod tests {
     #[test]
     fn keyless_discovery_requires_an_explicit_loopback_url() {
         let store = CredentialStore::in_memory();
-        let mut entry = find_provider("unsloth").unwrap().clone();
-        entry.key_env = "RUNVIL_TEST_DISCOVERY_KEY".into();
-        entry.url_env = "RUNVIL_TEST_DISCOVERY_URL".into();
-        assert!(discovery_inputs(&store, &entry, false).unwrap().is_none());
+        let entry = find_provider("unsloth").unwrap();
+        // Keep the catalog identity intact. Isolate any real overrides in a
+        // child process instead of changing the shared process environment.
+        if std::env::var_os(&entry.key_env).is_some() || std::env::var_os(&entry.url_env).is_some()
+        {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "verify::tests::keyless_discovery_requires_an_explicit_loopback_url",
+                ])
+                .env_remove(&entry.key_env)
+                .env_remove(&entry.url_env)
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{child:?}"
+            );
+            return;
+        }
+        assert!(discovery_inputs(&store, entry, false).unwrap().is_none());
 
         store
             .set_base_url(&entry.id, Some("http://[::1]:12345/v1"))
             .unwrap();
-        assert!(discovery_inputs(&store, &entry, false).unwrap().is_some());
+        assert!(discovery_inputs(&store, entry, false).unwrap().is_some());
 
         store
             .set_base_url(&entry.id, Some("https://localhost.example.test/v1"))
             .unwrap();
-        assert!(discovery_inputs(&store, &entry, false).unwrap().is_none());
-        assert!(discovery_inputs(&store, &entry, true).unwrap().is_none());
+        assert!(discovery_inputs(&store, entry, false).unwrap().is_none());
+        assert!(discovery_inputs(&store, entry, true).unwrap().is_none());
     }
 }
