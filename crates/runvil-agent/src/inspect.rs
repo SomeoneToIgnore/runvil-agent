@@ -5,18 +5,21 @@ mod table;
 mod text;
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-use agent_host::Redactor;
-use runvil::harness::RunId;
+use agent_host::{InspectKind, InspectQuery, Redactor};
+use runvil::harness::{RecordKind, RunId};
 use runvil_journal::{
     CallUsage, Journal, JournalError, MaterializedFiles, RunInfo, RunUsageReport, SectionSpan,
     SectionUsage, StoredRecord, TokenTotals,
 };
+use serde_json::{Map, Value};
 
-use crate::cli::{InspectArgs, RunsArgs};
-use crate::diagnostics::Diagnostic;
+use crate::cli::{InspectArchiveArgs, InspectArgs, RunsArgs};
+use crate::diagnostics::{Diagnostic, ExitKind};
 
 #[derive(Debug)]
 struct InspectView<'a> {
@@ -36,7 +39,7 @@ pub(crate) fn format_recorded_run_line(run_id: i64, usage: Option<&TokenTotals>)
 
 pub(crate) async fn run_list(args: &RunsArgs, redactor: &Redactor) -> Result<String, Diagnostic> {
     let path = agent_host::resolve_journal_path(args.journal.as_deref());
-    let Some(journal) = Journal::open_existing(&path)
+    let Some(journal) = Journal::open_read_only(&path)
         .await
         .map_err(|error| Diagnostic::from_journal_error("journal.open_failed", &error))?
     else {
@@ -46,12 +49,15 @@ pub(crate) async fn run_list(args: &RunsArgs, redactor: &Redactor) -> Result<Str
         return Ok(format!("no runs recorded in {}", path.display()));
     };
 
-    let runs = journal
+    let mut runs = journal
         .runs()
         .await
         .map_err(|error| Diagnostic::from_journal_error("journal.read_failed", &error))?;
 
     if args.json {
+        for info in &mut runs {
+            redactor.redact_run_info(info);
+        }
         return Ok(json::render_runs_json(&runs, redactor));
     }
 
@@ -67,31 +73,46 @@ pub(crate) async fn run_inspect(
     redactor: &Redactor,
 ) -> Result<String, Diagnostic> {
     let path = agent_host::resolve_journal_path(args.journal.as_deref());
-    let Some(journal) = Journal::open_existing(&path)
+    let Some(journal) = Journal::open_read_only(&path)
         .await
         .map_err(|error| Diagnostic::from_journal_error("journal.open_failed", &error))?
     else {
         return Err(Diagnostic::journal_not_found(&path));
     };
 
-    let (info, all_stored) = tokio::try_join!(
+    let (mut info, mut all_stored) = tokio::try_join!(
         journal.run_info(args.run_id),
         journal.stored_records(args.run_id),
     )
     .map_err(|error| Diagnostic::from_journal_error("journal.read_failed", &error))?;
 
+    redactor.redact_run_info(&mut info);
     let limit = args
         .at
         .map_or(all_stored.len(), |seq| seq.min(all_stored.len()));
-    let stored_slice = &all_stored[..limit];
+    let stored_slice = &mut all_stored[..limit];
     let plain_slice = stored_slice
         .iter()
         .map(|stored| stored.record.clone())
         .collect::<Vec<_>>();
     let timeline = runvil_journal::section_timeline(&plain_slice);
-    let files = runvil_journal::materialize_records(&plain_slice, None);
-    let usage = runvil_journal::summarize_usage(&all_stored, Some(limit), args.task_id.as_deref())
+    let query = InspectQuery {
+        at: args.at,
+        task: args.task_id.clone(),
+        from_seq: args.archive.from_seq,
+        limit: args.archive.limit.map(NonZeroUsize::get),
+        tail: args.archive.tail.map(NonZeroUsize::get),
+        max_bytes: args.archive.max_bytes.map(NonZeroUsize::get),
+        ..InspectQuery::summary(args.run_id, args.journal.clone())
+    };
+    let views = archive_views(&args.archive);
+    let archive = query
+        .archive_fields(&journal, stored_slice, &views, redactor)
+        .await?;
+    let files = query.files(&journal, &plain_slice).await?;
+    let usage = runvil_journal::summarize_usage(stored_slice, None, args.task_id.as_deref())
         .with_replayed_records(info.replayed_records);
+    prepare_compact_rows(args, stored_slice, redactor);
 
     let diff_base = if let Some(base_id) = args.diff {
         let base_usage = journal
@@ -103,7 +124,7 @@ pub(crate) async fn run_inspect(
         None
     };
 
-    let (files, dumped) = export_if_requested(files, args.dump_store.as_deref()).await?;
+    let (files, dumped) = export_if_requested(files, args.archive.dump_store.as_deref()).await?;
 
     let view = InspectView {
         info: &info,
@@ -116,10 +137,103 @@ pub(crate) async fn run_inspect(
     };
 
     if args.json {
-        return json::render_inspect_json(args, &view, redactor);
+        let summary = json::render_inspect_json(args, &view, redactor)?;
+        if archive.is_empty() {
+            return Ok(summary);
+        }
+        let mut root: Map<String, Value> =
+            serde_json::from_str(&summary).map_err(|err| json_error(&err))?;
+        drop(summary);
+        root.extend(archive);
+        return serde_json::to_string_pretty(&root).map_err(|err| json_error(&err));
     }
 
-    Ok(text::render_inspect_text(args, &view, redactor))
+    let mut out = text::render_inspect_text(args, &view, redactor);
+    for (section, value) in archive {
+        let _ = write!(out, "\n\n{section}:");
+        if value.is_null() {
+            out.push_str(" unavailable in this journal");
+        } else if section == "sources" {
+            write_sources(&mut out, &value);
+        } else {
+            out.push('\n');
+            out.push_str(&serde_json::to_string_pretty(&value).map_err(|err| json_error(&err))?);
+        }
+    }
+    Ok(out)
+}
+
+fn prepare_compact_rows(args: &InspectArgs, rows: &mut [StoredRecord], redactor: &Redactor) {
+    if args.events {
+        InspectQuery::compact_events(rows);
+    }
+    // The text renderer previews only the beginning of each payload. Match
+    // secrets against the whole value first, before a preview can split one.
+    if !args.json && (args.events || args.effects) {
+        for row in rows {
+            let record = &mut row.record;
+            let selected = if record.kind == RecordKind::Event {
+                args.events
+            } else {
+                args.effects
+            };
+            if selected && task_matches(args.task_id.as_deref(), &record.task_id) {
+                record.payload = redactor.redact_json(&record.payload);
+            }
+        }
+    }
+}
+
+fn archive_views(args: &InspectArchiveArgs) -> Vec<InspectKind> {
+    let mut views = Vec::new();
+    if args.manifest {
+        views.push(InspectKind::Manifest);
+    }
+    if args.sources {
+        views.push(InspectKind::Sources);
+    }
+    if let Some(name) = &args.source {
+        views.push(InspectKind::Source(name.clone()));
+    }
+    if args.rounds {
+        views.push(InspectKind::Rounds);
+    }
+    if args.details {
+        views.push(InspectKind::Details);
+    }
+    views
+}
+
+fn write_sources(out: &mut String, sources: &Value) {
+    if let Some(entries) = sources.as_object() {
+        for (name, value) in entries {
+            let _ = write!(out, "\n  {name:?}");
+            if let Some(text) = value.as_str() {
+                for line in text.lines() {
+                    out.push_str("\n    ");
+                    for ch in line.chars() {
+                        if ch.is_control() && ch != '\t' {
+                            out.extend(ch.escape_default());
+                        } else {
+                            out.push(ch);
+                        }
+                    }
+                }
+            } else {
+                let _ = write!(out, " {value}");
+            }
+        }
+    }
+}
+
+fn json_error(error: &serde_json::Error) -> Diagnostic {
+    Diagnostic::new(
+        ExitKind::Runtime,
+        "inspect.json_error",
+        format!("cannot render archive: {error}"),
+        "The inspection output could not be serialized as JSON.",
+        "Inspect a smaller window of records.",
+    )
 }
 
 async fn export_if_requested(
@@ -550,7 +664,7 @@ mod tests {
             effects: false,
             store: false,
             vfs: false,
-            dump_store: None,
+            archive: InspectArchiveArgs::default(),
             at: None,
             task_id: None,
             json: false,

@@ -18,11 +18,32 @@ use crate::runner::resolve_journal_path;
 
 const DEFAULT_WINDOW_LIMIT: usize = 50;
 const MAX_WINDOW_LIMIT: usize = 200;
-const DEFAULT_MAX_FILE_BYTES: usize = 32 * 1024;
+const DEFAULT_MAX_BYTES: usize = 32 * 1024;
 const MAX_FAILURE_ANOMALIES: usize = 6;
 
+impl Redactor {
+    /// Scrubs the display copy before a text formatter shortens it. The
+    /// journal stores input JSON as a string, so the outer JSON redactor
+    /// alone cannot recognize sensitive keys inside it.
+    pub fn redact_run_info(&self, info: &mut RunInfo) {
+        for text in std::iter::once(&mut info.launch.args).chain(info.result.as_mut()) {
+            if text.trim_start().starts_with(['{', '['])
+                && let Ok(json) = serde_json::from_str::<Value>(text)
+            {
+                let clean = self.redact_json(&json);
+                if clean != json {
+                    *text = clean.to_string();
+                }
+            }
+            if let std::borrow::Cow::Owned(clean) = self.redact_str(text) {
+                *text = clean;
+            }
+        }
+    }
+}
+
 /// View selector for [`inspect_run_json`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum InspectKind {
     /// Run metadata, timeline, usage summary, store/vfs index, and failure digest.
     #[default]
@@ -33,6 +54,16 @@ pub enum InspectKind {
     Events,
     /// Windowed effect and answer records (`from_seq`, `limit`, or `tail`).
     Effects,
+    /// Recorded configuration, catalogs, startup state, and source sizes.
+    Manifest,
+    /// Archived prompt text keyed by exact finder name.
+    Sources,
+    /// One archived source, looked up by name without resolving a path.
+    Source(String),
+    /// Windowed model requests, including binding and tool sets.
+    Rounds,
+    /// Windowed compact records with their complete persisted details.
+    Details,
 }
 
 /// Parameters for [`inspect_run_json`] (kept <= 12 fields for `build-checks`).
@@ -42,13 +73,13 @@ pub struct InspectQuery {
     pub run_id: RunId,
     /// Optional explicit SQLite journal file path.
     pub journal: Option<PathBuf>,
-    /// Selected view (`Summary`, `Usage`, `Events`, `Effects`).
+    /// Selected view.
     pub kind: InspectKind,
     /// Optional exclusive record cutoff for time-travel inspection.
     pub at: Option<usize>,
     /// Optional task filter (`"0"`, `"0.1"`).
     pub task: Option<String>,
-    /// Optional inclusive start sequence for windowed `Events`/`Effects`.
+    /// Optional inclusive start sequence for windowed records.
     pub from_seq: Option<usize>,
     /// Maximum records returned in windowed views (default 50, capped at 200).
     pub limit: Option<usize>,
@@ -60,7 +91,7 @@ pub struct InspectQuery {
     pub read_store: Option<String>,
     /// Optional single `vfs` file path to read.
     pub read_vfs: Option<String>,
-    /// Maximum UTF-8 bytes returned for `read_store` / `read_vfs` (default 32 KiB).
+    /// Byte limit per file, source, manifest field or detailed payload (default 32 KiB).
     pub max_bytes: Option<usize>,
 }
 
@@ -83,6 +114,239 @@ impl InspectQuery {
             max_bytes: None,
         }
     }
+
+    /// Keep the event sequence and context while reserving debug bodies and
+    /// model reasoning for the explicit detail view. Apply to a display copy
+    /// after extracting any requested full details.
+    pub fn compact_events(records: &mut [StoredRecord]) {
+        for stored in records {
+            if stored.record.kind != RecordKind::Event {
+                continue;
+            }
+            if let Some(event) = stored.record.payload.as_object_mut() {
+                match event.get("kind").and_then(Value::as_str) {
+                    Some("thinking") => {
+                        event.remove("text");
+                    }
+                    Some("request" | "response") => {
+                        event.remove("body");
+                        event.remove("reasoning_content");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Reads the saved terminal snapshot, including the clean prefix of a pause.
+    /// Explicit cutoffs and runs predating snapshots use the recorded operations.
+    ///
+    /// # Errors
+    /// Returns a diagnostic for unreadable snapshots or inconsistent file history.
+    pub async fn files(
+        &self,
+        journal: &Journal,
+        records: &[Record],
+    ) -> Result<MaterializedFiles, Diagnostic> {
+        if self.at.is_none()
+            && let Some(files) = journal
+                .outputs(self.run_id)
+                .await
+                .map_err(|err| Diagnostic::from_journal_error("journal.read_failed", &err))?
+        {
+            return Ok(files);
+        }
+        MaterializedFiles::from_records(records, self.at)
+            .map_err(|err| Diagnostic::from_journal_error("journal.read_failed", &err))
+    }
+
+    /// Renders the requested archive sections for CLI and MCP callers. The
+    /// CLI can combine sections, so fetch the source graph at most once.
+    ///
+    /// # Errors
+    /// Returns a diagnostic for a damaged archive or an unknown source name.
+    pub async fn archive_fields(
+        &self,
+        journal: &Journal,
+        stored: &[StoredRecord],
+        views: &[InspectKind],
+        redactor: &Redactor,
+    ) -> Result<Map<String, Value>, Diagnostic> {
+        let mut fields = Map::new();
+        let max_bytes = self.max_bytes.unwrap_or(DEFAULT_MAX_BYTES).max(1);
+        let metadata = views.contains(&InspectKind::Manifest);
+        let source = views.iter().find_map(|view| match view {
+            InspectKind::Source(name) => Some(name.as_str()),
+            _ => None,
+        });
+        let sources = source.is_some() || views.contains(&InspectKind::Sources);
+        if metadata || sources {
+            let mut manifest = journal
+                .manifest(self.run_id)
+                .await
+                .map_err(|err| Diagnostic::from_journal_error("journal.read_failed", &err))?
+                .unwrap_or(Value::Null);
+            let graph = manifest
+                .as_object_mut()
+                .and_then(|obj| obj.remove("sources"))
+                .unwrap_or(Value::Null);
+            if metadata {
+                if let Some(entries) = graph.as_object() {
+                    let index = entries.iter().map(|(name, text)| {
+                        (name.clone(), Value::from(text.as_str().map_or(0, str::len)))
+                    });
+                    fields.insert(
+                        "source_index".into(),
+                        redactor.redact_json(&Value::Object(index.collect())),
+                    );
+                }
+                fields.insert(
+                    "manifest".into(),
+                    bounded_fields(&manifest, redactor, max_bytes),
+                );
+            }
+            if sources {
+                let selected = select_sources(graph, source)?;
+                fields.insert(
+                    "sources".into(),
+                    bounded_fields(&selected, redactor, max_bytes),
+                );
+            }
+        }
+        let cutoff = self.at.unwrap_or(stored.len()).min(stored.len());
+        let records = &stored[..cutoff];
+        if views.contains(&InspectKind::Rounds) {
+            let rounds = windowed_records(
+                records,
+                self,
+                |rec| rec.kind == RecordKind::Effect && rec.payload.get("Chat").is_some(),
+                |seq, sr| round_json(seq, sr, redactor, max_bytes),
+            );
+            fields.insert("rounds".into(), rounds);
+        }
+        if views.contains(&InspectKind::Details) {
+            let details = windowed_records(
+                records,
+                self,
+                |_| true,
+                |seq, sr| detail_json(seq, sr, redactor, max_bytes),
+            );
+            fields.insert("details".into(), details);
+        }
+        Ok(fields)
+    }
+}
+
+fn select_sources(mut graph: Value, name: Option<&str>) -> Result<Value, Diagnostic> {
+    if let Some(name) = name {
+        let Some(entries) = graph
+            .as_object_mut()
+            .filter(|entries| entries.contains_key(name))
+        else {
+            return Err(Diagnostic::new(
+                ExitKind::UsageOrCheck,
+                "inspect.source_not_found",
+                format!("source {name:?} was not archived for this run"),
+                "Source lookup uses the recorded finder name.",
+                "Check `source_index` in the manifest view.",
+            ));
+        };
+        entries.retain(|key, _| key == name);
+    }
+    Ok(graph)
+}
+
+fn bounded_fields(fields: &Value, redactor: &Redactor, max_bytes: usize) -> Value {
+    let mut clean = redactor.redact_json(fields);
+    if let Some(entries) = clean.as_object_mut() {
+        for value in entries.values_mut() {
+            *value = bounded(value.take(), max_bytes);
+        }
+    }
+    clean
+}
+
+// Always redact before slicing: a cutoff inside a token must not leak its prefix.
+fn bounded(value: Value, max_bytes: usize) -> Value {
+    let mut preview = match value {
+        Value::String(text) if text.len() > max_bytes => text,
+        Value::Array(_) | Value::Object(_) => {
+            let json = value.to_string();
+            if json.len() <= max_bytes {
+                return value;
+            }
+            json
+        }
+        _ => return value,
+    };
+    let total_bytes = preview.len();
+    preview.truncate(preview.floor_char_boundary(max_bytes));
+    json!({"truncated": true, "total_bytes": total_bytes, "preview": preview})
+}
+
+fn round_json(seq: usize, sr: &StoredRecord, redactor: &Redactor, max_bytes: usize) -> Value {
+    let compact = &sr.record.payload["Chat"];
+    let mut row = record_header(
+        seq,
+        &sr.record,
+        redactor.redact_str(&sr.record.task_id).into_owned(),
+    );
+    // Old journals contain only the compact offer. Never resolve a missing
+    // binding against a current model catalog or reconstruct tool definitions.
+    let chat = sr.answer.as_ref().and_then(|request| request.get("Chat"));
+    if let Some(round) = compact.get("round").or_else(|| chat?.get("round")) {
+        row.insert(
+            "round".into(),
+            bounded(redactor.redact_json(round), max_bytes),
+        );
+    }
+    if let Some(alias) = compact
+        .get("alias")
+        .or_else(|| chat?.pointer("/binding/alias"))
+    {
+        row.insert(
+            "alias".into(),
+            bounded(redactor.redact_json(alias), max_bytes),
+        );
+    }
+    if let Some(chat) = chat {
+        // Only the detail view opts in to conversation and wire bodies, even
+        // if a future journal stores them alongside the model/tool offer.
+        let mut request = Map::new();
+        for key in ["binding", "round", "origin", "tools", "frozen_tools"] {
+            if let Some(value) = chat.get(key) {
+                request.insert(key.into(), bounded(redactor.redact_json(value), max_bytes));
+            }
+        }
+        row.insert("request".into(), Value::Object(request));
+    } else {
+        row.insert("request".into(), Value::Null);
+        for key in ["model", "tools", "temperature", "max_tokens", "thinking"] {
+            if let Some(value) = compact.get(key) {
+                row.insert(key.into(), bounded(redactor.redact_json(value), max_bytes));
+            }
+        }
+    }
+    Value::Object(row)
+}
+
+fn detail_json(seq: usize, sr: &StoredRecord, redactor: &Redactor, max_bytes: usize) -> Value {
+    let mut row = record_header(
+        seq,
+        &sr.record,
+        redactor.redact_str(&sr.record.task_id).into_owned(),
+    );
+    row.insert(
+        "payload".into(),
+        bounded(redactor.redact_json(&sr.record.payload), max_bytes),
+    );
+    row.insert(
+        "detail".into(),
+        sr.answer.as_ref().map_or(Value::Null, |value| {
+            bounded(redactor.redact_json(value), max_bytes)
+        }),
+    );
+    Value::Object(row)
 }
 
 /// Lists all runs recorded in `journal_path` (or default `.runvil/journal.db`)
@@ -95,16 +359,19 @@ pub async fn list_runs_json(
     redactor: &Redactor,
 ) -> Result<Value, Diagnostic> {
     let path = resolve_journal_path(journal_path);
-    let Some(journal) = Journal::open_existing(&path)
+    let Some(journal) = Journal::open_read_only(&path)
         .await
         .map_err(|err| Diagnostic::from_journal_error("journal.open_failed", &err))?
     else {
         return Ok(Value::Array(Vec::new()));
     };
-    let runs = journal
+    let mut runs = journal
         .runs()
         .await
         .map_err(|err| Diagnostic::from_journal_error("journal.read_failed", &err))?;
+    for info in &mut runs {
+        redactor.redact_run_info(info);
+    }
     let items: Vec<Value> = runs.iter().map(run_info_json).collect();
     Ok(redactor.redact_json(&Value::Array(items)))
 }
@@ -119,26 +386,30 @@ pub async fn inspect_run_json(
     redactor: &Redactor,
 ) -> Result<Value, Diagnostic> {
     let path = resolve_journal_path(query.journal.as_deref());
-    let Some(journal) = Journal::open_existing(&path)
+    let Some(journal) = Journal::open_read_only(&path)
         .await
         .map_err(|err| Diagnostic::from_journal_error("journal.open_failed", &err))?
     else {
         return Err(Diagnostic::journal_not_found(&path));
     };
 
-    let (info, all_stored) = tokio::try_join!(
+    let (mut info, mut all_stored) = tokio::try_join!(
         journal.run_info(query.run_id),
         journal.stored_records(query.run_id),
     )
     .map_err(|err| Diagnostic::from_journal_error("journal.read_failed", &err))?;
 
+    redactor.redact_run_info(&mut info);
     let cutoff = query
         .at
         .map_or(all_stored.len(), |seq| seq.min(all_stored.len()));
+    if query.kind == InspectKind::Events {
+        InspectQuery::compact_events(&mut all_stored[..cutoff]);
+    }
     let stored_slice = &all_stored[..cutoff];
     let plain_slice: Vec<Record> = stored_slice.iter().map(|s| s.record.clone()).collect();
     let timeline = runvil_journal::section_timeline(&plain_slice);
-    let files = runvil_journal::materialize_records(&plain_slice, None);
+    let files = query.files(&journal, &plain_slice).await?;
     let usage = runvil_journal::summarize_usage(&all_stored, Some(cutoff), query.task.as_deref())
         .with_replayed_records(info.replayed_records);
 
@@ -175,78 +446,75 @@ pub async fn inspect_run_json(
         );
     }
 
-    if query.kind == InspectKind::Events {
-        root.insert(
-            String::from("events"),
-            windowed_records(stored_slice, query, |k| k == RecordKind::Event),
+    if matches!(query.kind, InspectKind::Events | InspectKind::Effects) {
+        let events = query.kind == InspectKind::Events;
+        let records = windowed_records(
+            stored_slice,
+            query,
+            |rec| (rec.kind == RecordKind::Event) == events,
+            |seq, sr| record_json(seq, &sr.record, sr.metrics_json()),
         );
-    } else if query.kind == InspectKind::Effects {
         root.insert(
-            String::from("effects"),
-            windowed_records(stored_slice, query, |k| {
-                matches!(k, RecordKind::Effect | RecordKind::Answer)
-            }),
+            String::from(if events { "events" } else { "effects" }),
+            records,
         );
     }
 
-    insert_file_indices_and_reads(&mut root, &files, query)?;
-    Ok(redactor.redact_json(&Value::Object(root)))
+    insert_file_indices_and_reads(&mut root, &files, query, redactor)?;
+    let mut result = redactor.redact_json(&Value::Object(root));
+    let archive = query
+        .archive_fields(
+            &journal,
+            stored_slice,
+            std::slice::from_ref(&query.kind),
+            redactor,
+        )
+        .await?;
+    if let Value::Object(output) = &mut result {
+        output.extend(archive);
+    }
+    Ok(result)
 }
 
 fn windowed_records(
     stored: &[StoredRecord],
     query: &InspectQuery,
-    kind_matches: impl Fn(RecordKind) -> bool,
+    matches: impl Fn(&Record) -> bool,
+    render: impl Fn(usize, &StoredRecord) -> Value,
 ) -> Value {
-    let matching: Vec<(usize, &StoredRecord)> = stored
-        .iter()
-        .enumerate()
-        .filter(|(_, sr)| {
-            kind_matches(sr.record.kind) && task_matches(query.task.as_deref(), &sr.record.task_id)
-        })
-        .collect();
-    let total = matching.len();
+    let matching = stored.iter().enumerate().filter(|(_, sr)| {
+        matches(&sr.record) && task_matches(query.task.as_deref(), &sr.record.task_id)
+    });
+    let total = matching.clone().count();
     let limit = query
-        .limit
+        .tail
+        .or(query.limit)
         .unwrap_or(DEFAULT_WINDOW_LIMIT)
         .clamp(1, MAX_WINDOW_LIMIT);
-
-    let slice: Vec<(usize, &StoredRecord)> = if let Some(tail_n) = query.tail {
-        let take = tail_n.clamp(1, MAX_WINDOW_LIMIT);
-        let start = total.saturating_sub(take);
-        matching[start..].to_vec()
+    let (from, skip) = if query.tail.is_some() {
+        (0, total.saturating_sub(limit))
     } else {
-        let from = query.from_seq.unwrap_or(0);
-        matching
-            .into_iter()
-            .filter(|(seq, _)| *seq >= from)
-            .take(limit)
-            .collect()
+        (query.from_seq.unwrap_or(0), 0)
     };
-
-    let last_seq = slice.last().map(|(seq, _)| *seq);
-    let has_more = last_seq.is_some_and(|ls| {
-        stored
-            .iter()
-            .enumerate()
-            .skip(ls.saturating_add(1))
-            .any(|(_, sr)| {
-                kind_matches(sr.record.kind)
-                    && task_matches(query.task.as_deref(), &sr.record.task_id)
-            })
-    });
-    let records: Vec<Value> = slice
-        .iter()
-        .map(|(seq, sr)| record_json(*seq, &sr.record, sr.metrics_json()))
+    let mut page = matching.skip_while(|(seq, _)| *seq < from).skip(skip);
+    let mut next = None;
+    let records: Vec<Value> = page
+        .by_ref()
+        .take(limit)
+        .map(|(seq, sr)| {
+            next = Some(seq + 1);
+            render(seq, sr)
+        })
         .collect();
-
-    json!({
+    let has_more = page.next().is_some();
+    let mut window = json!({
         "total_records": total,
         "returned": records.len(),
         "has_more": has_more,
-        "next_from_seq": if has_more { last_seq.map(|s| s.saturating_add(1)) } else { None },
-        "records": records,
-    })
+        "next_from_seq": if has_more { next } else { None },
+    });
+    window["records"] = Value::Array(records);
+    window
 }
 
 fn build_failure_digest(
@@ -340,6 +608,7 @@ fn insert_file_indices_and_reads(
     root: &mut Map<String, Value>,
     files: &MaterializedFiles,
     query: &InspectQuery,
+    redactor: &Redactor,
 ) -> Result<(), Diagnostic> {
     let mut stores_index = Map::new();
     for (chain, entries) in &files.stores {
@@ -348,7 +617,7 @@ fn insert_file_indices_and_reads(
     root.insert(String::from("store_index"), Value::Object(stores_index));
     root.insert(String::from("vfs_index"), index_map(&files.vfs));
 
-    let max_bytes = query.max_bytes.unwrap_or(DEFAULT_MAX_FILE_BYTES).max(1);
+    let max_bytes = query.max_bytes.unwrap_or(DEFAULT_MAX_BYTES).max(1);
     if let Some(ref target) = query.read_store {
         let bytes = lookup_store_file(&files.stores, target).ok_or_else(|| {
             Diagnostic::new(
@@ -361,7 +630,7 @@ fn insert_file_indices_and_reads(
         })?;
         root.insert(
             String::from("store_file"),
-            render_file_slice(target, bytes, max_bytes),
+            render_file_slice(target, bytes, max_bytes, redactor),
         );
     }
     if let Some(ref target) = query.read_vfs {
@@ -381,7 +650,7 @@ fn insert_file_indices_and_reads(
             })?;
         root.insert(
             String::from("vfs_file"),
-            render_file_slice(target, bytes, max_bytes),
+            render_file_slice(target, bytes, max_bytes, redactor),
         );
     }
     Ok(())
@@ -408,32 +677,23 @@ fn lookup_store_file<'a>(
     None
 }
 
-fn render_file_slice(path: &str, bytes: &[u8], max_bytes: usize) -> Value {
+fn render_file_slice(path: &str, bytes: &[u8], max_bytes: usize, redactor: &Redactor) -> Value {
     let total_bytes = bytes.len();
-    let truncated = total_bytes > max_bytes;
-    let slice = &bytes[..total_bytes.min(max_bytes)];
-    match std::str::from_utf8(slice) {
-        Ok(text) => json!({
-            "path": path,
-            "total_bytes": total_bytes,
-            "truncated": truncated,
-            "text": text,
-        }),
-        Err(err) if err.valid_up_to() > 0 => {
-            let prefix = std::str::from_utf8(&slice[..err.valid_up_to()]).unwrap_or("");
-            json!({
-                "path": path,
-                "total_bytes": total_bytes,
-                "truncated": true,
-                "text": prefix,
-            })
-        }
-        Err(_) => json!({
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return json!({
             "path": path,
             "total_bytes": total_bytes,
             "binary": true,
-        }),
-    }
+        });
+    };
+    let clean = redactor.redact_str(text);
+    let end = clean.floor_char_boundary(max_bytes);
+    json!({
+        "path": path,
+        "total_bytes": total_bytes,
+        "truncated": end < clean.len(),
+        "text": &clean[..end],
+    })
 }
 
 fn index_map(entries: &BTreeMap<String, Vec<u8>>) -> Value {
@@ -529,13 +789,10 @@ fn usage_diff_json(base_id: i64, current: &TokenTotals, base: &TokenTotals) -> V
     })
 }
 
-fn record_json(seq: usize, record: &Record, metrics: Option<&Value>) -> Value {
+fn record_header(seq: usize, record: &Record, task_id: String) -> Map<String, Value> {
     let mut obj = Map::with_capacity(7);
     obj.insert(String::from("seq"), Value::from(seq));
-    obj.insert(
-        String::from("task_id"),
-        Value::String(record.task_id.clone()),
-    );
+    obj.insert(String::from("task_id"), Value::String(task_id));
     obj.insert(String::from("task_seq"), Value::from(record.task_seq));
     obj.insert(
         String::from("kind"),
@@ -545,6 +802,11 @@ fn record_json(seq: usize, record: &Record, metrics: Option<&Value>) -> Value {
         String::from("effect_id"),
         record.effect_id.map_or(Value::Null, Value::from),
     );
+    obj
+}
+
+fn record_json(seq: usize, record: &Record, metrics: Option<&Value>) -> Value {
+    let mut obj = record_header(seq, record, record.task_id.clone());
     obj.insert(String::from("payload"), record.payload.clone());
     if let Some(metrics) = metrics {
         obj.insert(String::from("metrics"), metrics.clone());

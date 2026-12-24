@@ -57,6 +57,13 @@ fn classify_special_reason(
         .unwrap_or("");
 
     match reason {
+        "replay_plugin_state" => Some((
+            ExitKind::Runtime,
+            String::from("journal.plugin_state"),
+            String::from(
+                "This Plugin needs its private run state. Inspect the saved result or start a separate run after checking for prior side effects.",
+            ),
+        )),
         "prompt_file" => Some(classify_file_io(error.code, path, true)),
         "prompt_path" => Some((
             ExitKind::UsageOrCheck,
@@ -116,6 +123,18 @@ fn classify_host_or_provider_reason(
     stage: Stage,
 ) -> Option<(ExitKind, String, String)> {
     match reason {
+        "credential_store" => Some((
+            ExitKind::Gateway,
+            String::from("auth.store_error"),
+            String::from(
+                "Run `runvil auth status` to inspect the credential store or disable keyring access.",
+            ),
+        )),
+        "replay_route" => Some((
+            ExitKind::UsageOrCheck,
+            String::from("journal.route_conflict"),
+            String::from("Supply the recorded endpoint and roles or fork at record zero."),
+        )),
         "provider_auth" => Some((
             ExitKind::Gateway,
             String::from("provider.auth_failed"),

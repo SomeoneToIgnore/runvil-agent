@@ -7,6 +7,86 @@ use tempfile::TempDir;
 use super::*;
 use crate::plugins::PluginTier;
 
+#[tokio::test]
+async fn replay_refuses_a_shadowing_file_even_with_the_shipped_name_and_version() {
+    use crate::{JournalOptions, PluginOptions, ReplaySpec, RunOutcome, RunRequest};
+    use runvil_journal::{ForkPoint, StopCondition};
+    use std::fs;
+
+    let root = TempDir::new().unwrap();
+    let dir = root.path().join("plugins");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("test.{}", std::env::consts::DLL_EXTENSION));
+    fs::write(&file, b"preloaded by identity").unwrap();
+    let runtime = SharedRuntime::new().open_host_scope();
+    // Install the same descriptor as the shipped Std under a file identity.
+    // The ordinary linked Std is loaded second and loses its Pack slot.
+    runtime
+        .plugins
+        .load(&Identity::Library(file.canonicalize().unwrap()), || {
+            load_plugin(runvil_plugin_sdk::entry::<std_plugin::Std>)
+        })
+        .unwrap();
+    let prompt = root.path().join("test.md");
+    fs::write(
+        &prompt,
+        "\
+---\nname: shadow\ndescription: Shadowed pack\nrunvil: 0\nuses: [std]\n---\n\n\
+## First\n\n```lua\ntools.call('std/write', {path='/note', contents='original'})\n```\n\n\
+## Second\n\n```lua\n\
+local ok, err = pcall(tools.call, 'std/write', {path='/note', contents='unsafe'})\n\
+if ok then return 'executed' end\n\
+return tostring(err)\n```\n",
+    )
+    .unwrap();
+    let mut request = RunRequest {
+        prompt: Some(prompt),
+        workdir: Some(root.path().into()),
+        plugins: PluginOptions {
+            dirs: vec![dir],
+            no_user: true,
+            no_system: true,
+            ..Default::default()
+        },
+        journal: JournalOptions {
+            journal: Some(root.path().join("run.db")),
+            stop: Some(StopCondition::AfterSection {
+                section: "First".into(),
+                task_id: None,
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    request.model.offline = true;
+    let RunOutcome::Paused { run_id, .. } = runtime.execute(request.clone()).await.unwrap() else {
+        panic!("expected pause");
+    };
+    let note = root.path().join("note");
+    assert_eq!(fs::read_to_string(&note).unwrap(), "original");
+    fs::write(&note, "outside").unwrap();
+    request.prompt = None;
+    request.journal.stop = None;
+    let mut parent = run_id;
+    for _ in 0..2 {
+        request.journal.replay = Some(ReplaySpec {
+            parent_run_id: parent,
+            fork_point: ForkPoint::PauseOrEnd,
+        });
+        let RunOutcome::Completed {
+            output: Some(text),
+            run_id: Some(child),
+            ..
+        } = runtime.execute(request.clone()).await.unwrap()
+        else {
+            panic!("expected caught refusal");
+        };
+        assert!(text.contains("Plugin") && text.contains("state"), "{text}");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "outside");
+        parent = child;
+    }
+}
+
 struct OtherWeb;
 impl runvil_plugin_sdk::Plugin for OtherWeb {
     const NAME: &'static str = <web_plugin::Web as runvil_plugin_sdk::Plugin>::NAME;

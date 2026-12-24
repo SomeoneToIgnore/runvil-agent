@@ -109,6 +109,7 @@ struct ProgressInner {
 #[derive(Clone)]
 pub struct RunProgress {
     inner: Arc<ProgressInner>,
+    pub(crate) redactor: Option<Redactor>,
 }
 
 impl fmt::Debug for RunProgress {
@@ -130,11 +131,31 @@ impl RunProgress {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            redactor: None,
             inner: Arc::new(ProgressInner {
                 state: Mutex::new(ProgressSnapshot::default()),
                 notify: Notify::new(),
             }),
         }
+    }
+
+    /// Share the job's redaction rules while execution is active. Keep the
+    /// original tracker for the completed job so it retains only telemetry.
+    #[must_use]
+    pub fn for_request(&self, request: &crate::RunRequest) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            redactor: Some(request.redactor()),
+        }
+    }
+
+    /// Scrub job metadata again after lazy service activation.
+    #[must_use]
+    pub fn redact_label(&self, label: &str) -> String {
+        self.redactor.as_ref().map_or_else(
+            || label.to_owned(),
+            |redactor| redactor.redact_str(label).into_owned(),
+        )
     }
 
     /// Returns a cloned snapshot of the current telemetry state.

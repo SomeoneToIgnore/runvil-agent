@@ -106,6 +106,131 @@ fn end_to_end_pipeline_stop_inspect_edit_and_prefix_replay_with_zero_llm_reexecu
     server.stop();
 }
 
+#[test]
+fn recorded_gateway_roles_survive_offline_replay_and_reject_live_rerouting() {
+    let temp = TempDir::new().unwrap();
+    let journal = temp.path().join("gateway.db");
+    let prompt = temp.path().join("pipeline.md");
+    fs::write(&prompt, PIPELINE_PROMPT).unwrap();
+    let server = MockGateway::start();
+    let other = MockGateway::start();
+    let command = || {
+        let mut cmd = bin();
+        cmd.current_dir(temp.path())
+            .env("RUNVIL_CREDENTIALS_DIR", temp.path())
+            .env_remove("RUNVIL_MODEL")
+            .env_remove("RUNVIL_GATEWAY_API_KEY");
+        cmd
+    };
+    let parent = command()
+        .arg(&prompt)
+        .args(["--role", "default=mock-model", "--gateway-url"])
+        .arg(server.base_url())
+        .arg("--no-default-plugins")
+        .arg("--journal")
+        .arg(&journal)
+        .output()
+        .unwrap();
+    assert!(parent.status.success(), "{parent:?}");
+    assert_eq!(server.chat_count(), 4);
+    server.stop();
+    fs::rename(&prompt, temp.path().join("removed.md")).unwrap();
+    let replay = || {
+        let mut cmd = command();
+        cmd.args(["replay", "1", "--journal"])
+            .arg(&journal)
+            .env("RUNVIL_GATEWAY_URL", other.base_url())
+            .env("RUNVIL_MODEL", "different-model")
+            .env("RUNVIL_INCLUDE_DIRS", temp.path().join("missing"));
+        cmd
+    };
+    let wrong = replay().args(["--until-before", "Step4"]).output().unwrap();
+    assert!(!wrong.status.success());
+    assert_eq!(other.chat_count(), 0);
+    fs::write(temp.path().join("credentials.vault.toml"), "[").unwrap();
+    let copied = replay().args(["--model", "mock-model"]).output().unwrap();
+    assert!(copied.status.success(), "{copied:?}");
+    assert_eq!(copied.stdout, parent.stdout);
+    let conflict = replay()
+        .args(["--role", "default=different-model"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("role changed"));
+    assert_eq!(other.chat_count(), 0);
+    other.stop();
+}
+
+#[test]
+fn replay_guards_model_and_web_calls_and_does_not_repeat_writes() {
+    let temp = TempDir::new().unwrap();
+    let prompt = temp.path().join("guard.md");
+    let marker = temp.path().join("marker.txt");
+    fs::write(
+        &prompt,
+        "\
+---\nname: guard\ndescription: Test replay dispatch\nrunvil: 0\nuses: [std, web]\n---\n\n\
+## Saved\n\n```lua\n\
+tools.call('std/write', {path = '/marker.txt', contents = 'initial'})\n\
+var.first = json.decode(tools.call('web/search', {query = 'first'})).query\n\
+var.answer = models.infer(models.get('fast'), 'one')\n\
+```\n\n\
+## Suffix\n\n```lua\n\
+local second = json.decode(tools.call('web/search', {query = 'second'})).query\n\
+local next = models.infer(models.get('default'), 'two')\n\
+return var.first .. ':' .. var.answer .. ':' .. second .. ':' .. next\n\
+```\n",
+    )
+    .unwrap();
+    let gateway = MockGateway::start();
+    let command = |args: &[&str]| {
+        let mut cmd = bin();
+        cmd.current_dir(temp.path())
+            .env("RUNVIL_CREDENTIALS_DIR", temp.path())
+            .env("RUNVIL_GATEWAY_URL", gateway.base_url())
+            .env_remove("RUNVIL_GATEWAY_API_KEY")
+            .env_remove("RUNVIL_INCLUDE_DIRS")
+            .env_remove("RUNVIL_MODEL")
+            .args(args)
+            .args(["--journal", "guard.db", "--workdir", "."]);
+        cmd
+    };
+    let parent = command(&[
+        "run",
+        "guard.md",
+        "--role",
+        "fast=mock-model",
+        "--no-user-plugins",
+        "--no-system-plugins",
+    ])
+    .output()
+    .unwrap();
+    assert!(parent.status.success(), "{parent:?}");
+    assert_eq!((gateway.search_count(), gateway.chat_count()), (2, 2));
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "initial");
+    fs::write(&marker, "outside").unwrap();
+    fs::rename(prompt, temp.path().join("moved.md")).unwrap();
+    let suffix = command(&["replay", "1", "--until-before", "Suffix"])
+        .output()
+        .unwrap();
+    assert!(suffix.status.success(), "{suffix:?}");
+    assert_eq!((gateway.search_count(), gateway.chat_count()), (3, 3));
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "outside");
+    fs::write(temp.path().join("credentials.vault.toml"), "[").unwrap();
+    for args in [&["replay", "2", "--offline"][..], &["replay", "2"]] {
+        let copy = command(args).output().unwrap();
+        assert!(copy.status.success(), "{copy:?}");
+        assert_eq!(copy.stdout, suffix.stdout);
+    }
+    let denied = command(&["replay", "1", "--offline", "--until-before", "Suffix"])
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    assert_eq!((gateway.search_count(), gateway.chat_count()), (3, 3));
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "outside");
+    gateway.stop();
+}
+
 fn seed_pipeline_journal(dir: &Path, journal: &Path, prompt: &Path, server: &MockGateway) {
     let first_snap = dir.join("snap_one");
     fs::write(prompt, PIPELINE_PROMPT).unwrap();
@@ -193,6 +318,8 @@ fn verify_prefix_replay(dir: &Path, journal: &Path, prompt: &Path, server: &Mock
     let replay_run = bin()
         .arg("replay")
         .arg("1")
+        .arg("--prompt")
+        .arg(prompt)
         .arg("--journal")
         .arg(journal)
         .arg("--until-after")
@@ -452,6 +579,8 @@ fn diverged_replay_marks_child_failed_and_allows_immediate_subsequent_run() {
     let diverged = bin()
         .arg("replay")
         .arg("1")
+        .arg("--prompt")
+        .arg(&prompt)
         .arg("--until-after")
         .arg("Step1")
         .arg("--offline")
@@ -580,7 +709,6 @@ fn park_unfinished_run(journal: &Path, ok_prompt: &Path) {
         let host = Host::builder(finder).build();
         let parsed_prompt = host.parse("park.md").unwrap();
         let harness = Harness::new(host, parsed_prompt, setup);
-        session.bind_control(harness.control()).unwrap();
         let mut run_future = Box::pin(harness.run());
 
         tokio::select! {
@@ -761,6 +889,8 @@ fn seed_usage_runs(journal: &Path, prompt: &Path, server: &MockGateway) {
     let replay_run = bin()
         .arg("replay")
         .arg("1")
+        .arg("--prompt")
+        .arg(prompt)
         .arg("--until-after")
         .arg("Gather")
         .arg("--gateway-url")

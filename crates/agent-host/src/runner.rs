@@ -2,6 +2,8 @@
 
 mod broker;
 mod journal;
+mod live;
+mod metadata;
 mod output;
 mod plugin_sets;
 
@@ -12,8 +14,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use harness_client::{TokioTimer, WebSearchResource};
-use runvil::harness::{HostResources, RunId, RunRecorder};
+use harness_client::TokioTimer;
+use runvil::harness::{RunId, RunRecorder};
 use runvil::plugin::{Pack, PackInfo, ToolContext};
 use runvil::vfs::{RealBackend, VfsRef};
 use runvil::{
@@ -44,6 +46,8 @@ use self::plugin_sets::{Approved, Selection};
 
 const CANCEL_GRACE_WINDOW: Duration = Duration::from_secs(2);
 const DROP_GRACE_WINDOW: Duration = Duration::from_millis(250);
+pub(crate) const CHECKPOINT_PENDING: &str =
+    "journal checkpoint pending; keep the WAL files with the database until checkpointing succeeds";
 
 /// Request parameters for executing, checking, or replaying a Runvil prompt.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -83,44 +87,66 @@ impl RunRequest {
         store: &runvil_keys::KeyStore,
         no_keyring: bool,
     ) -> Result<(), Error> {
-        if self.check || self.model.offline {
+        if self.check {
             return Ok(());
         }
-        let resolved = store.resolve_for_run(!no_keyring)?;
-        let options = &mut self.model;
-        options.endpoints = resolved.endpoints;
-        options.invalid_endpoint_urls = resolved.invalid_endpoint_urls;
-        if no_keyring {
-            return Ok(());
-        }
-        let explicit = options.model.is_some() || broker::non_empty_env("RUNVIL_MODEL").is_some();
-        for (role, target) in resolved.role_models {
-            if role != "default" || !explicit {
-                options.stored_role_models.entry(role).or_insert(target);
-            }
-        }
-        options.brave_key = options.brave_key.take().or(resolved.brave_key);
-        options.stored_gateway_url = options.stored_gateway_url.take().or(resolved.gateway_url);
-        if [&options.gateway_url, &options.stored_gateway_url]
-            .into_iter()
-            .any(|url| url.as_ref().is_some_and(|url| !url.is_empty()))
-        {
-            options.gateway_key = options.gateway_key.take().or(resolved.gateway_key);
-        }
-        Ok(())
+        self.model.resolve_credentials(store, no_keyring)
     }
 
     /// Scrub job metadata and diagnostics with the same configured credentials.
     #[must_use]
     pub fn redactor(&self) -> Redactor {
-        let mut redactor = Redactor::from_env(
-            self.model.gateway_key.as_deref(),
-            self.model.brave_key.as_deref(),
-        );
-        for key in self.model.endpoints.iter().filter_map(|ep| ep.key()) {
+        let mut redactor = Redactor::from_env(None, None);
+        self.model.add_secrets(&mut redactor);
+        redactor
+    }
+}
+
+impl ModelOptions {
+    fn resolve_credentials(
+        &mut self,
+        store: &runvil_keys::KeyStore,
+        no_keyring: bool,
+    ) -> Result<(), Error> {
+        if self.offline {
+            return Ok(());
+        }
+        let resolved = store.resolve_for_run(!no_keyring)?;
+        self.endpoints = resolved.endpoints;
+        self.invalid_endpoint_urls = resolved.invalid_endpoint_urls;
+        if no_keyring {
+            return Ok(());
+        }
+        let explicit = self.model.is_some() || broker::non_empty_env("RUNVIL_MODEL").is_some();
+        for (role, target) in resolved.role_models {
+            if role != "default" || !explicit {
+                self.stored_role_models.entry(role).or_insert(target);
+            }
+        }
+        self.brave_key = self.brave_key.take().or(resolved.brave_key);
+        if self.stored_brave_url.is_none()
+            && (self.brave_key.is_some() || broker::non_empty_env("BRAVE_API_KEY").is_some())
+        {
+            self.stored_brave_url =
+                Some(store.effective_base_url(runvil_keys::find_provider("brave")?)?);
+        }
+        self.stored_gateway_url = self.stored_gateway_url.take().or(resolved.gateway_url);
+        if [&self.gateway_url, &self.stored_gateway_url]
+            .into_iter()
+            .any(|url| url.as_ref().is_some_and(|url| !url.is_empty()))
+        {
+            self.gateway_key = self.gateway_key.take().or(resolved.gateway_key);
+        }
+        Ok(())
+    }
+
+    fn add_secrets(&self, redactor: &mut Redactor) {
+        for key in [&self.gateway_key, &self.brave_key].into_iter().flatten() {
+            redactor.add_secret(key);
+        }
+        for key in self.endpoints.iter().filter_map(|ep| ep.key()) {
             redactor.add_secret(key.expose_secret());
         }
-        redactor
     }
 }
 
@@ -231,6 +257,7 @@ pub struct HostFailure(Box<HostFailureInner>);
 struct HostFailureInner {
     kind: HostError,
     recording: Option<(RunId, PathBuf)>,
+    checkpoint_pending: bool,
     redactor: Redactor,
     prompt_display: String,
     offline: bool,
@@ -243,6 +270,7 @@ impl HostFailure {
         Self(Box::new(HostFailureInner {
             kind,
             recording: None,
+            checkpoint_pending: false,
             redactor,
             prompt_display,
             offline,
@@ -263,8 +291,13 @@ impl HostFailure {
             && let Some(id) = state.session.as_ref().and_then(Session::run_id)
         {
             self.0.recording = Some((id, path.clone()));
+            self.0.checkpoint_pending = state.checkpoint_pending();
         }
         self
+    }
+
+    pub(crate) fn checkpoint_pending(&self) -> bool {
+        self.0.checkpoint_pending
     }
 
     /// Categorized host failure.
@@ -325,15 +358,42 @@ struct PreparedAssets {
     searched_plugin_dirs: Vec<PathBuf>,
     warnings: Vec<String>,
     raw_model: Option<String>,
-    search_rps: Option<f64>,
 }
 
+#[derive(Default)]
 struct JournalState {
     durable_path: Option<PathBuf>,
     handle: Option<Journal>,
     session: Option<Session>,
+    pinned: Option<journal::Pinned>,
+    abandon_pending: bool,
     pre_resolved_args: Option<String>,
     _path_guard: Option<broker::JournalPathGuard>,
+}
+
+impl JournalState {
+    fn checkpoint_pending(&self) -> bool {
+        self.abandon_pending
+            || self
+                .session
+                .as_ref()
+                .is_some_and(Session::checkpoint_pending)
+    }
+
+    async fn abandon(&mut self, reason: &str) {
+        if let (Some(journal), Some(id)) = (
+            &self.handle,
+            self.session.as_ref().and_then(Session::run_id),
+        ) {
+            // A forced close goes through Journal, not Session. The first
+            // checkpoint can report busy even when abandon itself succeeds.
+            self.abandon_pending = match journal.abandon(id, reason).await {
+                Ok(()) => !matches!(journal.checkpoint().await, Ok(true)),
+                Err(JournalError::RunEnded(_)) => false,
+                Err(_) => true,
+            };
+        }
+    }
 }
 
 struct SharedHooks {
@@ -399,7 +459,7 @@ impl SharedRuntime {
             .map_err(|error| parse_failure(error, redactor.clone(), String::new(), true))?;
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let discovered = discover_plugins(&PluginSearchConfig {
-            prompt_dir: cwd,
+            prompt_dir: Some(cwd),
             cli_dirs: plugins.dirs.clone(),
             cli_files: plugins.files.clone(),
             user_dir: default_user_plugin_dir(),
@@ -548,7 +608,12 @@ async fn prepare_host_and_env(
     mut request: RunRequest,
     hooks: SharedHooks,
 ) -> Result<(Arc<Host>, ExecEnv), HostFailure> {
-    let redactor = request.redactor();
+    let mut redactor = hooks
+        .progress
+        .as_ref()
+        .and_then(|progress| progress.redactor.clone())
+        .unwrap_or_else(|| Redactor::from_env(None, None));
+    request.model.add_secrets(&mut redactor);
     let offline = request.model.offline;
     let initial_display = request
         .prompt
@@ -558,12 +623,7 @@ async fn prepare_host_and_env(
     if let Err(error) = hooks.runtime.check_scope() {
         return Err(parse_failure(error, redactor, initial_display, offline));
     }
-    let search_rps = match broker::resolve_search_rps(request.model.search_rps) {
-        Ok(rps) => rps,
-        Err(error) => return Err(parse_failure(error, redactor, initial_display, offline)),
-    };
-
-    let (replay_preflight, replay_guard) = match request.journal.replay.take() {
+    let (mut replay_preflight, replay_guard) = match request.journal.replay.clone() {
         Some(spec) => {
             let jpath = journal::resolve_journal_path(request.journal.journal.as_deref());
             let guard = match hooks.runtime.acquire_journal_path(&jpath) {
@@ -580,7 +640,14 @@ async fn prepare_host_and_env(
                     ));
                 }
             };
-            match journal::load_replay_preflight(request.journal.journal.as_deref(), spec).await {
+            request.journal.journal = Some(jpath);
+            match journal::load_replay_preflight(
+                request.journal.journal.as_deref(),
+                spec,
+                request.prompt.is_some(),
+            )
+            .await
+            {
                 Ok(pre) => (Some(pre), guard),
                 Err(kind) => {
                     return Err(HostFailure::new(kind, redactor, initial_display, offline));
@@ -590,12 +657,18 @@ async fn prepare_host_and_env(
         None => (None, None),
     };
 
-    let (prompt_path, fallback_args) =
-        resolve_entry_and_fallbacks(&mut request, replay_preflight.as_ref());
-    let prompt_display = prompt_path.to_string_lossy().into_owned();
-
+    let archived = replay_preflight
+        .as_mut()
+        .and_then(|pre| pre.archived.take());
+    if let Some(preflight) = &replay_preflight {
+        preflight.constrain_plugins(&mut request.plugins);
+    }
+    let prompt_display = archived
+        .as_ref()
+        .map_or(initial_display, |a| a.prompt_display.clone());
     let (discovery, discovered_plugins) = match discover_all(
-        prompt_path,
+        request.prompt.clone(),
+        archived,
         request.include_dirs.clone(),
         request.plugins.clone(),
     )
@@ -609,29 +682,21 @@ async fn prepare_host_and_env(
         request,
         discovery,
         discovered_plugins,
-        fallback_args,
         (replay_preflight, replay_guard),
-        search_rps,
         redactor,
         hooks,
     )
     .await
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal pipeline stage assembling host and execution environment"
-)]
 async fn assemble_host(
-    mut request: RunRequest,
+    request: RunRequest,
     discovery: PromptDiscovery,
     discovered_plugins: DiscoveredPlugins,
-    fallback_args: Option<String>,
     replay: (
         Option<journal::ReplayPreflight>,
         Option<broker::JournalPathGuard>,
     ),
-    search_rps: Option<f64>,
     redactor: Redactor,
     hooks: SharedHooks,
 ) -> Result<(Arc<Host>, ExecEnv), HostFailure> {
@@ -641,14 +706,12 @@ async fn assemble_host(
     let raw_model = request
         .model
         .model
-        .take()
+        .clone()
         .or_else(|| broker::non_empty_env("RUNVIL_MODEL"));
-
     let jstate = match prepare_journal_state(
         &request,
         &discovery,
         raw_model.as_deref(),
-        fallback_args.as_deref(),
         replay.0,
         replay.1,
         &hooks.runtime,
@@ -710,7 +773,6 @@ async fn assemble_host(
         searched_plugin_dirs,
         warnings,
         raw_model,
-        search_rps,
     };
     Ok((
         host,
@@ -739,39 +801,22 @@ async fn drop_host(host: Arc<Host>, mode: HostDropMode) {
     }
 }
 
-fn resolve_entry_and_fallbacks(
-    request: &mut RunRequest,
-    replay_preflight: Option<&journal::ReplayPreflight>,
-) -> (PathBuf, Option<String>) {
-    if let Some(pre) = replay_preflight {
-        let prompt = request
-            .prompt
-            .take()
-            .unwrap_or_else(|| pre.prompt_from_parent.clone());
-        if request.model.model.is_none() {
-            request.model.model.clone_from(&pre.model_from_parent);
-        }
-        let fallback_args = request.input.is_none().then(|| pre.fallback_args.clone());
-        (prompt, fallback_args)
-    } else {
-        let prompt = request.prompt.take().unwrap_or_default();
-        (prompt, None)
-    }
-}
-
 async fn discover_all(
-    prompt: PathBuf,
+    prompt: Option<PathBuf>,
+    archived: Option<PromptDiscovery>,
     include_dirs: Vec<PathBuf>,
     plugins: PluginOptions,
 ) -> Result<(PromptDiscovery, DiscoveredPlugins), HostError> {
     tokio::task::spawn_blocking(move || {
-        let discovery = AgentPromptFinder::discover(&prompt, &include_dirs).map_err(|error| {
-            HostError::Parse {
-                error: Box::new(error),
-                notes: Vec::new(),
-                extra_facts: Vec::new(),
-            }
-        })?;
+        let discovery = match archived {
+            Some(graph) => graph,
+            None => AgentPromptFinder::discover(&prompt.unwrap_or_default(), &include_dirs)
+                .map_err(|error| HostError::Parse {
+                    error: Box::new(error),
+                    notes: Vec::new(),
+                    extra_facts: Vec::new(),
+                })?,
+        };
         let discovered = discover_plugins(&PluginSearchConfig {
             prompt_dir: discovery.prompt_dir.clone(),
             cli_dirs: plugins.dirs,
@@ -807,7 +852,6 @@ async fn prepare_journal_state(
     request: &RunRequest,
     discovery: &PromptDiscovery,
     raw_model: Option<&str>,
-    fallback_args: Option<&str>,
     replay_preflight: Option<journal::ReplayPreflight>,
     replay_guard: Option<broker::JournalPathGuard>,
     runtime: &SharedRuntime,
@@ -819,16 +863,7 @@ async fn prepare_journal_state(
             || request.journal.dump_store.is_some()
             || replay_preflight.is_some());
     if !needs_journal {
-        return Ok((
-            JournalState {
-                durable_path: None,
-                handle: None,
-                session: None,
-                pre_resolved_args: None,
-                _path_guard: None,
-            },
-            Vec::new(),
-        ));
+        return Ok((JournalState::default(), Vec::new()));
     }
 
     let finder = Arc::clone(&discovery.finder);
@@ -851,7 +886,9 @@ async fn prepare_journal_state(
     let resolved_args = resolve_run_args(
         &pre_parsed,
         request.input.as_ref(),
-        fallback_args,
+        replay_preflight
+            .as_ref()
+            .map(|pre| pre.fallback_args.as_str()),
         OmittedArgsPolicy::Validate,
     )
     .map_err(|error| enrich_parse_error(error, discovery, &[], &[]))?;
@@ -873,33 +910,29 @@ async fn prepare_journal_state(
     let launch = Launch {
         prompt: discovery.prompt_display.clone(),
         args: resolved_args.clone(),
-        model: raw_model.map(str::to_owned),
+        model: replay_preflight
+            .as_ref()
+            .filter(|pre| pre.spec.fork_point != runvil_journal::ForkPoint::Record(0))
+            .map_or_else(
+                || raw_model.map(str::to_owned),
+                |pre| pre.model_from_parent.clone(),
+            ),
     };
-    let Some(opened) = journal::start_or_fork_session(
-        Some(jpath.as_path()),
+    let opened = journal::start_or_fork_session(
+        &jpath,
         replay_preflight,
         launch,
         request.journal.stop.clone(),
     )
-    .await?
-    else {
-        return Ok((
-            JournalState {
-                durable_path: None,
-                handle: None,
-                session: None,
-                pre_resolved_args: Some(resolved_args),
-                _path_guard: path_guard,
-            },
-            Vec::new(),
-        ));
-    };
+    .await?;
 
     Ok((
         JournalState {
             durable_path: (jpath.as_os_str() != ":memory:").then_some(jpath),
             handle: Some(opened.journal),
             session: Some(opened.session),
+            pinned: opened.pinned,
+            abandon_pending: false,
             pre_resolved_args: Some(resolved_args),
             _path_guard: path_guard,
         },
@@ -1056,17 +1089,9 @@ async fn build_run_setup(
     included_prompts: usize,
     args_json: String,
 ) -> Result<(RunSetup, Option<Arc<TraceRecorder>>), HostError> {
-    let vfs = build_vfs(env.request.workdir.as_deref())
+    let vfs = live::vfs(env)
         .map_err(|error| enrich_parse_error(error, &env.assets.discovery, &[], &[]))?;
-    let broker_res = broker::resolve_broker(
-        &env.request.model,
-        env.assets.raw_model.take(),
-        env.assets.search_rps,
-        &mut env.redactor,
-        &env.hooks.runtime,
-    )
-    .await
-    .map_err(|error| {
+    let routing = live::Routing::new(env).await.map_err(|error| {
         let packs = collect_pack_fqns(host);
         enrich_parse_error(
             error,
@@ -1076,13 +1101,24 @@ async fn build_run_setup(
         )
     })?;
 
-    let resources = build_resources(broker_res.web_search)
+    let resources = routing
+        .resources()
         .map_err(|error| plugin_failure(vec![error], Some(&env.assets.discovery)))?;
+    let broker_res = routing.resolved;
+    if let Some(session) = &env.jstate.session {
+        let metadata = metadata::snapshot(env, &broker_res.routes, routing.search_rps);
+        session
+            .set_metadata(metadata)
+            .map_err(|source| HostError::Journal {
+                code: "journal.metadata_failed",
+                source: Box::new(source),
+            })?;
+    }
     let trace_recorder = open_trace_recorder(
         env,
         parsed.frontmatter().name(),
         included_prompts,
-        broker_res.gateway_url,
+        broker_res.routes.trace_origin(),
     )
     .map_err(|error| HostError::Runtime {
         error: Box::new(error),
@@ -1102,16 +1138,9 @@ async fn build_run_setup(
         } else if let Some(obs) = trace_obs {
             session.set_observer(obs);
         }
-        let mut setup = session
+        session
             .setup(broker_res.broker, Arc::new(TokioTimer))
             .map_err(|error| enrich_parse_error(error, &env.assets.discovery, &[], &[]))?
-            .pack_wrapper(session.pack_wrapper())
-            .vfs(vfs)
-            .role_models(broker_res.role_models);
-        if let Some(model_id) = broker_res.selected_model {
-            setup = setup.selected_model(model_id);
-        }
-        setup
     } else {
         let base_recorder: Arc<dyn RunRecorder> = match &trace_recorder {
             Some(recorder) => Arc::clone(recorder) as Arc<dyn RunRecorder>,
@@ -1125,17 +1154,19 @@ async fn build_run_setup(
             )),
             None => base_recorder,
         };
-        let mut setup = RunSetup::new(recorder, broker_res.broker, TokioTimer)
-            .args(args_json)
-            .vfs(vfs)
-            .role_models(broker_res.role_models);
-        if let Some(model_id) = broker_res.selected_model {
-            setup = setup.selected_model(model_id);
-        }
-        setup
+        RunSetup::new(recorder, broker_res.broker, TokioTimer).args(args_json)
     };
-
-    Ok((setup.resources(resources), trace_recorder))
+    let mut setup = setup
+        .vfs(vfs)
+        .resources(resources)
+        .role_models(broker_res.role_models);
+    // Launch.model is a display slug. Only a fresh resolution or Session's
+    // restored role map can supply the typed server and model identity.
+    setup.selected_model = broker_res.selected_model;
+    if let Some(services) = routing.services {
+        setup = setup.live_services(services);
+    }
+    Ok((setup, trace_recorder))
 }
 
 async fn drive_and_finalize(
@@ -1143,28 +1174,12 @@ async fn drive_and_finalize(
     parsed: Arc<Prompt>,
     setup: RunSetup,
     trace_recorder: Option<Arc<TraceRecorder>>,
-    env: ExecEnv,
+    mut env: ExecEnv,
 ) -> (Result<RunOutcome, HostFailure>, HostDropMode) {
     let prompt_display = env.assets.discovery.prompt_display.clone();
     let offline = env.request.model.offline;
     let harness = Harness::new(Arc::clone(host), parsed, setup);
     let control = harness.control();
-    if let Some(ref session) = env.jstate.session
-        && let Err(error) = session.bind_control(control.clone())
-    {
-        return (
-            Err(HostFailure::new(
-                HostError::Runtime {
-                    error: Box::new(with_fact(error, ErrorFact::Reason, "journal_bind")),
-                    notes: Vec::new(),
-                },
-                env.redactor,
-                prompt_display,
-                offline,
-            )),
-            HostDropMode::WaitGracefully,
-        );
-    }
 
     let mut run_future = Box::pin(harness.run());
     let timeout = env
@@ -1185,13 +1200,8 @@ async fn drive_and_finalize(
     let report = match report_result {
         Ok(report) => report,
         Err(error) => {
-            if let (Some(journal), Some(run_id)) = (
-                env.jstate.handle.as_ref(),
-                env.jstate.session.as_ref().and_then(Session::run_id),
-            ) {
-                let reason = env.redactor.redact_str(&error.message);
-                let _ = journal.abandon(run_id, &reason).await;
-            }
+            let reason = env.redactor.redact_str(&error.message);
+            env.jstate.abandon(&reason).await;
             let kind = enrich_runtime_error(error, host, &env.assets);
             return (
                 Err(
@@ -1203,6 +1213,9 @@ async fn drive_and_finalize(
         }
     };
 
+    for warning in &mut env.assets.warnings {
+        *warning = env.redactor.redact_str(warning).into_owned();
+    }
     let outcome = finalize_report(report, host, &env.request, env.assets, &env.jstate).await;
     let mapped = outcome.map_err(|kind| {
         HostFailure::new(kind, env.redactor, prompt_display, offline).with_recording(&env.jstate)
@@ -1214,7 +1227,7 @@ async fn handle_cancel<F>(
     cause: CancelCause,
     mut run_future: Pin<Box<F>>,
     trace_recorder: Option<&Arc<TraceRecorder>>,
-    env: ExecEnv,
+    mut env: ExecEnv,
 ) -> (Result<RunOutcome, HostFailure>, HostDropMode)
 where
     F: std::future::Future<Output = Result<RunReport, Error>>,
@@ -1240,13 +1253,8 @@ where
             format!("run canceled by {signal}"),
         ),
     };
-    if !matches!(grace, Ok(Ok(_)))
-        && let (Some(journal), Some(run_id)) = (
-            env.jstate.handle.as_ref(),
-            env.jstate.session.as_ref().and_then(Session::run_id),
-        )
-    {
-        let _ = journal.abandon(run_id, &abandon_msg).await;
+    if !matches!(grace, Ok(Ok(_))) {
+        env.jstate.abandon(&abandon_msg).await;
     }
     let drop_mode = if grace.is_ok() {
         HostDropMode::WaitGracefully
@@ -1266,9 +1274,12 @@ async fn finalize_report(
     report: RunReport,
     host: &Host,
     request: &RunRequest,
-    assets: PreparedAssets,
+    mut assets: PreparedAssets,
     jstate: &JournalState,
 ) -> Result<RunOutcome, HostError> {
+    if jstate.checkpoint_pending() {
+        assets.warnings.push(CHECKPOINT_PENDING.into());
+    }
     if let Some(ref session) = jstate.session
         && let Some(hit) = session.breakpoint_hit()
     {
@@ -1347,25 +1358,20 @@ async fn finalize_report(
     let (dumped_res, usage) = tokio::join!(dump_fut, usage_fut);
     let (dumped_dir, dumped_files) = dumped_res?;
 
-    if let Some(output_path) = &request.output {
-        output::write_output_atomic_async(output_path.clone(), output.clone())
+    let output = if let Some(output_path) = &request.output {
+        output::write_output_atomic_async(output_path.clone(), output)
             .await
             .map_err(|error| HostError::Runtime {
                 error: Box::new(error),
                 notes: Vec::new(),
             })?;
-        return Ok(RunOutcome::Completed {
-            output: None,
-            run_id: recorded_run_id,
-            usage,
-            dumped_dir,
-            dumped_files,
-            warnings: assets.warnings,
-        });
-    }
+        None
+    } else {
+        Some(output)
+    };
 
     Ok(RunOutcome::Completed {
-        output: Some(output),
+        output,
         run_id: recorded_run_id,
         usage,
         dumped_dir,
@@ -1404,13 +1410,6 @@ fn open_trace_recorder(
         included_prompts,
     )?;
     Ok(Some(Arc::new(recorder)))
-}
-
-fn build_resources(web_search: Option<WebSearchResource>) -> Result<HostResources, Error> {
-    let mut resources = HostResources::new();
-    harness_client::provide_web_search(&mut resources, move || web_search.clone())
-        .map_err(|err| with_fact(err, ErrorFact::Reason, "plugin_resources"))?;
-    Ok(resources)
 }
 
 fn resolve_run_args(
@@ -2066,9 +2065,8 @@ mod tests {
         )
         .unwrap();
 
-        // Replay with `prompt = None` reads the parent prompt path and forks on one Journal open.
+        // Only an explicit prompt selects the edited source.
         let mut replay_req = test_request(prompt);
-        replay_req.prompt = None;
         replay_req.model.offline = true;
         replay_req.journal.journal = Some(journal_path);
         replay_req.journal.dump_store = Some(dump_dir.clone());
@@ -2088,6 +2086,171 @@ mod tests {
         assert_ne!(run2_id, Some(run_id));
         assert_eq!(output.as_deref(), Some("stage-1-ok+stage-2+EDITED-3"));
         assert_eq!(files2, 3);
+    }
+
+    #[tokio::test]
+    async fn archived_roles_survive_missing_credentials_and_reject_conflicting_overrides() {
+        let temp = TempDir::new().unwrap();
+        let prompt = temp.path().join("local.md");
+        fs::write(
+            &prompt,
+            "---\nname: local\ndescription: Test\nrunvil: 0\n---\n\n## Answer\n\n```lua\nreturn 'ok'\n```\n",
+        )
+        .unwrap();
+        let path = temp.path().join("local.db");
+        let mut req = test_request(prompt);
+        req.journal.journal = Some(path.clone());
+        let trace = temp.path().join("live.jsonl");
+        req.trace = Some(TraceTarget::File(trace.clone()));
+        req.model.endpoints = runvil_keys::KeyStore::in_memory()
+            .resolve_for_run_with_env(false, |k| match k {
+                "GEMINI_API_KEY" => Some("private-test-key".into()),
+                "GEMINI_BASE_URL" => Some("https://test.invalid/private-path".into()),
+                _ => None,
+            })
+            .unwrap()
+            .endpoints;
+        req.model.model = Some("google/selected".into());
+        req.model
+            .role_models
+            .insert("fast".into(), "google/fast".into());
+        req.model
+            .stored_role_models
+            .insert("default".into(), "google/test".into());
+        let RunOutcome::Completed {
+            run_id: Some(id), ..
+        } = execute(req.clone()).await.unwrap()
+        else {
+            panic!("expected recording");
+        };
+        let metadata = async |run| {
+            let journal = Journal::open_existing(&path).await.unwrap().unwrap();
+            journal.manifest(run).await.unwrap().unwrap()["agent"].clone()
+        };
+        let parent = metadata(id).await;
+        for text in [
+            parent.to_string(),
+            fs::read_to_string(trace).unwrap(),
+            format!("{:?}", req.model),
+        ] {
+            assert!(!text.contains("private-test-key") && !text.contains("private-path"));
+        }
+        assert_eq!(parent["routes"]["kind"], "direct");
+        assert_eq!(parent["routes"]["targets"][0]["server"], "gemini");
+        req.trace = None;
+        req.prompt = None;
+        req.model = ModelOptions {
+            offline: true,
+            ..ModelOptions::default()
+        };
+        req.journal.replay = Some(ReplaySpec {
+            parent_run_id: id,
+            fork_point: ForkPoint::PauseOrEnd,
+        });
+        req.model.model = Some("gemini/test".into());
+        let RunOutcome::Completed {
+            run_id: Some(child),
+            ..
+        } = execute(req.clone()).await.unwrap()
+        else {
+            panic!("expected replay");
+        };
+        assert_eq!(metadata(child).await["routes"], parent["routes"]);
+        req.model.model = Some("gemini/selected".into());
+        execute(req.clone()).await.unwrap();
+        req.model.model = Some("gemini/fast".into());
+        assert!(execute(req.clone()).await.is_err());
+        req.model.model = None;
+        req.model
+            .role_models
+            .insert("default".into(), "google/other".into());
+        assert!(execute(req.clone()).await.is_err());
+        req.model.role_models.clear();
+        req.model.gateway_url = Some("http://localhost:9090/v1".into());
+        assert!(execute(req).await.is_err());
+    }
+
+    #[test]
+    fn rejects_alias_collision_before_attaching_a_provider() {
+        let defaults = runvil_keys::KeyStore::in_memory()
+            .resolve_for_run_with_env(false, |_| None)
+            .unwrap();
+        let gemini = defaults
+            .endpoints
+            .into_iter()
+            .find(|ep| ep.id() == "gemini")
+            .unwrap();
+        let google = runvil_client::Endpoint::new(
+            "google",
+            Arc::clone(gemini.provider()),
+            runvil_client::BaseUrl::new("http://localhost:7890/v1").unwrap(),
+            None,
+        )
+        .unwrap();
+        let mut options = ModelOptions {
+            endpoints: vec![google, gemini],
+            ..Default::default()
+        };
+        for slug in ["google/test", "gemini/test"] {
+            let error = broker::resolve_endpoint(&options, slug).unwrap_err();
+            assert!(error.message.contains("multiple endpoints"), "{error}");
+            options.endpoints.reverse();
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_ambiguous_runpod_deployments_even_for_stored_roles() {
+        let options = ModelOptions {
+            endpoints: runvil_keys::KeyStore::in_memory()
+                .resolve_for_run_with_env(false, |k| {
+                    (k == "RUNPOD_API_KEY").then(|| "private-test-key".into())
+                })
+                .unwrap()
+                .endpoints,
+            stored_role_models: BTreeMap::from([("fast".into(), "runpod/b/model".into())]),
+            ..Default::default()
+        };
+        assert!(
+            broker::resolve_broker(
+                &options,
+                Some("runpod/a/model".into()),
+                None,
+                &mut Redactor::default(),
+                &SharedRuntime::new(),
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pinned_direct_requires_the_same_endpoint_and_accepts_rotated_keys() {
+        let options = |base: &str, key: &str| ModelOptions {
+            endpoints: runvil_keys::KeyStore::in_memory()
+                .resolve_for_run_with_env(false, |name| match name {
+                    "GEMINI_BASE_URL" => Some(base.to_owned()),
+                    "GEMINI_API_KEY" => Some(key.to_owned()),
+                    _ => None,
+                })
+                .unwrap()
+                .endpoints,
+            ..Default::default()
+        };
+        let original = options("https://test.invalid/private-marker", "old-key");
+        let (endpoint, model) = broker::resolve_endpoint(&original, "google/model").unwrap();
+        let client = harness_client::DirectClient::from_endpoint(endpoint, model).unwrap();
+        let target = metadata::Target::new(&client, "google/model").unwrap();
+        let text = serde_json::to_string(&target).unwrap();
+        assert!(!text.contains("old-key") && !text.contains("private-marker"));
+        let runtime = SharedRuntime::new();
+        let mut redactor = Redactor::default();
+        let observer = redactor.clone();
+        let changed = options("https://test.invalid/different", "changed-key");
+        assert!(broker::pinned_direct(&target, &changed, &mut redactor, &runtime).is_err());
+        assert_eq!(runtime.pacer_leader_count(), 0);
+        let rotated = options("https://test.invalid/private-marker", "rotated-key");
+        assert!(broker::pinned_direct(&target, &rotated, &mut redactor, &runtime).is_ok());
+        assert_eq!(observer.redact_str("rotated-key"), "[REDACTED]");
     }
 
     #[test]

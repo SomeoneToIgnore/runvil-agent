@@ -35,6 +35,13 @@ pub(crate) struct ToolContext {
 }
 
 impl ToolContext {
+    fn run_runtime(&self, args: &Map<String, Value>) -> SharedRuntime {
+        let no_keyring = self.no_keyring || optional_bool(args, "no_keyring").unwrap_or(false);
+        self.runtime
+            .clone()
+            .with_run_credentials(no_keyring, self.credentials_dir.clone())
+    }
+
     fn open_store(&self) -> CredentialStore {
         match &self.credentials_dir {
             Some(dir) => CredentialStore::open_vault_only(dir.clone()),
@@ -151,7 +158,7 @@ pub(crate) fn list_tools() -> Value {
             tool_def(
                 "runvil_replay",
                 "Prefix-Replay Recorded Run",
-                "Reuse recorded results up to a cutoff, then run the edited prompt live. Keep the original model catalog available.",
+                "Replay the saved prompt graph and catalog up to a cutoff, then continue live. Pass prompt to run an edited graph instead.",
                 hints_run_workflow(),
                 replay_schema(),
             ),
@@ -259,9 +266,10 @@ fn replay_schema() -> Value {
         "type": "object",
         "properties": {
             "run_id": { "type": "integer", "description": "Recorded parent run id from the journal." },
-            "prompt": { "type": "string", "description": "Optional edited prompt path (defaults to parent run's prompt)." },
+            "prompt": { "type": "string", "description": "Explicit edited prompt path. Omit to use the archived sources." },
             "workdir": { "type": "string", "description": "Repeat to mount this directory at / for tools and resolve relative paths." },
             "offline": { "type": "boolean", "description": "Disable model calls for this run (default false)." },
+            "no_keyring": { "type": "boolean", "description": "Skip stored credentials for new live work." },
             "input": { "description": "Optional JSON object or text input override." },
             "journal": { "type": "string", "description": "SQLite journal path." },
             "until_before": { "type": "string", "description": "Replay prefix up to before this section name." },
@@ -270,8 +278,8 @@ fn replay_schema() -> Value {
             "stop_before": { "type": "string", "description": "Pause before the named section." },
             "stop_after": { "type": "string", "description": "Pause after the named section." },
             "dump_store": { "type": "string", "description": "Directory to dump store/VFS snapshot." },
-            "model": { "type": "string", "description": "Optional model override." },
-            "roles": { "type": "object", "description": "Optional per-role overrides." },
+            "model": { "type": "string", "description": "Must match the recorded default unless replay starts at record zero." },
+            "roles": { "type": "object", "description": "Must match recorded roles unless replay starts at record zero." },
             "timeout": { "type": "integer", "description": "Optional wall-clock timeout in seconds." },
             "wait_seconds": { "type": "integer", "description": "Inline wait budget in seconds (default 25, 0..=120)." }
         },
@@ -284,14 +292,15 @@ fn step_schema() -> Value {
         "type": "object",
         "properties": {
             "run_id": { "type": "integer", "description": "Recorded parent run id to step from." },
-            "prompt": { "type": "string", "description": "Optional prompt path override." },
+            "prompt": { "type": "string", "description": "Explicit edited prompt path. Omit to use the archived sources." },
             "workdir": { "type": "string", "description": "Repeat to mount this directory at / for tools and resolve relative paths." },
             "offline": { "type": "boolean", "description": "Disable model calls for this run (default false)." },
+            "no_keyring": { "type": "boolean", "description": "Skip stored credentials for new live work." },
             "effect": { "type": "boolean", "description": "When true, step one effect answer instead of one section." },
             "journal": { "type": "string", "description": "SQLite journal path." },
             "dump_store": { "type": "string", "description": "Directory to dump store/VFS snapshot." },
-            "model": { "type": "string", "description": "Optional model override." },
-            "roles": { "type": "object", "description": "Optional per-role overrides." },
+            "model": { "type": "string", "description": "Must match the recorded default for a nonempty prefix." },
+            "roles": { "type": "object", "description": "Must match recorded roles for a nonempty prefix." },
             "timeout": { "type": "integer", "description": "Optional wall-clock timeout in seconds." },
             "wait_seconds": { "type": "integer", "description": "Inline wait budget in seconds (default 25, 0..=120)." }
         },
@@ -304,15 +313,16 @@ fn continue_schema() -> Value {
         "type": "object",
         "properties": {
             "run_id": { "type": "integer", "description": "Paused parent run id to continue." },
-            "prompt": { "type": "string", "description": "Optional prompt path override." },
+            "prompt": { "type": "string", "description": "Explicit edited prompt path. Omit to use the archived sources." },
             "workdir": { "type": "string", "description": "Repeat to mount this directory at / for tools and resolve relative paths." },
             "offline": { "type": "boolean", "description": "Disable model calls for this run (default false)." },
+            "no_keyring": { "type": "boolean", "description": "Skip stored credentials for new live work." },
             "journal": { "type": "string", "description": "SQLite journal path." },
             "stop_before": { "type": "string", "description": "Pause before the named section." },
             "stop_after": { "type": "string", "description": "Pause after the named section." },
             "dump_store": { "type": "string", "description": "Directory to dump store/VFS snapshot." },
-            "model": { "type": "string", "description": "Optional model override." },
-            "roles": { "type": "object", "description": "Optional per-role overrides." },
+            "model": { "type": "string", "description": "Must match the recorded default for a nonempty prefix." },
+            "roles": { "type": "object", "description": "Must match recorded roles for a nonempty prefix." },
             "timeout": { "type": "integer", "description": "Optional wall-clock timeout in seconds." },
             "wait_seconds": { "type": "integer", "description": "Inline wait budget in seconds (default 25, 0..=120)." }
         },
@@ -329,16 +339,17 @@ fn inspect_schema() -> Value {
             "run_id": { "type": "integer", "description": "Recorded SQLite journal run id to inspect." },
             "journal": { "type": "string", "description": "Pass alone to list recorded runs or with run_id to inspect one. Omit for job_id." },
             "workdir": { "type": "string", "description": "Optional base directory for resolving a relative journal path." },
-            "view": { "type": "string", "enum": ["summary", "usage", "events", "effects"], "description": "Journal inspection view (default summary)." },
+            "view": { "type": "string", "enum": ["summary", "usage", "events", "effects", "manifest", "sources", "rounds", "details"], "description": "Default summary. Manifest includes startup metadata and source sizes. Sources returns prompt text, rounds shows model/tool offers, details includes full record payloads. These archive views may contain sensitive content." },
+            "source": { "type": "string", "description": "With view=sources, return only this exact archived finder name." },
             "at": { "type": "integer", "description": "Exclusive record cutoff. Pass the paused result's pause_seq unchanged." },
             "task": { "type": "string", "description": "Optional task id filter (e.g. \"0\" or \"0.1\")." },
-            "from_seq": { "type": "integer", "description": "Inclusive start sequence for windowed events/effects." },
-            "limit": { "type": "integer", "description": "Maximum records returned for events/effects (default 50, max 200)." },
-            "tail": { "type": "integer", "description": "Return the final N matching records for events/effects." },
+            "from_seq": { "type": "integer", "description": "Inclusive record sequence for events, effects, rounds or details." },
+            "limit": { "type": "integer", "description": "Maximum records for events, effects, rounds or details (default 50, max 200)." },
+            "tail": { "type": "integer", "description": "Return the final N matching events, effects, rounds or details." },
             "diff": { "type": "integer", "description": "Optional baseline run_id to diff token usage against." },
             "read_store": { "type": "string", "description": "Read one materialized store file path (or chain:path) at sequence `at`." },
             "read_vfs": { "type": "string", "description": "Read one materialized VFS file path at sequence `at`." },
-            "max_bytes": { "type": "integer", "description": "Maximum UTF-8 bytes returned for read_store/read_vfs (default 32768)." }
+            "max_bytes": { "type": "integer", "description": "Limit per file, source, manifest or round field, or detail payload (default 32768 bytes). Increase to expand truncated previews." }
         }
     })
 }
@@ -535,7 +546,7 @@ async fn handle_inspect(
 
     let workdir = optional_path(args, "workdir");
     let journal = journal_argument(args, workdir.as_deref());
-    let redactor = Redactor::from_env(None, None);
+    let redactor = Redactor::default();
 
     if let Some(raw_run_id) = optional_i64(args, "run_id") {
         if raw_run_id <= 0 {
@@ -550,11 +561,25 @@ async fn handle_inspect(
             "usage" => InspectKind::Usage,
             "events" => InspectKind::Events,
             "effects" => InspectKind::Effects,
+            "manifest" => InspectKind::Manifest,
+            "sources" => match args.get("source") {
+                None => InspectKind::Sources,
+                Some(Value::String(name)) if !name.is_empty() => InspectKind::Source(name.clone()),
+                Some(_) => {
+                    return ToolOutcome::err(
+                        "cli.usage",
+                        "source must be a nonempty finder name",
+                        "Use a name from `source_index` or omit `source` to see all sources.",
+                    );
+                }
+            },
+            "rounds" => InspectKind::Rounds,
+            "details" => InspectKind::Details,
             other => {
                 return ToolOutcome::err(
                     "cli.usage",
                     format!("unknown inspect view `{other}`"),
-                    "Use one of: `summary`, `usage`, `events`, or `effects`.",
+                    "Use summary, usage, events, effects, manifest, sources, rounds or details.",
                 );
             }
         };
@@ -620,7 +645,7 @@ async fn handle_run(
         )
     });
 
-    let mut request = match build_run_request(
+    let request = match build_run_request(
         ctx,
         args,
         Some(prompt.clone()),
@@ -632,16 +657,12 @@ async fn handle_run(
         Ok(req) => req,
         Err(out) => return out,
     };
-    if let Err(out) = inject_credentials(ctx, &mut request, args) {
-        return out;
-    }
-
     let wait_secs = optional_u64(args, "wait_seconds")
         .unwrap_or(DEFAULT_WAIT_SECONDS)
         .min(MAX_WAIT_SECONDS);
     let job_id = ctx.jobs.spawn_run(
         request,
-        ctx.runtime.clone(),
+        ctx.run_runtime(args),
         JobSpec {
             label: prompt.to_string_lossy().into_owned(),
             journal_path: effective_journal.map(|p| p.to_string_lossy().into_owned()),
@@ -718,7 +739,7 @@ async fn handle_replay_like(
         |p| p.to_string_lossy().into_owned(),
     );
 
-    let mut request = match build_run_request(
+    let request = match build_run_request(
         ctx,
         args,
         prompt,
@@ -730,16 +751,12 @@ async fn handle_replay_like(
         Ok(req) => req,
         Err(out) => return out,
     };
-    if let Err(out) = inject_credentials(ctx, &mut request, args) {
-        return out;
-    }
-
     let wait_secs = optional_u64(args, "wait_seconds")
         .unwrap_or(DEFAULT_WAIT_SECONDS)
         .min(MAX_WAIT_SECONDS);
     let job_id = ctx.jobs.spawn_run(
         request,
-        ctx.runtime.clone(),
+        ctx.run_runtime(args),
         JobSpec {
             label,
             journal_path: journal.map(|p| p.to_string_lossy().into_owned()),
@@ -822,22 +839,6 @@ fn build_run_request(
             dump_store,
             replay,
         },
-    })
-}
-
-fn inject_credentials(
-    ctx: &ToolContext,
-    request: &mut RunRequest,
-    args: &Map<String, Value>,
-) -> Result<(), ToolOutcome> {
-    let no_keyring = ctx.no_keyring || optional_bool(args, "no_keyring").unwrap_or(false);
-    let store = ctx.open_store();
-    request.resolve_credentials(&store, no_keyring).map_err(|err| {
-        ToolOutcome::err(
-            "auth.store_error",
-            err.to_string(),
-            "Run `runvil auth status` to inspect your credential store or pass `no_keyring: true`.",
-        )
     })
 }
 

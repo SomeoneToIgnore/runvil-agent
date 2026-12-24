@@ -810,6 +810,26 @@ async fn failed_journaled_run_forensics_windowed_events_store_read_and_replay() 
         "REPLAYED:saved_stage_1"
     );
 
+    std::fs::rename(&prompt, temp.path().join("moved.md")).unwrap();
+    let archived = call_tool(
+        &client,
+        &handle,
+        &sid,
+        7,
+        "runvil_replay",
+        json!({
+            "run_id": 2,
+            "journal": journal.to_string_lossy(),
+            "workdir": temp.path().join("missing"),
+            "wait_seconds": 10
+        }),
+    )
+    .await;
+    assert_eq!(
+        archived["result"]["structuredContent"]["output"], "REPLAYED:saved_stage_1",
+        "{archived}"
+    );
+
     handle.shutdown().await;
 }
 

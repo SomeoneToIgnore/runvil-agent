@@ -599,6 +599,7 @@ impl CommonRunArgs {
                 stored_gateway_url: None,
                 gateway_key: self.gateway_key,
                 brave_key: self.brave_key,
+                stored_brave_url: None,
                 search_rps: self.search_rps,
                 endpoints: Vec::new(),
                 invalid_endpoint_urls: Vec::new(),
@@ -683,13 +684,8 @@ pub(crate) struct InspectArgs {
     pub(crate) store: bool,
     #[arg(long, help = "Include full UTF-8 contents of tool VFS files")]
     pub(crate) vfs: bool,
-    #[arg(
-        long = "dump-store",
-        value_name = "DIR",
-        value_parser = parse_non_empty_path,
-        help = "Materialize prompt stores and tool VFS files into DIR"
-    )]
-    pub(crate) dump_store: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) archive: InspectArchiveArgs,
     #[arg(
         long,
         value_name = "SEQ",
@@ -700,7 +696,7 @@ pub(crate) struct InspectArgs {
         long = "task",
         value_name = "TASK_ID",
         value_parser = parse_non_empty_string,
-        help = "Filter timeline, events, and effects to one task id (for example `0.1`)"
+        help = "Filter timeline, events, effects, rounds and details to one task id (for example `0.1`)"
     )]
     pub(crate) task_id: Option<String>,
     #[arg(long, help = "Emit redacted JSON output")]
@@ -713,6 +709,79 @@ pub(crate) struct InspectArgs {
         help = "Diagnostic format on stderr: text (default) or json"
     )]
     pub(crate) error_format: ErrorFormat,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+#[command(
+    group(clap::ArgGroup::new("window").args(["rounds", "details"]).multiple(true)),
+    group(clap::ArgGroup::new("payload").args(["manifest", "sources", "source", "rounds", "details"]).multiple(true))
+)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI flag table mirrors documented archive views"
+)]
+pub(crate) struct InspectArchiveArgs {
+    #[arg(
+        long,
+        help = "Show archived configuration, models, Packs, startup state and source sizes"
+    )]
+    pub(crate) manifest: bool,
+    #[arg(long, help = "Show all archived prompt sources (sensitive)")]
+    pub(crate) sources: bool,
+    #[arg(
+        long,
+        value_name = "NAME",
+        value_parser = parse_non_empty_string,
+        conflicts_with = "sources",
+        help = "Show one archived prompt by exact finder name (sensitive)"
+    )]
+    pub(crate) source: Option<String>,
+    #[arg(
+        long,
+        help = "Show model bindings and tool definitions for recorded Chat requests"
+    )]
+    pub(crate) rounds: bool,
+    #[arg(
+        long,
+        help = "Show records with full saved request, answer and event details (sensitive)"
+    )]
+    pub(crate) details: bool,
+    #[arg(
+        long,
+        value_name = "SEQ",
+        requires = "window",
+        help = "Start rounds or details at this record (inclusive)"
+    )]
+    pub(crate) from_seq: Option<usize>,
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "window",
+        help = "Maximum rounds or details per view (default 50, max 200)"
+    )]
+    pub(crate) limit: Option<NonZeroUsize>,
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "window",
+        conflicts_with_all = ["from_seq", "limit"],
+        help = "Show the last N matching rounds or details (max 200)"
+    )]
+    pub(crate) tail: Option<NonZeroUsize>,
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "payload",
+        help = "Preview limit per source, manifest or round field, or detail payload (default 32768 bytes)"
+    )]
+    pub(crate) max_bytes: Option<NonZeroUsize>,
+    #[arg(
+        long = "dump-store",
+        value_name = "DIR",
+        value_parser = parse_non_empty_path,
+        help = "Export exact store and VFS bytes to a trusted directory (unredacted)"
+    )]
+    pub(crate) dump_store: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -935,7 +1004,7 @@ enum RawCommand {
     #[command(about = "List runs recorded in the SQLite journal")]
     Runs(RunsArgs),
     #[command(
-        about = "Inspect metadata, timeline, usage, events, effects, and stores of a recorded run"
+        about = "Inspect a journal read-only: manifest, sources, timeline, usage, rounds, details and outputs"
     )]
     Inspect(Box<InspectArgs>),
     #[command(
@@ -1011,7 +1080,7 @@ struct RawReplayArgs {
         value_name = "RUN_ID",
         allow_negative_numbers = true,
         value_parser = parse_run_id,
-        help = "Create a new run from this parent's pause or end. Prompt path and input default to the parent's"
+        help = "Fork the saved prompt graph and input at the parent's pause or end. Pass --prompt to use edited sources"
     )]
     run_id: RunId,
     #[command(flatten)]
@@ -1692,6 +1761,7 @@ mod tests {
                         stored_gateway_url: None,
                         gateway_key: Some(String::from("secret")),
                         brave_key: Some(String::from("brave-secret")),
+                        stored_brave_url: None,
                         search_rps: Some(2.5),
                         endpoints: Vec::new(),
                         invalid_endpoint_urls: Vec::new(),
@@ -1918,7 +1988,7 @@ mod tests {
                 effects: true,
                 store: true,
                 vfs: false,
-                dump_store: None,
+                archive: InspectArchiveArgs::default(),
                 at: Some(12),
                 task_id: Some(String::from("0.1")),
                 json: true,

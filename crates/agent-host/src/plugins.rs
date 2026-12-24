@@ -57,7 +57,7 @@ pub(crate) struct DiscoveredPlugins {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PluginSearchConfig {
-    pub(crate) prompt_dir: PathBuf,
+    pub(crate) prompt_dir: Option<PathBuf>,
     pub(crate) cli_dirs: Vec<PathBuf>,
     pub(crate) cli_files: Vec<PathBuf>,
     pub(crate) user_dir: Option<PathBuf>,
@@ -73,7 +73,9 @@ pub(crate) fn discover_plugins(config: &PluginSearchConfig) -> Result<Discovered
     }
 
     let mut candidates = Vec::new();
-    candidates.push((config.prompt_dir.clone(), PluginTier::PromptDir, false));
+    if let Some(dir) = &config.prompt_dir {
+        candidates.push((dir.clone(), PluginTier::PromptDir, false));
+    }
     for dir in &config.cli_dirs {
         candidates.push((dir.clone(), PluginTier::CliDir, true));
     }
@@ -243,7 +245,7 @@ mod tests {
         fs::write(prompt_dir.join("notes.txt"), b"ignore").unwrap();
 
         let discovered = discover_plugins(&PluginSearchConfig {
-            prompt_dir: prompt_dir.clone(),
+            prompt_dir: Some(prompt_dir.clone()),
             cli_dirs: vec![cli_dir.clone()],
             cli_files: Vec::new(),
             user_dir: Some(user_dir.clone()),
@@ -301,7 +303,7 @@ mod tests {
         }
 
         let discovered = discover_plugins(&PluginSearchConfig {
-            prompt_dir: root.to_path_buf(),
+            prompt_dir: Some(root.to_path_buf()),
             cli_dirs: vec![cli_dir],
             cli_files: vec![explicit.clone()],
             user_dir: None,
@@ -337,7 +339,7 @@ mod tests {
         fs::create_dir_all(&prompt_dir).unwrap();
 
         let err = discover_plugins(&PluginSearchConfig {
-            prompt_dir,
+            prompt_dir: Some(prompt_dir),
             cli_dirs: vec![root.join("missing")],
             cli_files: Vec::new(),
             user_dir: Some(root.join("absent-user")),

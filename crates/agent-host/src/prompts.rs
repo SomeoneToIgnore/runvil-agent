@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use runvil::harness::PromptSet;
 use runvil::{Error, ErrorCode, ErrorFact, PromptFinder};
 use runvil_client::{make_failure_error, with_fact};
 
@@ -16,7 +17,7 @@ use crate::discovery::{CanonicalDirs, list_files_with_ext, read_utf8_file};
 pub(crate) struct PromptDiscovery {
     pub(crate) finder: Arc<AgentPromptFinder>,
     pub(crate) entry_name: String,
-    pub(crate) prompt_dir: PathBuf,
+    pub(crate) prompt_dir: Option<PathBuf>,
     pub(crate) prompt_display: String,
     pub(crate) searched_dirs: Vec<PathBuf>,
     pub(crate) warnings: Vec<String>,
@@ -24,12 +25,40 @@ pub(crate) struct PromptDiscovery {
 
 #[derive(Debug)]
 pub(crate) struct AgentPromptFinder {
+    archive: Option<PromptSet>,
     searched_dirs: Vec<PathBuf>,
     resolved_paths: Mutex<BTreeMap<String, PathBuf>>,
     cached_texts: Mutex<BTreeMap<String, String>>,
 }
 
 impl AgentPromptFinder {
+    /// Journal names are keys, never paths or Plugin search roots.
+    pub(crate) fn archived(
+        entry_name: String,
+        sources: BTreeMap<String, String>,
+    ) -> Result<PromptDiscovery, Error> {
+        if !sources.contains_key(&entry_name) {
+            return Err(missing_prompt_error(&entry_name));
+        }
+        let mut archive = PromptSet::new();
+        for (name, text) in sources {
+            archive.insert(name, text);
+        }
+        Ok(PromptDiscovery {
+            finder: Arc::new(Self {
+                archive: Some(archive),
+                searched_dirs: Vec::new(),
+                resolved_paths: Mutex::default(),
+                cached_texts: Mutex::default(),
+            }),
+            prompt_display: entry_name.clone(),
+            entry_name,
+            prompt_dir: None,
+            searched_dirs: Vec::new(),
+            warnings: Vec::new(),
+        })
+    }
+
     pub(crate) fn discover(
         prompt: &Path,
         cli_prompt_dirs: &[PathBuf],
@@ -74,6 +103,7 @@ impl AgentPromptFinder {
         cached_texts.insert(entry_name.clone(), entry_text);
 
         let finder = Arc::new(Self {
+            archive: None,
             searched_dirs: searched_dirs.clone(),
             resolved_paths: Mutex::new(resolved_paths),
             cached_texts: Mutex::new(cached_texts),
@@ -82,7 +112,7 @@ impl AgentPromptFinder {
         Ok(PromptDiscovery {
             finder,
             entry_name,
-            prompt_dir,
+            prompt_dir: Some(prompt_dir),
             prompt_display: prompt.to_string_lossy().into_owned(),
             searched_dirs,
             warnings,
@@ -124,6 +154,9 @@ impl AgentPromptFinder {
 
 impl PromptFinder for AgentPromptFinder {
     fn find(&self, name: &str) -> Result<String, Error> {
+        if let Some(archive) = &self.archive {
+            return archive.find(name);
+        }
         if let Some(cached) = self
             .cached_texts
             .lock()

@@ -26,6 +26,8 @@ use runvil_journal::JournalError;
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
+use super::live::CredentialPolicy;
+use super::metadata::{EndpointId, Routes, Target, conflict};
 use super::plugin_sets::{HostScopeId, PluginSets};
 use crate::redact::Redactor;
 
@@ -46,6 +48,7 @@ const MAX_PACER_LEADERS: usize = 64;
 pub struct SharedRuntime {
     pub(super) plugins: Arc<PluginSets>,
     pub(super) scope: Option<Arc<HostScopeId>>,
+    pub(super) credentials: Option<CredentialPolicy>,
     pacer_leaders: Arc<Mutex<LruPacerPool>>,
     direct_web_search_proxy: Option<(String, SecretString)>,
     active_journals: Arc<Mutex<HashSet<PathBuf>>>,
@@ -141,6 +144,15 @@ impl SharedRuntime {
     }
 
     pub(super) fn direct_web_search_proxy(&self) -> Option<(&str, &SecretString)> {
+        // A job can opt out even when the daemon can read saved credentials.
+        // The shared proxy resolves keys using the daemon-wide policy.
+        if self
+            .credentials
+            .as_ref()
+            .is_some_and(|policy| policy.no_keyring)
+        {
+            return None;
+        }
         self.direct_web_search_proxy
             .as_ref()
             .map(|(url, tok)| (url.as_str(), tok))
@@ -206,7 +218,7 @@ const MODEL_MAX_RESPONSE_BYTES: NonZeroU64 = {
 };
 
 /// Model routing, role bindings, and web-search configuration supplied by the caller.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ModelOptions {
     /// Run with [`OfflineBroker`] (zero model calls).
     pub offline: bool,
@@ -224,12 +236,33 @@ pub struct ModelOptions {
     pub gateway_key: Option<String>,
     /// Explicit `--brave-key` override for direct Brave Search.
     pub brave_key: Option<String>,
+    /// Configured Brave API root, independent of the daemon's loopback proxy.
+    pub stored_brave_url: Option<String>,
     /// Explicit `--search-rps` positive finite rate limit override.
     pub search_rps: Option<f64>,
     /// Resolved direct routes, selected by the first segment of a model slug.
     pub endpoints: Vec<Endpoint>,
     /// Routes that must fail locally instead of falling back to another server.
     pub invalid_endpoint_urls: Vec<String>,
+}
+
+impl fmt::Debug for ModelOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelOptions")
+            .field("offline", &self.offline)
+            .field("explicit_model", &self.model.is_some())
+            .field("roles", &self.role_models.len())
+            .field("stored_roles", &self.stored_role_models.len())
+            .field("endpoints", &self.endpoints.len())
+            .field("search_rps", &self.search_rps)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ModelOptions {
+    pub(super) fn brave_url(&self) -> Option<String> {
+        non_empty_env("BRAVE_SEARCH_BASE_URL").or_else(|| self.stored_brave_url.clone())
+    }
 }
 
 #[derive(Debug)]
@@ -240,6 +273,7 @@ struct DirectEntry {
     broker: DirectBroker,
     key_env: String,
     slug: String,
+    target: Target,
 }
 
 /// Multi-provider direct broker routing each `Chat` round to its bound
@@ -248,7 +282,6 @@ struct DirectEntry {
 #[derive(Debug)]
 struct CompositeDirectBroker {
     by_model: BTreeMap<ModelId, DirectEntry>,
-    by_server: BTreeMap<String, ModelId>,
 }
 
 impl CompositeDirectBroker {
@@ -261,14 +294,6 @@ impl CompositeDirectBroker {
             return with_fact(tagged, ErrorFact::Path, slug);
         }
         error
-    }
-
-    fn lookup(&self, id: &ModelId) -> Option<&DirectEntry> {
-        self.by_model.get(id).or_else(|| {
-            self.by_server
-                .get(id.server())
-                .and_then(|k| self.by_model.get(k))
-        })
     }
 }
 
@@ -306,7 +331,7 @@ impl InferenceBroker for CompositeDirectBroker {
         round: Round,
         on_piece: Option<PieceSink>,
     ) -> BoxFuture<'static, Result<Box<Completion>, Error>> {
-        let Some(entry) = self.lookup(binding.id()) else {
+        let Some(entry) = self.by_model.get(binding.id()) else {
             let label = format!("{}/{}", binding.id().server(), binding.id().name());
             return Box::pin(async move {
                 Err(Error::specific(
@@ -329,10 +354,10 @@ impl InferenceBroker for CompositeDirectBroker {
 
 pub(super) struct BrokerResolution {
     pub(super) broker: Arc<dyn InferenceBroker>,
+    pub(super) routes: Routes,
     pub(super) web_search: Option<WebSearchResource>,
     pub(super) selected_model: Option<ModelId>,
     pub(super) role_models: BTreeMap<ModelRole, ModelId>,
-    pub(super) gateway_url: Option<String>,
 }
 
 impl InferenceBroker for ConfiguredGatewayBroker {
@@ -400,10 +425,10 @@ pub(super) async fn resolve_broker(
         }
         return Ok(BrokerResolution {
             broker: Arc::new(OfflineBroker) as Arc<dyn InferenceBroker>,
+            routes: Routes::Offline,
             web_search: None,
             selected_model,
             role_models: gw_roles,
-            gateway_url: None,
         });
     }
 
@@ -433,6 +458,17 @@ pub(super) async fn resolve_broker(
     for (role, raw) in cli_roles {
         gw_roles.insert(role, ModelId::gateway(raw)?);
     }
+    let mut gateway = gateway_broker(options, search_rps, redactor).await?;
+    gateway.selected_model = selected_model;
+    gateway.role_models = gw_roles;
+    Ok(gateway)
+}
+
+pub(super) async fn gateway_broker(
+    options: &ModelOptions,
+    search_rps: Option<f64>,
+    redactor: &mut Redactor,
+) -> Result<BrokerResolution, Error> {
     let effective_gw_url = options
         .gateway_url
         .as_deref()
@@ -457,14 +493,16 @@ pub(super) async fn resolve_broker(
         .with_request_limits(MODEL_RECEIVE_TIMEOUT, MODEL_MAX_RESPONSE_BYTES);
     Ok(BrokerResolution {
         broker: Arc::new(ConfiguredGatewayBroker(client)),
+        routes: Routes::Gateway {
+            endpoint: EndpointId::new(&url)?,
+        },
         web_search: Some(search_resource),
-        selected_model,
-        role_models: gw_roles,
-        gateway_url: Some(url),
+        selected_model: None,
+        role_models: BTreeMap::new(),
     })
 }
 
-fn parse_role_entries(
+pub(super) fn parse_role_entries(
     raw_roles: &BTreeMap<String, String>,
 ) -> Result<Vec<(ModelRole, String)>, Error> {
     let mut out = Vec::with_capacity(raw_roles.len());
@@ -508,24 +546,19 @@ fn resolve_direct_composite(
     }
 
     let mut by_model: BTreeMap<ModelId, DirectEntry> = BTreeMap::new();
-    let mut by_server: BTreeMap<String, ModelId> = BTreeMap::new();
-    let mut first_url: Option<String> = None;
-
     let mut register_slug = |slug: &str| -> Result<ModelId, Error> {
-        let mut built = build_single_direct_client(slug, options, redactor)?;
-        built.client = runtime.attach_pacer(built.pacer_key, built.client);
-        if first_url.is_none() {
-            first_url = Some(built.url);
-        }
+        let built = build_single_direct_client(slug, options, redactor)?;
         let id = built.client.model_id().clone();
-        by_server
-            .entry(id.server().to_owned())
-            .or_insert_with(|| id.clone());
-        by_model.entry(id.clone()).or_insert_with(|| DirectEntry {
-            broker: DirectBroker::new(built.client),
-            key_env: built.key_env,
-            slug: slug.to_owned(),
-        });
+        let target = Target::new(&built.client, slug)?;
+        if let Some(prior) = by_model.get(&id) {
+            if prior.target != target {
+                return Err(conflict(
+                    "multiple deployments share the same model identity",
+                ));
+            }
+        } else {
+            by_model.insert(id.clone(), built.into_entry(slug, target, runtime));
+        }
         Ok(id)
     };
 
@@ -545,9 +578,17 @@ fn resolve_direct_composite(
                 role_models.insert(*role, id);
             }
             Err(err) => {
-                if stored_fallback_err.is_none() {
-                    stored_fallback_err = Some(err);
+                // An unavailable optional role may be unused. The default
+                // and ambiguous routes must not fall through to another ID.
+                if *role == ModelRole::Default
+                    || err
+                        .facts
+                        .get(&ErrorFact::Reason)
+                        .is_some_and(|r| r == "replay_route")
+                {
+                    return Err(err);
                 }
+                stored_fallback_err.get_or_insert(err);
             }
         }
     }
@@ -563,8 +604,41 @@ fn resolve_direct_composite(
         return Ok(None);
     }
 
-    let mut web_search =
-        resolve_brave_web_search(options.brave_key.as_deref(), search_rps, redactor)?;
+    let web_search = direct_search(options, search_rps, redactor, runtime)?;
+    let brave = web_search
+        .as_ref()
+        .map(|_| EndpointId::brave(options))
+        .transpose()?;
+    Ok(Some(BrokerResolution {
+        web_search,
+        routes: Routes::Direct {
+            targets: by_model
+                .values()
+                .map(|entry| entry.target.clone())
+                .collect(),
+            brave,
+        },
+        broker: Arc::new(CompositeDirectBroker { by_model }),
+        selected_model,
+        role_models,
+    }))
+}
+
+pub(super) fn direct_search(
+    options: &ModelOptions,
+    search_rps: Option<f64>,
+    redactor: &mut Redactor,
+    runtime: &SharedRuntime,
+) -> Result<Option<WebSearchResource>, Error> {
+    let mut web_search = resolve_brave_web_search_with(
+        options.brave_key.as_deref(),
+        search_rps,
+        redactor,
+        |name| match name {
+            "BRAVE_SEARCH_BASE_URL" => options.brave_url(),
+            _ => non_empty_env(name),
+        },
+    )?;
     if web_search.is_some()
         && let Some((proxy_url, proxy_token)) = runtime.direct_web_search_proxy()
     {
@@ -575,23 +649,17 @@ fn resolve_direct_composite(
         );
     }
 
-    Ok(Some(BrokerResolution {
-        web_search,
-        broker: Arc::new(CompositeDirectBroker {
-            by_model,
-            by_server,
-        }),
-        selected_model,
-        role_models,
-        gateway_url: first_url,
-    }))
+    Ok(web_search)
 }
 
-fn direct_parts(slug: &str) -> Option<(&str, &str)> {
+pub(super) fn direct_parts(slug: &str) -> Option<(&str, &str)> {
     let (id, model) = slug.trim().split_once('/')?;
-    let id = id.trim();
     let model = model.trim();
-    let id = runvil_keys::catalog()
+    (!model.is_empty()).then_some((canonical_server(id.trim()), model))
+}
+
+fn canonical_server(id: &str) -> &str {
+    runvil_keys::catalog()
         .iter()
         .find(|entry| {
             entry
@@ -599,8 +667,7 @@ fn direct_parts(slug: &str) -> Option<(&str, &str)> {
                 .iter()
                 .any(|alias| alias.eq_ignore_ascii_case(id))
         })
-        .map_or(id, |entry| entry.id.as_str());
-    (!model.is_empty()).then_some((id, model))
+        .map_or(id, |entry| entry.id.as_str())
 }
 
 fn is_direct_slug(slug: &str, options: &ModelOptions) -> bool {
@@ -608,20 +675,50 @@ fn is_direct_slug(slug: &str, options: &ModelOptions) -> bool {
         options
             .endpoints
             .iter()
-            .any(|ep| ep.id().eq_ignore_ascii_case(id))
+            .any(|ep| canonical_server(ep.id()).eq_ignore_ascii_case(id))
             || options
                 .invalid_endpoint_urls
                 .iter()
-                .any(|bad| bad.eq_ignore_ascii_case(id))
+                .any(|bad| canonical_server(bad).eq_ignore_ascii_case(id))
             || harness_client::provider_by_name(id).is_some()
     })
 }
 
 struct BuiltDirectClient {
     client: DirectClient,
-    url: String,
     key_env: String,
     pacer_key: (String, [u8; 32]),
+}
+
+impl BuiltDirectClient {
+    fn into_entry(self, slug: &str, target: Target, runtime: &SharedRuntime) -> DirectEntry {
+        DirectEntry {
+            broker: DirectBroker::new(runtime.attach_pacer(self.pacer_key, self.client)),
+            key_env: self.key_env,
+            slug: slug.to_owned(),
+            target,
+        }
+    }
+}
+
+pub(super) fn pinned_direct(
+    target: &Target,
+    options: &ModelOptions,
+    redactor: &mut Redactor,
+    runtime: &SharedRuntime,
+) -> Result<Arc<dyn InferenceBroker>, Error> {
+    let slug = target.slug()?;
+    let built = build_single_direct_client(&slug, options, redactor)?;
+    if Target::new(&built.client, &slug)? != *target {
+        return Err(conflict(
+            "direct endpoint, provider, dialect or deployment changed",
+        ));
+    }
+    let id = built.client.model_id().clone();
+    let entry = built.into_entry(&slug, target.clone(), runtime);
+    Ok(Arc::new(CompositeDirectBroker {
+        by_model: BTreeMap::from([(id, entry)]),
+    }))
 }
 
 fn build_single_direct_client(
@@ -642,7 +739,6 @@ fn build_single_direct_client(
         .map_err(|err| with_fact(err, ErrorFact::Reason, "provider_config"))?;
     Ok(BuiltDirectClient {
         client,
-        url,
         key_env,
         pacer_key: (scope, key_hash),
     })
@@ -674,18 +770,23 @@ pub(super) fn resolve_endpoint<'a>(
     if options
         .invalid_endpoint_urls
         .iter()
-        .any(|bad| bad.eq_ignore_ascii_case(id))
+        .any(|bad| canonical_server(bad).eq_ignore_ascii_case(id))
     {
         return Err(Error::setup(
             "provider_config",
             format!("invalid base URL for endpoint `{id}`"),
         ));
     }
-    let endpoint = if let Some(ep) = options
+    let mut matches = options
         .endpoints
         .iter()
-        .find(|ep| ep.id().eq_ignore_ascii_case(id))
-    {
+        .filter(|ep| canonical_server(ep.id()).eq_ignore_ascii_case(id));
+    let endpoint = if let Some(ep) = matches.next() {
+        if matches.next().is_some() {
+            return Err(conflict(
+                "multiple endpoints share a provider name or alias",
+            ));
+        }
         ep.clone()
     } else if let Some(spec) = harness_client::provider_by_name(id) {
         // Standalone callers can supply just a built-in slug and an environment key.
@@ -791,14 +892,6 @@ pub(super) fn resolve_search_rps_with(
 
 fn env_rps_error(message: String) -> Error {
     Error::setup("env_search_rps", message).with_prose(ErrorCode::InvalidValue.prose())
-}
-
-pub(super) fn resolve_brave_web_search(
-    cli_brave_key: Option<&str>,
-    search_rps: Option<f64>,
-    redactor: &mut Redactor,
-) -> Result<Option<WebSearchResource>, Error> {
-    resolve_brave_web_search_with(cli_brave_key, search_rps, redactor, non_empty_env)
 }
 
 pub(super) fn resolve_brave_web_search_with(

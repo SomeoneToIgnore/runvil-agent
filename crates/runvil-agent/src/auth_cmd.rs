@@ -1,5 +1,4 @@
-//! Execution of `runvil auth` subcommands, automatic keystore injection into
-//! [`RunRequest`], and interactive browser recovery on missing or expired keys.
+//! Execution of `runvil auth` subcommands and interactive credential recovery.
 
 use std::fmt::Write as _;
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
@@ -10,7 +9,7 @@ use agent_auth::{
     ProviderEntry, VALID_ROLES, VerifyOutcome, catalog, discover_models, find_provider,
     login_openrouter_pkce, read_secret_line, run_console, verify_credential,
 };
-use agent_host::{HostFailure, Redactor, RunRequest};
+use agent_host::{HostFailure, Redactor};
 use runvil::{Error, ErrorCode, ErrorFact};
 use serde::Serialize;
 use serde_json::Value;
@@ -67,24 +66,6 @@ pub(crate) async fn execute_models(
         None => run_models_list(args.provider.as_deref(), args.json, args.error_format).await,
         Some(ModelsSubcommand::Role(role_args)) => run_models_role(&role_args),
     }
-}
-
-pub(crate) fn inject_stored_credentials(
-    request: &mut RunRequest,
-    no_keyring: bool,
-) -> Result<(), Diagnostic> {
-    let store = CredentialStore::open_default();
-    request
-        .resolve_credentials(&store, no_keyring)
-        .map_err(|err| {
-            Diagnostic::new(
-                ExitKind::Gateway,
-                "auth.store_error",
-                err.to_string(),
-                "Failed to read credentials from local store.",
-                "Run `runvil auth status` to inspect your credential store or pass `--no-keyring`.",
-            )
-        })
 }
 
 /// Checks if `failure` is a missing or HTTP-rejected direct provider key in an

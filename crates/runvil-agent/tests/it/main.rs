@@ -9,6 +9,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod archive_replay;
 mod auth_and_credentials;
 mod check_and_run;
 mod journal_and_inspect;

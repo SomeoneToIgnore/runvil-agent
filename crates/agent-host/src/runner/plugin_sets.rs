@@ -1,15 +1,17 @@
 //! Application-owned loads, ordered selections and explicitly scoped Hosts.
 
 use std::any::TypeId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use runvil::harness::{Plugin, PluginInfo, PluginReport, PromptSet, load_plugin, load_plugin_file};
+use runvil::harness::{
+    Plugin, PluginInfo, PluginReport, PluginSource, PromptSet, load_plugin, load_plugin_file,
+};
 use runvil::plugin::Pack;
 use runvil::{Error, ErrorCode, ErrorFact, Host, PluginSet};
 use runvil_client::{make_failure_error, with_fact};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{CLI_DOC_PACK, CliDocPack, SharedRuntime};
 use crate::plugins::DiscoveredPluginFile;
@@ -82,7 +84,9 @@ impl Version {
 
 pub(super) struct Approved {
     pub(super) set: Arc<PluginSet>,
+    pub(super) stateless_slots: BTreeSet<usize>,
     pub(super) active: Vec<PluginInfo>,
+    pub(super) approvals: Value,
     pub(super) warnings: Vec<String>,
 }
 
@@ -227,21 +231,40 @@ impl PluginSets {
                 ]);
             }
             let mut failures = Vec::new();
-            for result in loads {
+            for result in &loads {
                 match result {
-                    Ok(plugin) => builder = builder.with_loaded_plugin(plugin),
-                    Err(error) => failures.push(error),
+                    Ok(plugin) => builder = builder.with_loaded_plugin(Arc::clone(plugin)),
+                    Err(error) => failures.push(error.clone()),
                 }
             }
             if !failures.is_empty() {
                 return Err(failures);
             }
             let (set, reports) = builder.build();
-            let (active, warnings) = inspect_reports(&reports, selection, docs)?;
+            let (active, warnings, approvals) = inspect_reports(&reports, selection, docs)?;
             self.approve_versions(&reports, selection)?;
+            // Only the four linked implementations above opt in. The set
+            // deduplicates handles, so match its slots by allocation rather
+            // than by registration order, Plugin name, version or Pack id.
+            let shipped = &loads[selection.files.len()..];
+            let stateless_slots = set
+                .plugins()
+                .iter()
+                .enumerate()
+                .filter(|(_, plugin)| {
+                    matches!(plugin.source(), PluginSource::Linked)
+                        && shipped
+                            .iter()
+                            .flatten()
+                            .any(|known| Arc::ptr_eq(known, plugin))
+                })
+                .map(|(slot, _)| slot)
+                .collect();
             Ok(Arc::new(Approved {
                 set,
+                stateless_slots,
                 active,
+                approvals,
                 warnings,
             }))
         })
@@ -252,8 +275,9 @@ fn inspect_reports(
     reports: &[PluginReport],
     selection: &Selection,
     docs: bool,
-) -> Result<(Vec<PluginInfo>, Vec<String>), Vec<Error>> {
+) -> Result<(Vec<PluginInfo>, Vec<String>, Value), Vec<Error>> {
     let mut active = Vec::new();
+    let mut approvals = Vec::new();
     let mut failures = Vec::new();
     let mut warnings = Vec::new();
     let mut tiers = BTreeMap::new();
@@ -286,8 +310,23 @@ fn inspect_reports(
                 failures.push(error.clone());
             }
         }
-        if !shadowed {
-            for plugin in report.plugins() {
+        for plugin in report.plugins() {
+            let refused: Vec<_> = report
+                .failures()
+                .iter()
+                .filter_map(|error| error.facts.get(&ErrorFact::Name))
+                .collect();
+            approvals.push(json!({
+                "order": index,
+                "name": plugin.name(),
+                "version": plugin.version(),
+                "source": if tier.is_some() { "library" } else { "linked" },
+                "tier": tier.map_or_else(|| "builtin".to_owned(), |t| format!("{t:?}")),
+                "active": !shadowed,
+                "shadowed": shadowed,
+                "refused_packs": refused,
+            }));
+            if !shadowed {
                 if let Some(tier) = tier {
                     tiers.entry(plugin.name()).or_insert(tier);
                 }
@@ -296,7 +335,7 @@ fn inspect_reports(
         }
     }
     if failures.is_empty() {
-        Ok((active, warnings))
+        Ok((active, warnings, Value::Array(approvals)))
     } else {
         Err(failures)
     }

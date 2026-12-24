@@ -86,6 +86,18 @@ struct JobRecord {
 }
 
 impl JobRecord {
+    fn journal_label(&self) -> Option<String> {
+        self.journal_path
+            .as_deref()
+            .map(|path| self.progress.redact_label(path))
+    }
+
+    fn finish_progress(&mut self, telemetry: RunProgress) {
+        self.label = self.progress.redact_label(&self.label);
+        self.journal_path = self.journal_label();
+        self.progress = telemetry;
+    }
+
     fn snapshot_json(&self) -> Value {
         let elapsed_secs = self
             .finished_at
@@ -99,10 +111,13 @@ impl JobRecord {
             String::from("status"),
             Value::String(String::from(self.state.as_str())),
         );
-        obj.insert(String::from("prompt"), Value::String(self.label.clone()));
+        obj.insert(
+            String::from("prompt"),
+            Value::String(self.progress.redact_label(&self.label)),
+        );
         obj.insert(String::from("elapsed_secs"), Value::from(elapsed_secs));
-        if let Some(ref jp) = self.journal_path {
-            obj.insert(String::from("journal"), Value::String(jp.clone()));
+        if let Some(jp) = self.journal_label() {
+            obj.insert(String::from("journal"), Value::String(jp));
         }
         obj.insert(
             String::from("progress"),
@@ -141,12 +156,12 @@ impl JobRecord {
         json!({
             "job_id": self.id,
             "status": self.state.as_str(),
-            "prompt": self.label,
+            "prompt": self.progress.redact_label(&self.label),
             "elapsed_secs": elapsed_secs,
             "current_section": snap.current_section,
             "rounds": snap.rounds,
             "tool_calls": snap.tool_calls,
-            "journal": self.journal_path,
+            "journal": self.journal_label(),
         })
     }
 
@@ -229,15 +244,13 @@ impl JobRegistry {
         let job_id = format!("job-{seq}-{nonce:08x}");
 
         let cancel = RunCancel::new();
-        let progress = RunProgress::new();
+        let telemetry = RunProgress::new();
+        let progress = telemetry.for_request(&request);
         let done_notify = Arc::new(Notify::new());
-        let redactor = request.redactor();
         let entry = Arc::new(Mutex::new(JobRecord {
             id: job_id.clone(),
-            label: redactor.redact_str(&spec.label).into_owned(),
-            journal_path: spec
-                .journal_path
-                .map(|p| redactor.redact_str(&p).into_owned()),
+            label: spec.label,
+            journal_path: spec.journal_path,
             no_journal_note: spec.no_journal_note,
             state: JobState::Running,
             started_at: Instant::now(),
@@ -284,6 +297,7 @@ impl JobRegistry {
 
             {
                 let mut rec = entry.lock().unwrap_or_else(PoisonError::into_inner);
+                rec.finish_progress(telemetry);
                 rec.state = final_state;
                 rec.finished_at = Some(Instant::now());
                 rec.payload = Some(payload);

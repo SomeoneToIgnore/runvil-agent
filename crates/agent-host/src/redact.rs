@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::env;
 use std::fmt;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use serde_json::{Map, Value};
 
@@ -25,6 +26,7 @@ const SECRET_PREFIXES: &[&str] = &[
     "AIza",
     "BSA",
     "rvk_",
+    "rpa_",
     "sk-",
 ];
 
@@ -32,7 +34,10 @@ const SENSITIVE_KEYS: &[&str] = &[
     "authorization",
     "proxy-authorization",
     "api_key",
+    "api-key",
     "apikey",
+    "gateway_key",
+    "brave_key",
     "x-api-key",
     "x-subscription-token",
     "access_token",
@@ -49,7 +54,9 @@ const AUTH_SCHEMES: &[&str] = &["bearer ", "basic ", "token ", "apikey "];
 /// recognized API key prefixes from strings and JSON values.
 #[derive(Clone, Default)]
 pub struct Redactor {
-    secrets: Vec<String>,
+    // Progress and trace observers are installed before live credentials
+    // become available. All clones for this run must see additions.
+    secrets: Arc<RwLock<Vec<String>>>,
 }
 
 impl Redactor {
@@ -64,7 +71,9 @@ impl Redactor {
             }
         }
         unique.sort_unstable_by_key(|item| Reverse(item.len()));
-        Self { secrets: unique }
+        Self {
+            secrets: Arc::new(RwLock::new(unique)),
+        }
     }
 
     /// Builds a redactor seeded from CLI overrides plus standard Gateway,
@@ -101,10 +110,10 @@ impl Redactor {
     /// Registers an additional secret value to scrub.
     pub fn add_secret(&mut self, secret: impl Into<String>) {
         let secret = secret.into();
-        if !secret.is_empty() && !self.secrets.contains(&secret) {
-            self.secrets.push(secret);
-            self.secrets
-                .sort_unstable_by_key(|item| Reverse(item.len()));
+        let mut secrets = self.secrets.write().unwrap_or_else(PoisonError::into_inner);
+        if !secret.is_empty() && !secrets.contains(&secret) {
+            secrets.push(secret);
+            secrets.sort_unstable_by_key(|item| Reverse(item.len()));
         }
     }
 
@@ -113,7 +122,12 @@ impl Redactor {
     #[must_use]
     pub fn redact_str<'a>(&self, input: &'a str) -> Cow<'a, str> {
         let mut current = Cow::Borrowed(input);
-        for secret in &self.secrets {
+        for secret in self
+            .secrets
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
             if current.contains(secret.as_str()) {
                 current = Cow::Owned(current.replace(secret.as_str(), REDACTED));
             }
@@ -137,13 +151,10 @@ impl Redactor {
                 let mut redacted = Map::with_capacity(entries.len());
                 for (key, val) in entries {
                     let clean_key = self.redact_str(key).into_owned();
-                    let next = if is_sensitive_key(key) {
-                        match val {
-                            Value::String(text) if !text.is_empty() => {
-                                Value::String(String::from(REDACTED))
-                            }
-                            other => self.redact_json(other),
-                        }
+                    // Header values may be arrays or structured objects.
+                    // Treat the entire value as sensitive independent of shape.
+                    let next = if is_sensitive_key(key) && !val.is_null() && val != "" {
+                        Value::String(String::from(REDACTED))
                     } else {
                         self.redact_json(val)
                     };
@@ -158,7 +169,14 @@ impl Redactor {
 impl fmt::Debug for Redactor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Redactor")
-            .field("secret_count", &self.secrets.len())
+            .field(
+                "secret_count",
+                &self
+                    .secrets
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len(),
+            )
             .finish()
     }
 }
@@ -353,6 +371,33 @@ mod tests {
                 "key-[REDACTED]": "saw [REDACTED] in body",
                 "max_tokens": 512
             })
+        );
+    }
+
+    #[test]
+    fn observers_share_new_credentials_without_crossing_run_boundaries() {
+        let mut current = Redactor::default();
+        let observer = current.clone();
+        let other = Redactor::default();
+        current.add_secret("late-bound-private-key");
+        let raw = json!({
+            "payload": "late-bound-private-key",
+            "headers": {"Authorization": ["opaque-value"], "API-Key": {"raw": "opaque-value"}},
+            "brave_key": "opaque-value",
+            "gateway_key": "opaque-value",
+            "text": "rpa_unconfigured12345678",
+        });
+        let text = observer.redact_json(&raw).to_string();
+        for secret in [
+            "opaque-value",
+            "late-bound-private-key",
+            "rpa_unconfigured12345678",
+        ] {
+            assert!(!text.contains(secret));
+        }
+        assert_eq!(
+            other.redact_str("late-bound-private-key"),
+            "late-bound-private-key"
         );
     }
 

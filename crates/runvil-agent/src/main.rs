@@ -19,7 +19,9 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use agent_host::{HostFailure, PluginOptions, Redactor, RunOutcome, RunRequest, SharedRuntime};
+use agent_host::{
+    HostError, HostFailure, PluginOptions, Redactor, RunOutcome, RunRequest, SharedRuntime,
+};
 use runvil::ErrorCode;
 
 use crate::cli::ParseOutcome;
@@ -169,28 +171,27 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
 
 async fn run_with_credentials(
     runtime: &SharedRuntime,
-    mut request: RunRequest,
+    request: RunRequest,
     no_keyring: bool,
     error_format: ErrorFormat,
 ) -> ExitCode {
-    // Retry from the caller's original options so recovery reads fresh credentials.
-    let retry_template = (!no_keyring && request.input != Some(agent_host::InputSource::Stdin))
-        .then(|| request.clone());
-    if let Err(diag) = auth_cmd::inject_stored_credentials(&mut request, no_keyring) {
-        return render_error(&diag, error_format, &request.redactor());
-    }
+    // Only a fresh setup failure is safe to retry. A rejected live round
+    // can follow successful writes, including in an unjournaled run.
+    let retry_template = (!no_keyring
+        && request.journal.replay.is_none()
+        && request.input != Some(agent_host::InputSource::Stdin))
+    .then(|| request.clone());
+    let runtime = runtime.clone().with_run_credentials(no_keyring, None);
 
     match runtime.execute(request).await {
         Ok(outcome) => finish_run(Ok(outcome), error_format),
         Err(failure) => {
-            if let Some(mut retry_req) = retry_template
+            if let Some(retry_req) = retry_template
+                && matches!(failure.kind(), HostError::Parse { .. })
                 && auth_cmd::maybe_recover_interactively(&failure, no_keyring, error_format)
                     .await
                     .is_some()
             {
-                if let Err(diag) = auth_cmd::inject_stored_credentials(&mut retry_req, false) {
-                    return render_error(&diag, error_format, &retry_req.redactor());
-                }
                 return finish_run(runtime.execute(retry_req).await, error_format);
             }
             finish_run(Err(failure), error_format)

@@ -249,6 +249,13 @@ impl Diagnostic {
                 );
             }
         }
+        if failure.checkpoint_pending() {
+            diagnostic = diagnostic.with_fact("checkpoint_pending", Value::Bool(true));
+            diagnostic
+                .inner
+                .notes
+                .push(("journal".into(), crate::runner::CHECKPOINT_PENDING.into()));
+        }
         diagnostic
     }
 
