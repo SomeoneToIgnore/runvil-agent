@@ -772,7 +772,14 @@ mod tests {
         ] {
             let rejected = b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 11\r\n\r\nsecret-echo";
             let error = request_error(&*broker, &listener, 150, rejected).await;
-            assert_eq!(error.facts[&ErrorFact::Reason], "provider_rejected_key");
+            assert_eq!(
+                error
+                    .facts
+                    .get(&ErrorFact::Reason)
+                    .and_then(serde_json::Value::as_str),
+                Some("provider_rejected_key"),
+                "{error:?}"
+            );
             assert_eq!(error.facts[&ErrorFact::Name], "OPENAI_API_KEY");
             assert_eq!(error.facts[&ErrorFact::Path], slug);
             assert!(!format!("{error:?}").contains("secret-echo"));
