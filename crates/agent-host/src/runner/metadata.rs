@@ -3,11 +3,11 @@
 
 use std::fmt::Write as _;
 
-use harness_client::{DEFAULT_BRAVE_BASE_URL, Dialect, DirectClient};
+use harness_client::{DEFAULT_BRAVE_BASE_URL, Dialect};
 use runvil::Error;
 use runvil::harness::RunModels;
 use runvil::model::ModelId;
-use runvil_client::GatewayEndpoint;
+use runvil_client::{Endpoint, GatewayEndpoint};
 use runvil_journal::StopCondition;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -56,8 +56,7 @@ pub(super) struct Target {
 }
 
 impl Target {
-    pub(super) fn new(client: &DirectClient, slug: &str) -> Result<Self, Error> {
-        let id = client.model_id();
+    pub(super) fn new(slug: &str, id: &ModelId, endpoint: &Endpoint) -> Result<Self, Error> {
         let (_, raw) = broker::direct_parts(slug).ok_or_else(|| conflict("invalid slug"))?;
         let deployment = (raw != id.name())
             .then(|| raw.split_once('/').map(|(name, _)| name.trim().to_owned()))
@@ -65,9 +64,9 @@ impl Target {
         Ok(Self {
             server: id.server().to_owned(),
             model: id.name().to_owned(),
-            provider: client.endpoint().provider().name.clone(),
-            dialect: client.dialect(),
-            endpoint: EndpointId::new(client.endpoint().base_url().url())?,
+            provider: endpoint.provider().name.clone(),
+            dialect: endpoint.dialect(),
+            endpoint: EndpointId::new(endpoint.base_url().url())?,
             deployment,
         })
     }

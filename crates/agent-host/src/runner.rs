@@ -570,7 +570,7 @@ pub async fn execute(request: RunRequest) -> Result<RunOutcome, HostFailure> {
 }
 
 /// Executes, checks, or replays a Runvil prompt using a process-wide
-/// [`SharedRuntime`] (sharing rate-limit pacers, optional loopback web-search
+/// [`SharedRuntime`] (sharing the direct broker, optional loopback web-search
 /// proxy, and in-process journal path locking), external [`RunCancel`], and
 /// optional live [`RunProgress`] observer.
 ///
@@ -1156,13 +1156,17 @@ async fn build_run_setup(
         };
         RunSetup::new(recorder, broker_res.broker, Arc::new(TokioTimer)).args(args_json)
     };
-    let mut setup = setup
-        .vfs(vfs)
-        .resources(resources)
-        .role_models(broker_res.role_models);
-    // Launch.model is a display slug. Only a fresh resolution or Session's
-    // restored role map can supply the typed server and model identity.
-    setup.selected_model = broker_res.selected_model;
+    let mut setup = setup.vfs(vfs).resources(resources);
+    if routing.services.is_none() && matches!(broker_res.routes, metadata::Routes::Direct { .. }) {
+        // The archive keeps the original display slug in Launch.model.
+        // Session interprets it as a Gateway name, so restore the exact ID.
+        if env.jstate.session.is_some() {
+            setup.selected_model = setup.broker.model_selection().selected_model;
+        }
+    } else {
+        setup.selected_model = broker_res.selected_model;
+        setup.role_models = broker_res.role_models;
+    }
     if let Some(services) = routing.services {
         setup = setup.live_services(services);
     }
@@ -2000,17 +2004,17 @@ mod tests {
         };
         let route = |slug| broker::resolve_endpoint(&options, slug).unwrap();
         let (local, model) = route("unsloth-desktop/qwen3");
-        assert_eq!((local.id(), model), ("unsloth", "qwen3"));
+        assert_eq!((local.id(), model.name()), ("unsloth", "qwen3"));
         assert_eq!(local.base_url().url(), "http://localhost:9999/v1");
         assert!(local.key().is_none());
         assert_eq!(route("google/model").0.id(), "gemini");
-        assert_eq!(route("openrouter/google/model").1, "google/model");
+        assert_eq!(route("openrouter/google/model").1.name(), "google/model");
         let (pod, model) = route("runpod/lab/team/model");
         assert_eq!(
             pod.base_url().url(),
             "https://api.runpod.ai/v2/lab/openai/v1"
         );
-        assert_eq!(model, "team/model");
+        assert_eq!(model.name(), "team/model");
         assert!(broker::resolve_endpoint(&options, "runpod/model").is_err());
         assert!(!format!("{options:?}").contains("test-only"));
     }
@@ -2217,6 +2221,7 @@ mod tests {
                 None,
                 &mut Redactor::default(),
                 &SharedRuntime::new(),
+                None,
             )
             .await
             .is_err()
@@ -2237,9 +2242,8 @@ mod tests {
             ..Default::default()
         };
         let original = options("https://test.invalid/private-marker", "old-key");
-        let (endpoint, model) = broker::resolve_endpoint(&original, "google/model").unwrap();
-        let client = harness_client::DirectClient::from_endpoint(endpoint, model).unwrap();
-        let target = metadata::Target::new(&client, "google/model").unwrap();
+        let (endpoint, id) = broker::resolve_endpoint(&original, "google/model").unwrap();
+        let target = metadata::Target::new("google/model", &id, &endpoint).unwrap();
         let text = serde_json::to_string(&target).unwrap();
         assert!(!text.contains("old-key") && !text.contains("private-marker"));
         let runtime = SharedRuntime::new();
@@ -2247,7 +2251,7 @@ mod tests {
         let observer = redactor.clone();
         let changed = options("https://test.invalid/different", "changed-key");
         assert!(broker::pinned_direct(&target, &changed, &mut redactor, &runtime).is_err());
-        assert_eq!(runtime.pacer_leader_count(), 0);
+        assert!(runtime.default_broker.try_lock().unwrap().is_none());
         let rotated = options("https://test.invalid/private-marker", "rotated-key");
         assert!(broker::pinned_direct(&target, &rotated, &mut redactor, &runtime).is_ok());
         assert_eq!(observer.redact_str("rotated-key"), "[REDACTED]");
@@ -2439,23 +2443,6 @@ mod tests {
             .await
             .expect("events");
         assert_eq!(events["events"]["returned"], 2);
-    }
-
-    #[test]
-    fn shared_runtime_bounds_pacer_leaders_at_64() {
-        let runtime = SharedRuntime::new();
-        for idx in 0_u8..70 {
-            let client = harness_client::DirectClient::with_endpoint(
-                "openai",
-                harness_client::Dialect::OpenAi,
-                "http://127.0.0.1:9999/v1",
-                "gpt-test",
-                runvil_client::SecretString::new(format!("sk-test-{idx}")).unwrap(),
-            )
-            .unwrap();
-            let _ = runtime.attach_pacer((String::from("openai"), [idx; 32]), client);
-        }
-        assert_eq!(runtime.pacer_leader_count(), 64);
     }
 
     fn test_request(prompt: PathBuf) -> RunRequest {

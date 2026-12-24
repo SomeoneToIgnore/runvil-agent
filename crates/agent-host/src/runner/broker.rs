@@ -1,7 +1,6 @@
-//! Model, Gateway, multi-provider direct broker, key-scoped rate-pacer
-//! sharing, and Brave Search broker resolution.
+//! Agent model selection, direct broker snapshots, Gateway and Brave Search.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fmt;
 use std::num::NonZeroU64;
@@ -9,33 +8,26 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use harness_client::{DEFAULT_BRAVE_BASE_URL, DirectClient, RateLimit, WebSearchResource};
-use runvil::effect::Round;
-use runvil::harness::{InferenceBroker, OfflineBroker, PieceSink};
-use runvil::model::{
-    Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ModelId, ModelInfo,
-    ModelRole,
+use harness_client::{DEFAULT_BRAVE_BASE_URL, RateLimit, WebSearchResource};
+use runvil::harness::{InferenceBroker, OfflineBroker};
+use runvil::model::{ModelId, ModelRole};
+use runvil::{Error, ErrorCode, ErrorFact};
+use runvil_client::{
+    Broker, BrokerConfig, BrokerPool, Endpoint, Gateway, GatewayEndpoint, SecretString, with_fact,
 };
-use runvil::{BoxFuture, Error, ErrorCode, ErrorFact, ToolInfo};
-use runvil_client::{BaseUrl, Endpoint, Gateway, GatewayEndpoint, SecretString, with_fact};
 use runvil_journal::JournalError;
-use sha2::{Digest as _, Sha256};
-use url::Url;
 
 use super::live::CredentialPolicy;
 use super::metadata::{EndpointId, Routes, Target, conflict};
 use super::plugin_sets::{HostScopeId, PluginSets};
 use crate::redact::Redactor;
 
-const MAX_PACER_LEADERS: usize = 64;
-
 /// Process-wide shared runtime state hoisted across concurrent
 /// [`crate::execute_shared`] prompt runs:
 /// - Loaded Plugins and approved selections. Hosts are private unless the
 ///   application explicitly opens a scope with [`Self::open_host_scope`].
-/// - Key-scoped `DirectClient` pacer leaders (`(host_scope, sha256(api_key))`,
-///   bounded to 64 LRU entries) so concurrent runs multiplex onto one
-///   `TokenRatePacer` and `reqwest::Client` pool per key.
+/// - One direct broker for the current defaults. Overrides and replay share
+///   its HTTP connections and credential-scoped pacing through [`BrokerPool`].
 /// - Optional loopback direct Brave Search proxy (`POST /internal/web_search`),
 ///   activated only for direct runs that actually have a Brave key configured.
 /// - In-process active SQLite journal path guard preventing intra-process
@@ -45,43 +37,10 @@ pub struct SharedRuntime {
     pub(super) plugins: Arc<PluginSets>,
     pub(super) scope: Option<Arc<HostScopeId>>,
     pub(super) credentials: Option<CredentialPolicy>,
-    pacer_leaders: Arc<Mutex<LruPacerPool>>,
+    pub(super) pool: BrokerPool,
+    pub(super) default_broker: Arc<tokio::sync::Mutex<Option<Arc<Broker>>>>,
     direct_web_search_proxy: Option<(String, SecretString)>,
     active_journals: Arc<Mutex<HashSet<PathBuf>>>,
-}
-
-#[derive(Default)]
-struct LruPacerPool {
-    entries: BTreeMap<(String, [u8; 32]), DirectClient>,
-    order: VecDeque<(String, [u8; 32])>,
-}
-
-impl LruPacerPool {
-    fn attach(&mut self, key: (String, [u8; 32]), client: DirectClient) -> DirectClient {
-        if let Some(shared) = self
-            .entries
-            .get(&key)
-            .map(|leader| client.clone().share_pacer_from(leader))
-        {
-            self.touch(&key);
-            return shared;
-        }
-        if self.entries.len() >= MAX_PACER_LEADERS
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.entries.remove(&oldest);
-        }
-        self.order.push_back(key.clone());
-        self.entries.insert(key, client.clone());
-        client
-    }
-
-    fn touch(&mut self, key: &(String, [u8; 32])) {
-        if let Some(pos) = self.order.iter().position(|existing| existing == key) {
-            self.order.remove(pos);
-            self.order.push_back(key.clone());
-        }
-    }
 }
 
 impl fmt::Debug for SharedRuntime {
@@ -92,7 +51,7 @@ impl fmt::Debug for SharedRuntime {
             .unwrap_or_else(PoisonError::into_inner)
             .len();
         f.debug_struct("SharedRuntime")
-            .field("pacer_leaders", &self.pacer_leader_count())
+            .field("pool", &self.pool)
             .field("active_journals", &active_journals)
             .field("scoped", &self.scope.is_some())
             .field(
@@ -116,27 +75,6 @@ impl SharedRuntime {
     pub fn with_direct_web_search_proxy(mut self, url: String, token: SecretString) -> Self {
         self.direct_web_search_proxy = Some((url, token));
         self
-    }
-
-    /// Number of distinct `(host, key_hash)` pacer leaders currently cached.
-    #[must_use]
-    pub fn pacer_leader_count(&self) -> usize {
-        self.pacer_leaders
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entries
-            .len()
-    }
-
-    pub(super) fn attach_pacer(
-        &self,
-        key: (String, [u8; 32]),
-        client: DirectClient,
-    ) -> DirectClient {
-        self.pacer_leaders
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .attach(key, client)
     }
 
     pub(super) fn direct_web_search_proxy(&self) -> Option<(&str, &SecretString)> {
@@ -261,90 +199,6 @@ impl ModelOptions {
     }
 }
 
-#[derive(Debug)]
-struct DirectEntry {
-    client: DirectClient,
-    key_env: String,
-    slug: String,
-    target: Target,
-}
-
-/// Multi-provider direct broker routing each `Chat` round to its bound
-/// `<provider>/<model>` client while sharing `TokenRatePacer` across identical
-/// `(service_host, sha256(api_key))` credentials and isolating distinct keys.
-#[derive(Debug)]
-struct CompositeDirectBroker {
-    by_model: BTreeMap<ModelId, DirectEntry>,
-}
-
-impl CompositeDirectBroker {
-    fn tag_error(error: Error, key_env: &str, slug: &str) -> Error {
-        if error.code == ErrorCode::Unavailable
-            && error.message.contains("did not accept the credentials")
-        {
-            let tagged = with_fact(error, ErrorFact::Reason, "provider_rejected_key");
-            let tagged = with_fact(tagged, ErrorFact::Name, key_env);
-            return with_fact(tagged, ErrorFact::Path, slug);
-        }
-        error
-    }
-}
-
-impl InferenceBroker for CompositeDirectBroker {
-    fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
-        let futs: Vec<_> = self
-            .by_model
-            .values()
-            .map(|entry| entry.client.models())
-            .collect();
-        Box::pin(async move {
-            let mut infos: Vec<ModelInfo> = Vec::with_capacity(futs.len());
-            for fut in futs {
-                let sub = fut.await?;
-                for info in sub.models() {
-                    if !infos.iter().any(|existing| existing.id() == info.id()) {
-                        infos.push(info.clone());
-                    }
-                }
-            }
-            ModelCatalog::new(infos)
-        })
-    }
-
-    fn supports_streaming(&self) -> bool {
-        true
-    }
-
-    fn chat(
-        &self,
-        binding: ModelBinding,
-        messages: Vec<Message>,
-        tools: Vec<Arc<ToolInfo>>,
-        options: CompletionOptions,
-        round: Round,
-        on_piece: Option<PieceSink>,
-    ) -> BoxFuture<'static, Result<Box<Completion>, Error>> {
-        let Some(entry) = self.by_model.get(binding.id()) else {
-            let label = format!("{}/{}", binding.id().server(), binding.id().name());
-            return Box::pin(async move {
-                Err(Error::specific(
-                    ErrorCode::Unavailable,
-                    format!("no direct provider client configured for `{label}`"),
-                ))
-            });
-        };
-        let fut = entry
-            .client
-            .chat(binding, messages, tools, options, round, on_piece);
-        let key_env = entry.key_env.clone();
-        let slug = entry.slug.clone();
-        Box::pin(async move {
-            fut.await
-                .map_err(|err| Self::tag_error(err, &key_env, &slug))
-        })
-    }
-}
-
 pub(super) struct BrokerResolution {
     pub(super) broker: Arc<dyn InferenceBroker>,
     pub(super) routes: Routes,
@@ -359,6 +213,7 @@ pub(super) async fn resolve_broker(
     search_rps: Option<f64>,
     redactor: &mut Redactor,
     runtime: &SharedRuntime,
+    mut default: Option<tokio::sync::MutexGuard<'_, Option<Arc<Broker>>>>,
 ) -> Result<BrokerResolution, Error> {
     let explicit_gateway_url = options
         .gateway_url
@@ -402,18 +257,37 @@ pub(super) async fn resolve_broker(
     }
 
     if !force_gateway
-        && let Some(direct_res) = resolve_direct_composite(
-            raw_model.as_deref(),
-            &cli_roles,
-            &stored_roles,
-            options,
-            search_rps,
-            redactor,
-            runtime,
-        )?
+        && let Some(config) =
+            direct_config(options, raw_model.as_deref(), &cli_roles, &stored_roles)?
     {
-        return Ok(direct_res);
+        let current = default.as_deref().and_then(Option::as_ref);
+        let broker = runtime.pool.prepare(config, current)?;
+        let mut targets = Vec::new();
+        for (slug, id, endpoint) in broker.routes() {
+            if let Some(key) = endpoint.key() {
+                redactor.add_secret(key.expose_secret());
+            }
+            targets.push(Target::new(slug, id, endpoint)?);
+        }
+        let web_search = direct_search(options, search_rps, redactor, runtime)?;
+        let brave = web_search
+            .as_ref()
+            .map(|_| EndpointId::brave(options))
+            .transpose()?;
+        // The caller locked before reading credentials. Publish only after
+        // every part of this run's direct configuration has succeeded.
+        if let Some(slot) = default.as_deref_mut() {
+            *slot = Some(Arc::clone(&broker));
+        }
+        return Ok(BrokerResolution {
+            broker,
+            routes: Routes::Direct { targets, brave },
+            web_search,
+            selected_model: None,
+            role_models: BTreeMap::new(),
+        });
     }
+    drop(default);
 
     let selected_model = raw_model.map(ModelId::gateway).transpose()?;
     let mut gw_roles = BTreeMap::new();
@@ -498,15 +372,12 @@ pub(super) fn parse_role_entries(
     Ok(out)
 }
 
-fn resolve_direct_composite(
+fn direct_config(
+    options: &ModelOptions,
     raw_model: Option<&str>,
     cli_roles: &[(ModelRole, String)],
     stored_roles: &[(ModelRole, String)],
-    options: &ModelOptions,
-    search_rps: Option<f64>,
-    redactor: &mut Redactor,
-    runtime: &SharedRuntime,
-) -> Result<Option<BrokerResolution>, Error> {
+) -> Result<Option<BrokerConfig>, Error> {
     let primary_is_direct = raw_model.is_some_and(|s| is_direct_slug(s, options));
     let cli_role_is_direct = cli_roles.iter().any(|(_, s)| is_direct_slug(s, options));
     let stored_role_is_direct = stored_roles.iter().any(|(_, s)| is_direct_slug(s, options));
@@ -514,83 +385,48 @@ fn resolve_direct_composite(
         return Ok(None);
     }
 
-    let mut by_model: BTreeMap<ModelId, DirectEntry> = BTreeMap::new();
-    let mut register_slug = |slug: &str| -> Result<ModelId, Error> {
-        let built = build_single_direct_client(slug, options, redactor)?;
-        let id = built.client.model_id().clone();
-        let target = Target::new(&built.client, slug)?;
-        if let Some(prior) = by_model.get(&id) {
-            if prior.target != target {
-                return Err(conflict(
-                    "multiple deployments share the same model identity",
-                ));
+    let stored = stored_roles.iter().filter(|(role, slug)| {
+        !cli_roles.iter().any(|(r, _)| r == role) && is_direct_slug(slug, options)
+    });
+    let selectors = raw_model.into_iter().chain(
+        cli_roles
+            .iter()
+            .chain(stored.clone())
+            .map(|(_, slug)| slug.as_str()),
+    );
+    let mut config = fresh_config(options, selectors)?;
+    if let Some(slug) = raw_model {
+        check_endpoint_url(options, slug)?;
+        config = config.with_model(slug);
+    }
+    let mut has_selection = raw_model.is_some() || !cli_roles.is_empty();
+    let mut fallback = None;
+    for (role, slug) in stored {
+        // Skip an unavailable optional role only if another route works.
+        // A conflicting endpoint or deployment must always fail the run.
+        if let Err(err) = inspect_route(options, &config, slug) {
+            if *role == ModelRole::Default
+                || err
+                    .facts
+                    .get(&ErrorFact::Reason)
+                    .is_some_and(|r| r == "replay_route")
+            {
+                return Err(err);
             }
-        } else {
-            by_model.insert(id.clone(), built.into_entry(slug, target, runtime));
-        }
-        Ok(id)
-    };
-
-    let selected_model = match raw_model {
-        Some(slug) => Some(register_slug(slug)?),
-        None => None,
-    };
-
-    let mut role_models = BTreeMap::new();
-    let mut stored_fallback_err: Option<Error> = None;
-    for (role, slug) in stored_roles {
-        if cli_roles.iter().any(|(r, _)| r == role) || !is_direct_slug(slug, options) {
+            fallback.get_or_insert(err);
             continue;
         }
-        match register_slug(slug) {
-            Ok(id) => {
-                role_models.insert(*role, id);
-            }
-            Err(err) => {
-                // An unavailable optional role may be unused. The default
-                // and ambiguous routes must not fall through to another ID.
-                if *role == ModelRole::Default
-                    || err
-                        .facts
-                        .get(&ErrorFact::Reason)
-                        .is_some_and(|r| r == "replay_route")
-                {
-                    return Err(err);
-                }
-                stored_fallback_err.get_or_insert(err);
-            }
-        }
+        config = config.with_role(*role, slug);
+        has_selection = true;
     }
     for (role, slug) in cli_roles {
-        let id = register_slug(slug)?;
-        role_models.insert(*role, id);
+        check_endpoint_url(options, slug)?;
+        config = config.with_role(*role, slug);
     }
-
-    if selected_model.is_none() && role_models.is_empty() {
-        if let Some(err) = stored_fallback_err {
-            return Err(err);
-        }
-        return Ok(None);
+    if !has_selection && let Some(err) = fallback {
+        return Err(err);
     }
-
-    let web_search = direct_search(options, search_rps, redactor, runtime)?;
-    let brave = web_search
-        .as_ref()
-        .map(|_| EndpointId::brave(options))
-        .transpose()?;
-    Ok(Some(BrokerResolution {
-        web_search,
-        routes: Routes::Direct {
-            targets: by_model
-                .values()
-                .map(|entry| entry.target.clone())
-                .collect(),
-            brave,
-        },
-        broker: Arc::new(CompositeDirectBroker { by_model }),
-        selected_model,
-        role_models,
-    }))
+    Ok(has_selection.then_some(config))
 }
 
 pub(super) fn direct_search(
@@ -622,9 +458,7 @@ pub(super) fn direct_search(
 }
 
 pub(super) fn direct_parts(slug: &str) -> Option<(&str, &str)> {
-    let (id, model) = slug.trim().split_once('/')?;
-    let model = model.trim();
-    (!model.is_empty()).then_some((canonical_server(id.trim()), model))
+    BrokerConfig::selector_parts(slug)
 }
 
 fn canonical_server(id: &str) -> &str {
@@ -645,29 +479,47 @@ fn is_direct_slug(slug: &str, options: &ModelOptions) -> bool {
             .endpoints
             .iter()
             .any(|ep| canonical_server(ep.id()).eq_ignore_ascii_case(id))
-            || options
-                .invalid_endpoint_urls
-                .iter()
-                .any(|bad| canonical_server(bad).eq_ignore_ascii_case(id))
+            || invalid_url(options, id)
             || harness_client::provider_by_name(id).is_some()
     })
 }
 
-struct BuiltDirectClient {
-    client: DirectClient,
-    key_env: String,
-    pacer_key: (String, [u8; 32]),
+fn limited_config(endpoints: Vec<Endpoint>) -> BrokerConfig {
+    BrokerConfig::new(endpoints)
+        .with_request_limits(MODEL_RECEIVE_TIMEOUT, MODEL_MAX_RESPONSE_BYTES)
 }
 
-impl BuiltDirectClient {
-    fn into_entry(self, slug: &str, target: Target, runtime: &SharedRuntime) -> DirectEntry {
-        DirectEntry {
-            client: runtime.attach_pacer(self.pacer_key, self.client),
-            key_env: self.key_env,
-            slug: slug.to_owned(),
-            target,
+fn fresh_config<'a>(
+    options: &ModelOptions,
+    selectors: impl IntoIterator<Item = &'a str>,
+) -> Result<BrokerConfig, Error> {
+    let servers = selectors
+        .into_iter()
+        .filter_map(|slug| direct_parts(slug).map(|(id, _)| id));
+    Ok(limited_config(snapshot_endpoints(options, servers)?))
+}
+
+pub(super) fn snapshot_endpoints<'a>(
+    options: &ModelOptions,
+    servers: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<Endpoint>, Error> {
+    let mut endpoints = options.endpoints.clone();
+    // Standalone callers may supply just a built-in slug and an environment
+    // key. A resolved endpoint, even one missing a key, takes precedence.
+    for id in servers {
+        if !endpoints
+            .iter()
+            .any(|ep| canonical_server(ep.id()).eq_ignore_ascii_case(id))
+            && !invalid_url(options, id)
+            && let Some(spec) = harness_client::provider_by_name(id)
+        {
+            let key = non_empty_env(&spec.key_env)
+                .map(SecretString::new)
+                .transpose()?;
+            endpoints.push(Endpoint::from_provider(spec, key)?);
         }
     }
+    Ok(endpoints)
 }
 
 pub(super) fn pinned_direct(
@@ -677,145 +529,55 @@ pub(super) fn pinned_direct(
     runtime: &SharedRuntime,
 ) -> Result<Arc<dyn InferenceBroker>, Error> {
     let slug = target.slug()?;
-    let built = build_single_direct_client(&slug, options, redactor)?;
-    if Target::new(&built.client, &slug)? != *target {
+    // The first authorized live operation froze all endpoints, including
+    // missing credentials. Never consult the environment again for a role.
+    let config = limited_config(options.endpoints.clone());
+    let (endpoint, id) = inspect_route(options, &config, &slug)?;
+    if let Some(key) = endpoint.key() {
+        redactor.add_secret(key.expose_secret());
+    }
+    if Target::new(&slug, &id, &endpoint)? != *target {
         return Err(conflict(
             "direct endpoint, provider, dialect or deployment changed",
         ));
     }
-    let id = built.client.model_id().clone();
-    let entry = built.into_entry(&slug, target.clone(), runtime);
-    Ok(Arc::new(CompositeDirectBroker {
-        by_model: BTreeMap::from([(id, entry)]),
-    }))
+    Ok(runtime.pool.prepare(config.with_model(slug), None)?)
 }
 
-fn build_single_direct_client(
+fn inspect_route(
+    options: &ModelOptions,
+    config: &BrokerConfig,
     slug: &str,
-    options: &ModelOptions,
-    redactor: &mut Redactor,
-) -> Result<BuiltDirectClient, Error> {
-    let (endpoint, upstream) = resolve_endpoint(options, slug)?;
-    let key_env = endpoint.provider().key_env.clone();
-    let url = endpoint.base_url().url().to_owned();
-    let scope = pacer_host_scope(&url, endpoint.id());
-    let key_hash = endpoint.key().map_or([0; 32], |key| {
-        redactor.add_secret(key.expose_secret());
-        Sha256::digest(key.expose_secret().as_bytes()).into()
-    });
-    let client = DirectClient::from_endpoint(endpoint, upstream)
-        .map(|c| c.with_request_limits(MODEL_RECEIVE_TIMEOUT, MODEL_MAX_RESPONSE_BYTES))
-        .map_err(|err| with_fact(err, ErrorFact::Reason, "provider_config"))?;
-    Ok(BuiltDirectClient {
-        client,
-        key_env,
-        pacer_key: (scope, key_hash),
-    })
+) -> Result<(Endpoint, ModelId), Error> {
+    check_endpoint_url(options, slug)?;
+    config.resolve_model(slug)
 }
 
-fn pacer_host_scope(base_url: &str, fallback_provider: &str) -> String {
-    let Ok(parsed) = Url::parse(base_url) else {
-        return fallback_provider.to_owned();
-    };
-    let Some(host) = parsed.host_str() else {
-        return fallback_provider.to_owned();
-    };
-    let lower = host.to_ascii_lowercase();
-    if lower.ends_with(".api.runpod.ai") {
-        return String::from("api.runpod.ai");
-    }
-    match parsed.port() {
-        Some(port) => format!("{lower}:{port}"),
-        None => lower,
-    }
-}
-
-pub(super) fn resolve_endpoint<'a>(
-    options: &ModelOptions,
-    slug: &'a str,
-) -> Result<(Endpoint, &'a str), Error> {
-    let (id, upstream_raw) = direct_parts(slug)
-        .ok_or_else(|| Error::setup("provider_config", "expected an endpoint/model slug"))?;
-    if options
+fn invalid_url(options: &ModelOptions, id: &str) -> bool {
+    options
         .invalid_endpoint_urls
         .iter()
         .any(|bad| canonical_server(bad).eq_ignore_ascii_case(id))
+}
+
+fn check_endpoint_url(options: &ModelOptions, slug: &str) -> Result<(), Error> {
+    if let Some((id, _)) = direct_parts(slug)
+        && invalid_url(options, id)
     {
         return Err(Error::setup(
             "provider_config",
             format!("invalid base URL for endpoint `{id}`"),
         ));
     }
-    let mut matches = options
-        .endpoints
-        .iter()
-        .filter(|ep| canonical_server(ep.id()).eq_ignore_ascii_case(id));
-    let endpoint = if let Some(ep) = matches.next() {
-        if matches.next().is_some() {
-            return Err(conflict(
-                "multiple endpoints share a provider name or alias",
-            ));
-        }
-        ep.clone()
-    } else if let Some(spec) = harness_client::provider_by_name(id) {
-        // Standalone callers can supply just a built-in slug and an environment key.
-        let key = non_empty_env(&spec.key_env)
-            .map(SecretString::new)
-            .transpose()?;
-        Endpoint::from_provider(spec, key)?
-    } else {
-        return Err(Error::setup(
-            "provider_config",
-            format!("unknown direct model `{slug}`"),
-        ));
-    };
-    if endpoint.key().is_none() && !endpoint.base_url().is_loopback() {
-        let key_env = &endpoint.provider().key_env;
-        let err = Error::setup(
-            "provider_auth",
-            format!(
-                "direct model `{slug}` requires `{key_env}` in the environment or credential store"
-            ),
-        )
-        .with_prose("The model backend credentials are not configured.");
-        let err = with_fact(err, ErrorFact::Name, key_env.as_str());
-        return Err(with_fact(err, ErrorFact::Path, slug));
-    }
-    if endpoint.provider().name == "runpod"
-        && endpoint.base_url().url() == "https://api.runpod.ai/v2"
-    {
-        let Some((endpoint_id, model_name)) = upstream_raw.split_once('/') else {
-            let err = Error::setup(
-                "provider_config",
-                format!(
-                    "`{slug}` requires either a configured RunPod Base URL (in `runvil login` or `RUNPOD_BASE_URL`) or `runpod/<ENDPOINT_ID>/<MODEL>`"
-                ),
-            )
-            .with_prose("The model backend endpoint URL is incomplete.");
-            return Err(with_fact(err, ErrorFact::Reason, "provider_config"));
-        };
-        let ep = endpoint_id.trim();
-        let mdl = model_name.trim();
-        if ep.is_empty() || mdl.is_empty() {
-            let err = Error::setup(
-                "provider_config",
-                format!(
-                    "invalid RunPod model slug `{slug}` (expected `runpod/<ENDPOINT_ID>/<MODEL>`)"
-                ),
-            )
-            .with_prose("The model backend endpoint URL is incomplete.");
-            return Err(with_fact(err, ErrorFact::Reason, "provider_config"));
-        }
-        let url = BaseUrl::new(&format!("https://api.runpod.ai/v2/{ep}/openai/v1"))?;
-        let route = Endpoint::new(
-            endpoint.id(),
-            Arc::clone(endpoint.provider()),
-            url,
-            endpoint.key().cloned(),
-        )?;
-        return Ok((route, mdl));
-    }
-    Ok((endpoint, upstream_raw))
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn resolve_endpoint(
+    options: &ModelOptions,
+    slug: &str,
+) -> Result<(Endpoint, ModelId), Error> {
+    inspect_route(options, &fresh_config(options, [slug])?, slug)
 }
 
 pub(super) fn resolve_search_rps(cli_rps: Option<f64>) -> Result<Option<f64>, Error> {
@@ -955,4 +717,199 @@ async fn resolve_gateway(cli_url: Option<&str>, cli_key: Option<&str>) -> Result
 
 pub(super) fn non_empty_env(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use runvil_client::{Message, ModelBinding, ModelInvocation, ReplyOrigin, Round, RoundId};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    async fn request_error(
+        broker: &dyn InferenceBroker,
+        listener: &TcpListener,
+        delay: u64,
+        response: &[u8],
+    ) -> Error {
+        let binding = ModelBinding::new(
+            "default",
+            "",
+            broker.model_selection().selected_model.unwrap(),
+            ModelInvocation::new(),
+            None,
+        );
+        let options = binding.completion_options();
+        let mut reply = broker.chat(
+            binding,
+            vec![Message::user("hi")],
+            vec![],
+            options,
+            Round::new(RoundId::new(0), ReplyOrigin::Chat),
+            None,
+        );
+        let serve = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("POST /v1/chat/completions "));
+            let mut length = None;
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            stream
+                .read_exact(&mut vec![0; length.unwrap()])
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            stream.write_all(response).await.unwrap();
+            stream
+        };
+        tokio::select! {
+            result = &mut reply => result.unwrap_err(),
+            _stream = serve => reply.await.unwrap_err(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fresh_and_pinned_keep_agent_limits_and_recovery_facts() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let resolved = runvil_keys::KeyStore::in_memory()
+            .resolve_for_run_with_env(false, |key| match key {
+                "OPENAI_BASE_URL" => Some(format!("http://{}/v1", listener.local_addr().unwrap())),
+                "OPENAI_API_KEY" => Some("secret-echo".into()),
+                _ => None,
+            })
+            .unwrap();
+        let options = ModelOptions {
+            endpoints: resolved.endpoints,
+            role_models: BTreeMap::from([("fast".into(), "openai/fast".into())]),
+            ..Default::default()
+        };
+        let runtime = SharedRuntime::new();
+        let mut redactor = Redactor::default();
+        let fresh = resolve_broker(
+            &options,
+            Some("OPENAI/team/model".into()),
+            None,
+            &mut redactor,
+            &runtime,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(redactor.redact_str("secret-echo"), "[REDACTED]");
+        let Routes::Direct { targets, .. } = &fresh.routes else {
+            panic!("expected direct routing");
+        };
+        let selected = fresh.broker.model_selection().selected_model.unwrap();
+        let target = targets.iter().find(|t| t.matches(&selected)).unwrap();
+        let pinned = pinned_direct(target, &options, &mut redactor, &runtime).unwrap();
+        assert_eq!(pinned.models().await.unwrap().models().len(), 1);
+        for (broker, slug) in [
+            (fresh.broker, "OPENAI/team/model"),
+            (pinned, "openai/team/model"),
+        ] {
+            let rejected = b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 11\r\n\r\nsecret-echo";
+            let error = request_error(&*broker, &listener, 150, rejected).await;
+            assert_eq!(error.facts[&ErrorFact::Reason], "provider_rejected_key");
+            assert_eq!(error.facts[&ErrorFact::Name], "OPENAI_API_KEY");
+            assert_eq!(error.facts[&ErrorFact::Path], slug);
+            assert!(!format!("{error:?}").contains("secret-echo"));
+
+            let oversized = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 16777217\r\n\r\n";
+            let error = request_error(&*broker, &listener, 0, oversized).await;
+            assert_eq!(error.code, ErrorCode::MalformedResponse, "{error:?}");
+            assert!(error.message.contains("16777216-byte limit"));
+
+            let error = request_error(&*broker, &listener, 301, rejected).await;
+            assert_eq!(error.code, ErrorCode::Timeout);
+        }
+    }
+
+    #[tokio::test]
+    async fn optional_routes_can_fail_but_search_must_succeed_before_publication() {
+        let runtime = SharedRuntime::new();
+        let mut options = ModelOptions {
+            endpoints: runvil_keys::KeyStore::in_memory()
+                .resolve_for_run_with_env(false, |_| None)
+                .unwrap()
+                .endpoints,
+            invalid_endpoint_urls: vec!["gemini".into()],
+            stored_role_models: BTreeMap::from([
+                ("default".into(), "unsloth/model".into()),
+                ("strong".into(), "openai/needs-key".into()),
+                ("fast".into(), "google/bad-url".into()),
+            ]),
+            brave_key: Some(String::new()),
+            ..Default::default()
+        };
+        let mut redactor = Redactor::default();
+        let error = resolve_broker(
+            &options,
+            None,
+            None,
+            &mut redactor,
+            &runtime,
+            Some(runtime.default_broker.lock().await),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.facts[&ErrorFact::Reason], "brave_auth");
+        assert!(runtime.default_broker.try_lock().unwrap().is_none());
+        options.brave_key = None;
+        let resolved = resolve_broker(
+            &options,
+            None,
+            None,
+            &mut redactor,
+            &runtime,
+            Some(runtime.default_broker.lock().await),
+        )
+        .await
+        .unwrap();
+        let roles = resolved.broker.model_selection().role_models;
+        assert_eq!(roles.len(), 1);
+        assert_eq!(roles[&ModelRole::Default].server(), "unsloth");
+        assert!(runtime.default_broker.try_lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn pinned_runpod_rejects_malformed_and_changed_archived_deployments() {
+        let options = ModelOptions {
+            endpoints: runvil_keys::KeyStore::in_memory()
+                .resolve_for_run_with_env(false, |name| {
+                    (name == "RUNPOD_API_KEY").then(|| "key".to_owned())
+                })
+                .unwrap()
+                .endpoints,
+            ..Default::default()
+        };
+        let slug = "runpod/a/team/model";
+        let config = limited_config(options.endpoints.clone());
+        let (endpoint, id) = inspect_route(&options, &config, slug).unwrap();
+        let target = Target::new(slug, &id, &endpoint).unwrap();
+        let mut saved = serde_json::to_value(target).unwrap();
+        assert_eq!(saved["deployment"], "a");
+        assert_eq!(saved["model"], "team/model");
+        let runtime = SharedRuntime::new();
+        for deployment in ["", "../a", "a/b", "b"] {
+            saved["deployment"] = deployment.into();
+            let changed = serde_json::from_value(saved.clone()).unwrap();
+            let error = pinned_direct(&changed, &options, &mut Redactor::default(), &runtime)
+                .err()
+                .unwrap();
+            assert_eq!(error.facts[&ErrorFact::Reason], "replay_route");
+        }
+    }
 }

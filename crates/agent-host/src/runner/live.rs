@@ -47,6 +47,33 @@ impl SharedRuntime {
         }
     }
 
+    async fn fresh(
+        &self,
+        options: &mut ModelOptions,
+        raw_model: Option<String>,
+        search_rps: Option<f64>,
+        redactor: &mut Redactor,
+        read: impl AsyncFnOnce(ModelOptions, Redactor) -> Result<ModelOptions, Error>,
+    ) -> Result<BrokerResolution, Error> {
+        // The read belongs inside the publication gate. Otherwise a slow
+        // read can overwrite a newer key even if the swap itself is atomic.
+        let shared = !options.offline
+            && options.model.is_none()
+            && options.role_models.is_empty()
+            && options.gateway_url.is_none()
+            && !self
+                .credentials
+                .as_ref()
+                .is_some_and(|policy| policy.no_keyring);
+        let default = if shared {
+            Some(self.default_broker.lock().await)
+        } else {
+            None
+        };
+        *options = read(std::mem::take(options), redactor.clone()).await?;
+        broker::resolve_broker(options, raw_model, search_rps, redactor, self, default).await
+    }
+
     async fn resolve_options(
         &self,
         mut options: ModelOptions,
@@ -112,17 +139,15 @@ impl Routing {
             });
         }
         let search_rps = broker::resolve_search_rps(env.request.model.search_rps)?;
-        env.request.model = runtime
-            .resolve_options(std::mem::take(&mut env.request.model), env.redactor.clone())
+        let resolved = runtime
+            .fresh(
+                &mut env.request.model,
+                env.assets.raw_model.take(),
+                search_rps,
+                &mut env.redactor,
+                async |options, redactor| runtime.resolve_options(options, redactor).await,
+            )
             .await?;
-        let resolved = broker::resolve_broker(
-            &env.request.model,
-            env.assets.raw_model.take(),
-            search_rps,
-            &mut env.redactor,
-            runtime,
-        )
-        .await?;
         Ok(Self {
             resolved,
             services: None,
@@ -192,9 +217,24 @@ impl Services {
 
     async fn credentials(&self) -> Result<&ModelOptions, Error> {
         self.credentials
-            .get_or_init(|| {
-                self.runtime
+            .get_or_init(|| async {
+                let mut options = self
+                    .runtime
                     .resolve_options(self.options.clone(), self.redactor.clone())
+                    .await?;
+                // A caller that supplied its own options can still use a
+                // built-in provider's environment key. Freeze those keys at
+                // the same boundary as store-backed keys, before role use.
+                if self.runtime.credentials.is_none()
+                    && matches!(self.routes, Routes::Direct { .. })
+                {
+                    options.endpoints = broker::snapshot_endpoints(
+                        &options,
+                        self.models.keys().map(ModelId::server),
+                    )?;
+                    options.add_secrets(&mut self.redactor.clone());
+                }
+                Ok(options)
             })
             .await
             .as_ref()
@@ -384,6 +424,236 @@ mod tests {
 
     use super::*;
     use crate::trace::{TraceRecorder, TraceRunHeader, TraceTarget};
+
+    fn defaults(key: Option<&str>) -> ModelOptions {
+        let resolved = KeyStore::in_memory()
+            .resolve_for_run_with_env(false, |name| {
+                (name == "GEMINI_API_KEY")
+                    .then_some(key)
+                    .flatten()
+                    .map(str::to_owned)
+            })
+            .unwrap();
+        ModelOptions {
+            endpoints: resolved.endpoints,
+            stored_role_models: BTreeMap::from([("default".into(), "gemini/pro".into())]),
+            ..Default::default()
+        }
+    }
+
+    async fn refresh(
+        runtime: &SharedRuntime,
+        options: ModelOptions,
+        read: impl Future<Output = Result<ModelOptions, Error>>,
+    ) -> Result<Arc<dyn InferenceBroker>, Error> {
+        let mut request = options;
+        let raw = request.model.clone();
+        Ok(runtime
+            .fresh(
+                &mut request,
+                raw,
+                None,
+                &mut Redactor::default(),
+                async |_, _| read.await,
+            )
+            .await?
+            .broker)
+    }
+
+    #[tokio::test]
+    async fn default_gate_covers_the_read_and_reuses_only_the_current_snapshot() {
+        let runtime = SharedRuntime::new();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let old = refresh(&runtime, ModelOptions::default(), async {
+            let old = defaults(Some("old"));
+            wait.await.unwrap();
+            Ok(old)
+        });
+        tokio::pin!(old);
+        tokio::select! {
+            biased;
+            _ = &mut old => panic!("read must still be waiting"),
+            () = std::future::ready(()) => {}
+        }
+        let started = std::sync::atomic::AtomicBool::new(false);
+        let newer = refresh(&runtime, ModelOptions::default(), async {
+            started.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(defaults(Some("new")))
+        });
+        tokio::pin!(newer);
+        tokio::select! {
+            biased;
+            _ = &mut newer => panic!("a second read overtook the first"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
+        release.send(()).unwrap();
+        let first = old.await.unwrap();
+        let second = newer.await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        let again = refresh(&runtime, ModelOptions::default(), async {
+            Ok(defaults(Some("new")))
+        })
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&second, &again));
+        let current = runtime.default_broker.try_lock().unwrap();
+        let endpoint = current.as_ref().unwrap().routes().next().unwrap().2;
+        assert_eq!(endpoint.key().unwrap().expose_secret(), "new");
+    }
+
+    #[tokio::test]
+    async fn failed_removed_and_cancelled_reads_never_serve_a_stale_default() {
+        let runtime = SharedRuntime::new();
+        let initial = refresh(&runtime, ModelOptions::default(), async {
+            Ok(defaults(Some("initial")))
+        })
+        .await
+        .unwrap();
+        {
+            let pending = refresh(&runtime, ModelOptions::default(), std::future::pending());
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("read must still be waiting"),
+                () = std::future::ready(()) => {}
+            }
+            assert!(runtime.default_broker.try_lock().is_err());
+        }
+        assert!(runtime.default_broker.try_lock().is_ok());
+        assert!(
+            refresh(&runtime, ModelOptions::default(), async {
+                Err(Error::unavailable())
+            })
+            .await
+            .is_err()
+        );
+        for _ in 0..2 {
+            let error = refresh(&runtime, ModelOptions::default(), async {
+                Ok(defaults(None))
+            })
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(error.facts[&ErrorFact::Reason], "provider_auth");
+        }
+        let next = refresh(&runtime, ModelOptions::default(), async {
+            Ok(defaults(Some("replacement")))
+        })
+        .await
+        .unwrap();
+        assert!(!Arc::ptr_eq(&initial, &next));
+    }
+
+    #[tokio::test]
+    async fn overrides_and_environment_only_jobs_leave_the_default_slot_alone() {
+        let runtime = SharedRuntime::new();
+        let model = ModelOptions {
+            model: Some("gemini/flash".into()),
+            ..Default::default()
+        };
+        let roles = ModelOptions {
+            role_models: BTreeMap::from([("fast".into(), "gemini/flash".into())]),
+            ..Default::default()
+        };
+        let env = runtime.clone().with_run_credentials(true, None);
+        for (source, options) in [
+            (&runtime, model),
+            (&runtime, roles),
+            (&env, ModelOptions::default()),
+        ] {
+            let mut resolved = defaults(Some("local"));
+            resolved.role_models.clone_from(&options.role_models);
+            refresh(source, options, async { Ok(resolved) })
+                .await
+                .unwrap();
+            assert!(runtime.default_broker.try_lock().unwrap().is_none());
+        }
+        let initial = refresh(&runtime, ModelOptions::default(), async {
+            Ok(defaults(Some("saved")))
+        })
+        .await
+        .unwrap();
+        assert!(
+            refresh(&env, ModelOptions::default(), async { Ok(defaults(None)) })
+                .await
+                .is_err()
+        );
+        let again = refresh(&runtime, ModelOptions::default(), async {
+            Ok(defaults(Some("saved")))
+        })
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&initial, &again));
+    }
+
+    #[tokio::test]
+    async fn first_live_model_freezes_credentials_across_a_later_role_change() {
+        let dir = TempDir::new().unwrap();
+        let store = KeyStore::open_vault_only(dir.path().into());
+        let save = |key| {
+            store
+                .upsert_custom_endpoint(
+                    "local-test",
+                    "Test",
+                    "http://localhost:9988/v1",
+                    runvil_keys::CustomDialect::OpenAi,
+                    Some(key),
+                )
+                .unwrap();
+        };
+        save("first-test-key");
+        let config =
+            runvil_client::BrokerConfig::new(store.endpoints_with_env(true, |_| None).unwrap())
+                .with_model("local-test/one")
+                .with_role(runvil::model::ModelRole::Fast, "local-test/two");
+        let broker = runvil_client::Broker::new(config).unwrap();
+        let targets = broker
+            .routes()
+            .map(|(selector, id, endpoint)| {
+                super::super::metadata::Target::new(selector, id, endpoint).unwrap()
+            })
+            .collect();
+        let runtime = SharedRuntime::new().with_run_credentials(false, Some(dir.path().into()));
+        let services = Services::new(
+            runtime.clone(),
+            ModelOptions::default(),
+            Redactor::default(),
+            Routes::Direct {
+                targets,
+                brave: None,
+            },
+            None,
+            &(BTreeMap::new(), broker.models().await.unwrap()),
+            Continuation::default(),
+        );
+        let first = ModelId::new("local-test", "one").unwrap();
+        let second = ModelId::new("local-test", "two").unwrap();
+        assert!(!services.credentials.initialized());
+        services.prepare(LiveTarget::Model(&first)).await.unwrap();
+        assert!(!services.models[&second].initialized());
+        save("second-test-key");
+        services.prepare(LiveTarget::Model(&second)).await.unwrap();
+        let snapshot = services.credentials().await.unwrap();
+        let key = |options: &ModelOptions| {
+            options
+                .endpoints
+                .iter()
+                .find(|ep| ep.id() == "local-test")
+                .unwrap()
+                .key()
+                .unwrap()
+                .expose_secret()
+                .to_owned()
+        };
+        assert_eq!(key(snapshot), "first-test-key");
+        let next = runtime
+            .resolve_options(ModelOptions::default(), Redactor::default())
+            .await
+            .unwrap();
+        assert_eq!(key(&next), "second-test-key");
+        assert!(runtime.default_broker.try_lock().unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn only_authorized_live_requests_open_the_vault_and_update_existing_observers() {
