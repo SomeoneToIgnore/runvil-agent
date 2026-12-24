@@ -1154,7 +1154,7 @@ async fn build_run_setup(
             )),
             None => base_recorder,
         };
-        RunSetup::new(recorder, broker_res.broker, TokioTimer).args(args_json)
+        RunSetup::new(recorder, broker_res.broker, Arc::new(TokioTimer)).args(args_json)
     };
     let mut setup = setup
         .vfs(vfs)

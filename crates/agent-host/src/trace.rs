@@ -542,7 +542,7 @@ mod tests {
         let setup = RunSetup::new(
             Arc::clone(&recorder) as Arc<dyn RunRecorder>,
             Arc::new(OfflineBroker),
-            TokioTimer,
+            Arc::new(TokioTimer),
         );
         let report = Harness::new(host, prompt, setup).run().await.unwrap();
         assert_eq!(report.run_id.get(), 1);
@@ -588,7 +588,7 @@ mod tests {
         let setup1 = RunSetup::new(
             Arc::clone(&noop) as Arc<dyn RunRecorder>,
             Arc::new(OfflineBroker),
-            TokioTimer,
+            Arc::new(TokioTimer),
         );
         let r1 = Harness::new(Arc::clone(&host), Arc::clone(&prompt), setup1)
             .run()
@@ -597,7 +597,7 @@ mod tests {
         let setup2 = RunSetup::new(
             noop as Arc<dyn RunRecorder>,
             Arc::new(OfflineBroker),
-            TokioTimer,
+            Arc::new(TokioTimer),
         );
         let r2 = Harness::new(host, prompt, setup2).run().await.unwrap();
         assert_eq!(r1.run_id.get(), 1);
