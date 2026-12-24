@@ -9,6 +9,7 @@
     reason = "end-to-end integration test scenarios and fixture assertions"
 )]
 
+use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -511,39 +512,155 @@ async fn background_job_survives_disconnect_emits_no_journal_note_and_cancels() 
     handle.shutdown().await;
 }
 
+const ORIGINAL_KEY: &str = "sk-shared-key-12345";
+const ROTATED_KEY: &str = "sk-rotated-key-67890";
+const STORED_OPENAI_KEY: &str = "sk-vault-only-12345";
+
+fn assert_job_routes(requests: &[String]) {
+    // Match by prompt, not by the order in which concurrent jobs reached the mock.
+    let mut expected = BTreeMap::new();
+    for (job, default, fast) in [
+        ("w0", "m1", "flash"),
+        ("w1", "pro", "flash"),
+        ("w2", "role", "quick"),
+        ("w3", "pro", "small"),
+        ("w4", "pro", "flash"),
+    ] {
+        expected.insert(format!("hi {job}"), ("custom", Some(ORIGINAL_KEY), default));
+        expected.insert(format!("fast {job}"), ("custom", Some(ORIGINAL_KEY), fast));
+    }
+    expected.insert(
+        "stored".into(),
+        ("openai", Some(STORED_OPENAI_KEY), "probe"),
+    );
+    expected.insert("environment".into(), ("openai", None, "probe"));
+    expected.insert("after".into(), ("custom", Some(ROTATED_KEY), "pro"));
+    assert_eq!(requests.len(), expected.len());
+    for request in requests {
+        let (headers, body) = request.split_once("\r\n\r\n").expect("HTTP request");
+        let body: Value = serde_json::from_str(body).expect("chat request");
+        let prompt = body["messages"][0]["content"].as_str().expect("prompt");
+        let (route, key, model) = expected.remove(prompt).expect("unique job and round");
+        assert!(
+            headers.starts_with(&format!("POST /{route}/v1/chat/completions ")),
+            "{prompt}"
+        );
+        assert_eq!(body["model"], model, "{prompt}");
+        let auth: Vec<_> = headers
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim())
+            })
+            .collect();
+        assert_eq!(
+            auth,
+            key.map(|k| format!("Bearer {k}")).as_slice(),
+            "{prompt}"
+        );
+    }
+}
+
+// Run just this test in a clean process. Provider and Brave environment
+// settings otherwise override the test vault, even with credentials_dir set.
+fn run_isolated_jobs() {
+    let home = TempDir::new().expect("isolated home");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&requests);
+    let llm_mock = MockHttp::start(move |mut stream| {
+        let Some(request) = read_req(&mut stream) else {
+            return;
+        };
+        log.lock().expect("log").push(request);
+        let sse = "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"LLM_OK\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let _ = stream.write_all(&http_ok("text/event-stream", sse));
+    });
+    let origin = format!("http://{}", llm_mock.addr);
+    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_plane",
+        ])
+        .env_clear()
+        .envs(
+            [
+                "PATH",
+                "SystemRoot",
+                "TEMP",
+                "TMP",
+                "TMPDIR",
+                "LD_LIBRARY_PATH",
+                "DYLD_FALLBACK_LIBRARY_PATH",
+            ]
+            .into_iter()
+            .filter_map(|k| std::env::var_os(k).map(|v| (k, v))),
+        )
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("RUNVIL_TEST_LLM_ORIGIN", &origin)
+        .env("OPENAI_BASE_URL", format!("{origin}/openai/v1"))
+        .env("NO_PROXY", "*")
+        .output()
+        .expect("isolated MCP fixture");
+    llm_mock.stop();
+    assert!(child.status.success(), "{child:?}");
+    assert_job_routes(&requests.lock().expect("log"));
+}
+
 #[tokio::test]
 async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_plane() {
+    let Ok(origin) = std::env::var("RUNVIL_TEST_LLM_ORIGIN") else {
+        run_isolated_jobs();
+        return;
+    };
     let temp = TempDir::new().expect("tempdir");
-    let search_times: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let search_times = Arc::new(Mutex::new(Vec::new()));
     let st_c = Arc::clone(&search_times);
-
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let notify = Arc::clone(&waiting);
+    let (release, resume) = std::sync::mpsc::channel();
+    let resume = Mutex::new(resume);
     let brave_mock = MockHttp::start(move |mut stream| {
         if read_req(&mut stream).is_none() {
             return;
         }
-        st_c.lock().expect("lock").push(Instant::now());
+        let fifth = {
+            let mut times = st_c.lock().expect("lock");
+            times.push(Instant::now());
+            times.len() == 5
+        };
+        if fifth {
+            notify.notify_one();
+            resume
+                .lock()
+                .expect("gate")
+                .recv_timeout(Duration::from_secs(20))
+                .expect("release search");
+        }
         let body = r#"{"web":{"results":[{"title":"Runvil","url":"https://example.com/r","description":"ok"}]}}"#;
         let _ = stream.write_all(&http_ok("application/json", body));
-    });
-    let llm_mock = MockHttp::start(move |mut stream| {
-        if read_req(&mut stream).is_none() {
-            return;
-        }
-        let sse = "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"LLM_OK\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-        let _ = stream.write_all(&http_ok("text/event-stream", sse));
     });
 
     let creds_dir = temp.path().join("creds");
     let store = agent_auth::CredentialStore::open_vault_only(creds_dir.clone());
+    let configure = |key: &str| {
+        store
+            .upsert_custom_endpoint(
+                "mock-ep",
+                "Mock Ep",
+                &format!("{origin}/custom/v1"),
+                agent_auth::CustomDialect::OpenAi,
+                Some(key),
+            )
+            .expect("ep");
+    };
+    configure(ORIGINAL_KEY);
     store
-        .upsert_custom_endpoint(
-            "mock-ep",
-            "Mock Ep",
-            &format!("http://{}/v1", llm_mock.addr),
-            agent_auth::CustomDialect::OpenAi,
-            Some("sk-shared-key-12345"),
-        )
-        .expect("ep");
+        .set_role("default", Some("mock-ep/pro"))
+        .expect("default");
+    store.set_role("fast", Some("mock-ep/flash")).expect("fast");
+    store.set("openai", STORED_OPENAI_KEY).expect("stored key");
     store.set("brave", "BSA-shared-brave-key").expect("brave");
     store
         .set_base_url("brave", Some(&format!("http://{}", brave_mock.addr)))
@@ -554,9 +671,10 @@ async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_
         &prompt,
         "---\nname: conc\ndescription: Concurrent\nrunvil: 0\nuses: [web]\n---\n\n\
          ## Go\n\n```lua\n\
+         local reply = models.infer(models.get('default'), 'hi ' .. tostring(args.text))\n\
          local raw = tools.call('web/search', { query = 'runvil ' .. tostring(args.text), count = 1 })\n\
          local hits = json.decode(raw)\n\
-         local reply = models.infer(models.get('default'), 'hi ' .. tostring(args.text))\n\
+         assert(models.infer(models.get('fast'), 'fast ' .. tostring(args.text)) == 'LLM_OK')\n\
          return reply .. '+' .. tostring(hits.results[1].title)\n\
          ```\n",
     )
@@ -576,11 +694,20 @@ async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_
     let (sid, _) = init_session(&client, &handle).await;
 
     let mut set = tokio::task::JoinSet::new();
-    for idx in 0_u32..5 {
+    let jobs = [
+        json!({"model": "mock-ep/m1"}),
+        json!({}),
+        json!({"model": "mock-ep/m2", "roles": {"default":"mock-ep/role", "fast":"mock-ep/quick"}}),
+        json!({"roles": {"fast":"mock-ep/small"}}),
+        json!({}),
+    ];
+    for (idx, mut arguments) in jobs.into_iter().enumerate() {
         let c = client.clone();
         let url = handle.mcp_url();
         let s = sid.clone();
-        let p = prompt.to_string_lossy().into_owned();
+        arguments["prompt"] = json!(prompt);
+        arguments["input"] = json!(format!("w{idx}"));
+        arguments["wait_seconds"] = json!(30);
         set.spawn(async move {
             let (_, _, raw) = post_rpc(
                 &c,
@@ -590,15 +717,7 @@ async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_
                     "jsonrpc": "2.0",
                     "id": 100 + idx,
                     "method": "tools/call",
-                    "params": {
-                        "name": "runvil_run",
-                        "arguments": {
-                            "prompt": p,
-                            "input": format!("w{idx}"),
-                            "model": "mock-ep/m1",
-                            "wait_seconds": 30
-                        }
-                    }
+                    "params": { "name": "runvil_run", "arguments": arguments }
                 }),
             )
             .await;
@@ -606,16 +725,26 @@ async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_
         });
     }
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let cp_t0 = Instant::now();
-    let (_, _, _) = post_rpc(
-        &client,
-        &handle.mcp_url(),
-        Some(&sid),
-        &json!({"jsonrpc": "2.0", "id": 999, "method": "tools/list"}),
+    // Every job has made its first model call. Hold the fifth search so the
+    // control plane must respond while a job is blocked between model rounds.
+    tokio::time::timeout(Duration::from_secs(20), waiting.notified())
+        .await
+        .expect("fifth search");
+    let (status, _, raw) = tokio::time::timeout(
+        Duration::from_secs(5),
+        post_rpc(
+            &client,
+            &handle.mcp_url(),
+            Some(&sid),
+            &json!({"jsonrpc": "2.0", "id": 999, "method": "tools/list"}),
+        ),
     )
-    .await;
-    assert!(cp_t0.elapsed() < Duration::from_millis(150));
+    .await
+    .expect("control plane blocked");
+    assert_eq!(status.as_u16(), 200);
+    assert!(serde_json::from_str::<Value>(&raw).expect("list")["result"]["tools"].is_array());
+    configure(ROTATED_KEY);
+    release.send(()).expect("release search");
 
     while let Some(joined) = set.join_next().await {
         let val = joined.expect("join");
@@ -640,9 +769,36 @@ async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_
         "expected shared 5 RPS Brave spacing (>=700ms across 5 calls), got {span:?}"
     );
 
+    // The environment-only job must inherit neither the vault key nor its
+    // fast role. The following default job must see the rotated key.
+    std::fs::write(
+        &prompt,
+        "---\nname: probe\ndescription: Probe\nrunvil: 0\n---\n\n\
+         ## Go\n\n```lua\n\
+         local role = args.text == 'environment' and 'fast' or 'default'\n\
+         return models.infer(models.get(role), args.text)\n\
+         ```\n",
+    )
+    .expect("probe");
+    for (id, mut args) in [
+        (200, json!({"input":"stored", "model":"openai/probe"})),
+        (
+            201,
+            json!({"input":"environment", "model":"openai/probe", "no_keyring":true}),
+        ),
+        (202, json!({"input":"after"})),
+    ] {
+        args["prompt"] = json!(prompt);
+        args["wait_seconds"] = json!(30);
+        let value = call_tool(&client, &handle, &sid, id, "runvil_run", args).await;
+        assert_eq!(
+            value["result"]["structuredContent"]["output"], "LLM_OK",
+            "{value}"
+        );
+    }
+
     handle.shutdown().await;
     brave_mock.stop();
-    llm_mock.stop();
 }
 
 #[tokio::test]

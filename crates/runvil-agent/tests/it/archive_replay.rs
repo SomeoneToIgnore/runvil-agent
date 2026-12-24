@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -184,6 +185,7 @@ runvil: 0
 ## First
 
 ```lua
+assert(#models.available('chat') == 2)
 var.first = models.infer('first')
 ```
 
@@ -205,10 +207,8 @@ fn direct_server(requests: Arc<Mutex<Vec<(String, Value)>>>) -> MockHttpServer {
         let timeout = Some(Duration::from_secs(5));
         stream.set_read_timeout(timeout).unwrap();
         stream.set_write_timeout(timeout).unwrap();
-        let Some((headers, body)) = read_http_request(&mut stream) else {
-            return;
-        };
-        // Count every request, including an unexpected catalog lookup.
+        // Count even an unexpected catalog lookup or a connection closed before HTTP.
+        let (headers, body) = read_http_request(&mut stream).unwrap_or_default();
         let round = {
             let mut log = requests.lock().unwrap();
             log.push((headers, serde_json::from_slice(&body).unwrap_or_default()));
@@ -235,13 +235,99 @@ fn assert_direct_chat((headers, body): &(String, Value), key: &str, prompt: &str
         headers.starts_with("POST /original/v1/chat/completions "),
         "{headers}"
     );
-    let auth = format!("authorization: Bearer {key}");
-    assert!(
-        headers.lines().any(|line| line.eq_ignore_ascii_case(&auth)),
-        "{headers}"
-    );
+    let auth = headers.lines().filter_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("authorization")
+            .then(|| value.trim())
+    });
+    assert_eq!(auth.collect::<Vec<_>>(), [format!("Bearer {key}")]);
     assert_eq!(body["model"], "mock-model");
     assert_eq!(body["messages"][0]["content"], prompt);
+}
+
+async fn record_direct_parent(dir: &Path, cmd: &mut tokio::process::Command, unused_url: &str) {
+    let store = agent_auth::CredentialStore::open_vault_only(dir.into());
+    store.set("openai", "dummy-unused").unwrap();
+    let parent = direct_output(
+        cmd.args([
+            "--model",
+            "runpod/mock-model",
+            "--role",
+            "fast=openai/unused",
+        ])
+        .env("RUNPOD_API_KEY", "dummy-parent")
+        .env("OPENAI_BASE_URL", unused_url),
+    )
+    .await;
+    assert!(parent.status.success(), "{parent:?}");
+    assert_eq!(parent.stdout, b"answer-3\n");
+
+    let manifest: Value = serde_json::from_str(&stdout(
+        bin()
+            .current_dir(dir)
+            .env("RUNVIL_CREDENTIALS_DIR", dir)
+            .args([
+                "inspect",
+                "1",
+                "--journal",
+                "direct.db",
+                "--manifest",
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    let agent = &manifest["manifest"]["agent"];
+    assert_eq!(agent["provenance"]["roles"]["fast"], "openai/unused");
+    let targets = agent["routes"]["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0]["server"], "openai");
+    assert_eq!(targets[0]["model"], "unused");
+    assert_eq!(targets[1]["server"], "runpod");
+    assert_eq!(targets[1]["model"], "mock-model");
+    // Only the parent has the loopback override (loopback permits keyless access).
+    assert!(store.remove("openai").unwrap());
+}
+
+async fn assert_deployment_refused(cmd: &mut tokio::process::Command, url: &str) {
+    let refused = direct_output(cmd.env("RUNPOD_BASE_URL", url)).await;
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("deployment changed"),
+        "{refused:?}"
+    );
+}
+
+async fn assert_fast_key_required(cmd: &mut tokio::process::Command, prompt: &Path, edited: &str) {
+    let fast = edited.replace(
+        "return models.infer(",
+        "return models.infer(models.get('fast'), ",
+    );
+    fs::write(prompt, fast).unwrap();
+    let missing = direct_output(cmd.args(["--error-format", "json"])).await;
+    assert!(!missing.status.success());
+    let diagnostic: Value = serde_json::from_slice(&missing.stderr).unwrap();
+    assert_eq!(diagnostic["code"], "provider.auth_failed", "{diagnostic}");
+    assert_eq!(
+        diagnostic["facts"]["name"], "OPENAI_API_KEY",
+        "{diagnostic}"
+    );
+}
+
+fn direct_cli(dir: &Path, endpoint: &str, args: &[&str]) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::from(bin());
+    for entry in agent_auth::catalog() {
+        cmd.env_remove(&entry.key_env).env_remove(&entry.url_env);
+    }
+    cmd.current_dir(dir)
+        .env("RUNVIL_CREDENTIALS_DIR", dir)
+        .env("RUNPOD_BASE_URL", endpoint)
+        .env("NO_PROXY", "*")
+        .env_remove("RUNVIL_MODEL")
+        .env_remove("RUNVIL_INCLUDE_DIRS")
+        .env_remove("RUNVIL_SEARCH_RPS")
+        .args(args)
+        .args(["--no-default-plugins", "--journal", "direct.db"]);
+    cmd
 }
 
 #[tokio::test]
@@ -252,28 +338,14 @@ async fn direct_replay_pins_deployment_and_rotates_key_only_for_edited_suffix() 
     let requests = Arc::new(Mutex::new(Vec::new()));
     let server = direct_server(Arc::clone(&requests));
     let endpoint = format!("http://{}/original/v1", server.addr());
-    let cli = |args: &[&str]| {
-        let mut cmd = tokio::process::Command::from(bin());
-        for entry in agent_auth::catalog() {
-            cmd.env_remove(&entry.key_env).env_remove(&entry.url_env);
-        }
-        cmd.current_dir(dir)
-            .env("RUNVIL_CREDENTIALS_DIR", dir)
-            .env("RUNPOD_BASE_URL", &endpoint)
-            .env_remove("RUNVIL_MODEL")
-            .env_remove("RUNVIL_INCLUDE_DIRS")
-            .args(args)
-            .args(["--no-default-plugins", "--journal", "direct.db"]);
-        cmd
-    };
+    let cli = |args: &[&str]| direct_cli(dir, &endpoint, args);
     fs::write(&prompt, DIRECT_PROMPT).unwrap();
-    let parent = direct_output(
-        cli(&["run", "direct.md", "--model", "runpod/mock-model"])
-            .env("RUNPOD_API_KEY", "dummy-parent"),
+    record_direct_parent(
+        dir,
+        &mut cli(&["run", "direct.md"]),
+        &format!("http://{}/unused/v1", server.addr()),
     )
     .await;
-    assert!(parent.status.success(), "{parent:?}");
-    assert_eq!(parent.stdout, b"answer-3\n");
     {
         let log = requests.lock().unwrap();
         assert_eq!(log.len(), 3);
@@ -287,10 +359,13 @@ async fn direct_replay_pins_deployment_and_rotates_key_only_for_edited_suffix() 
     fs::write(&prompt, &edited).unwrap();
     let broken = TempDir::new().unwrap();
     fs::write(broken.path().join("credentials.vault.toml"), "[").unwrap();
-    for args in [&["replay", "1", "--offline"][..], &["replay", "1"]] {
+    for args in [
+        &["replay", "1", "--offline", "--role", "fast=openai/unused"][..],
+        &["replay", "1"],
+    ] {
         let copy = direct_output(cli(args).env("RUNVIL_CREDENTIALS_DIR", broken.path())).await;
         assert!(copy.status.success(), "{copy:?}");
-        assert_eq!(copy.stdout, parent.stdout);
+        assert_eq!(copy.stdout, b"answer-3\n");
     }
     assert_eq!(requests.lock().unwrap().len(), 3);
 
@@ -327,13 +402,19 @@ async fn direct_replay_pins_deployment_and_rotates_key_only_for_edited_suffix() 
         assert_direct_chat(&log[3], "dummy-rotated", "edited:answer-1:answer-2");
     }
 
-    let changed = format!("http://{}/other/v1", server.addr());
-    let refused = direct_output(fork().env("RUNPOD_BASE_URL", changed)).await;
-    assert!(!refused.status.success());
-    assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("deployment changed"),
-        "{refused:?}"
+    assert_deployment_refused(&mut fork(), &format!("http://{}/other/v1", server.addr())).await;
+    // Leave this listener unserviced. A TCP connection would still be queued
+    // after the process exits, even if it never wrote a request.
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let changed = format!("http://{}/original/v1", other.local_addr().unwrap());
+    assert_deployment_refused(&mut fork(), &changed).await;
+    other.set_nonblocking(true).unwrap();
+    assert_eq!(
+        other.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
     );
+
+    assert_fast_key_required(&mut fork(), &prompt, &edited).await;
     fs::write(&prompt, edited.replace("second:", "diverged:")).unwrap();
     let diverged = direct_output(&mut fork()).await;
     assert!(!diverged.status.success());
