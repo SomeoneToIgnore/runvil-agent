@@ -771,7 +771,7 @@ mod tests {
             (pinned, "openai/team/model"),
         ] {
             let rejected = b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 11\r\n\r\nsecret-echo";
-            let error = request_error(&*broker, &listener, 150, rejected).await;
+            let error = request_error(&*broker, &listener, 0, rejected).await;
             assert_eq!(
                 error
                     .facts
