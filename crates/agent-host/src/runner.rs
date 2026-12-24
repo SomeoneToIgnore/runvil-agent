@@ -6,6 +6,8 @@ mod live;
 mod metadata;
 mod output;
 mod plugin_sets;
+#[cfg(test)]
+mod routing_tests;
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use harness_client::WebSearchResource;
+use harness_client::{RateLimit, WebSearchResource};
 use runvil::effect::Round;
 use runvil::harness::{
     HostResources, InferenceBroker, LiveServices, LiveTarget, PieceSink, RunModels,
@@ -123,15 +123,27 @@ pub(super) struct Routing {
     pub(super) search_rps: Option<f64>,
 }
 
+fn replay_search_rps(cli: Option<f64>, saved: &serde_json::Value) -> Result<Option<f64>, Error> {
+    // Replay inherits the recorded limit, never the current environment.
+    if cli.is_some() || saved.is_null() {
+        return broker::resolve_search_rps_with(cli, |_| None);
+    }
+    let invalid = || conflict("invalid recorded search rate");
+    let rate = saved.as_f64().ok_or_else(invalid)?;
+    RateLimit::per_second(rate).map_err(|_| invalid())?;
+    Ok(Some(rate))
+}
+
 impl Routing {
     pub(super) async fn new(env: &mut ExecEnv) -> Result<Self, Error> {
         let runtime = &env.hooks.runtime;
         if let Some(pinned) = &env.jstate.pinned {
             let options = &env.request.model;
             let (routes, selected_model) = Routes::restore(&pinned.agent, &pinned.models, options)?;
-            let search_rps = options
-                .search_rps
-                .or_else(|| pinned.agent["activation"]["search_rps"].as_f64());
+            let search_rps = replay_search_rps(
+                options.search_rps,
+                &pinned.agent["activation"]["search_rps"],
+            )?;
             let continuation = Continuation::for_run(env, &pinned.roster).await?;
             let services = Arc::new(Services::new(
                 runtime.clone(),
@@ -668,6 +680,18 @@ mod tests {
         .await
         .unwrap();
         assert!(Arc::ptr_eq(&initial, &again));
+    }
+
+    #[test]
+    fn pinned_search_rate_rejects_invalid_history_unless_overridden() {
+        use serde_json::json;
+
+        assert_eq!(replay_search_rps(None, &json!(null)).unwrap(), None);
+        for saved in [json!(0), json!(-1), json!(1e-300), json!("bad")] {
+            let error = replay_search_rps(None, &saved).unwrap_err();
+            assert_eq!(error.facts[&ErrorFact::Reason], "replay_route");
+            assert_eq!(replay_search_rps(Some(1.0), &saved).unwrap(), Some(1.0));
+        }
     }
 
     #[tokio::test]
