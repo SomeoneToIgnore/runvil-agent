@@ -1,0 +1,11 @@
+# Run from the Agent repository root so Cargo can locate the opt-in config.
+[alias]
+local-check = "check --config .cargo/local.toml"
+local-build = "build --config .cargo/local.toml"
+local-test = "test --config .cargo/local.toml"
+local-clippy = "clippy --config .cargo/local.toml"
+
+local-check-all = "run -q --manifest-path tools/local/Cargo.toml --target-dir target/local/tool -- check"
+local-build-all = "run -q --manifest-path tools/local/Cargo.toml --target-dir target/local/tool -- build"
+local-test-all = "run -q --manifest-path tools/local/Cargo.toml --target-dir target/local/tool -- test"
+local-clippy-all = "run -q --manifest-path tools/local/Cargo.toml --target-dir target/local/tool -- clippy"

@@ -19,6 +19,8 @@ The repository is a Cargo workspace (`members = ["crates/*"]`, `resolver = "3"`)
 
 ## Verification
 
+For shared interface changes, run `cargo local-check-all` from the Agent root after editing and `cargo local-test-all` before handoff, in addition to the pinned checks below. See [CONTRIBUTING.md](CONTRIBUTING.md) for the sibling layout and local workflow.
+
 Run before every commit:
 
 - `cargo fmt --all --check`

@@ -1,0 +1,4 @@
+include = ["local-api.toml"]
+
+[patch."https://github.com/cppalliance/runvil-core"]
+runvil-client = { path = "../runvil-core/crates-client/runvil-client" }
