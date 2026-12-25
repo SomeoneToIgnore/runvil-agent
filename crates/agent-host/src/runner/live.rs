@@ -102,6 +102,7 @@ impl SharedRuntime {
                 snapshot.stored_role_models.remove("default");
             }
             snapshot.search_rps = options.search_rps.or(snapshot.search_rps);
+            snapshot.add_secrets(&mut redactor);
             return Ok(snapshot);
         }
         let Some(policy) = self.credentials.clone() else {
@@ -425,6 +426,15 @@ pub(super) fn vfs(env: &ExecEnv) -> Result<VfsRef, Error> {
     if let super::Origin::Workspace(ws) = &env.request.origin
         && let Some(vfs) = ws.vfs(path.as_deref())?
     {
+        if path.is_none()
+            && env
+                .jstate
+                .pinned
+                .as_ref()
+                .is_some_and(|parent| parent.agent["policy"]["vfs"] == "workdir")
+        {
+            return Err(conflict("workspace replay requires the recorded workdir"));
+        }
         return Ok(vfs);
     }
     if let Some(parent) = &env.jstate.pinned

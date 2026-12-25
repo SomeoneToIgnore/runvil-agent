@@ -813,3 +813,32 @@ write = ["logs"]
         "original"
     );
 }
+
+#[test]
+fn workspace_and_stdin_usage_errors_are_json() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("runvil.toml"), "[").unwrap();
+    for (args, code) in [
+        (
+            &["--workspace", ".", "main.md"][..],
+            "cli.workspace_invalid",
+        ),
+        (&["-"][..], "cli.usage"),
+    ] {
+        let mut child = bin()
+            .current_dir(dir.path())
+            .args(["--offline", "--no-keyring", "--error-format", "json"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if args == ["-"] {
+            child.stdin.take().unwrap().write_all(&[0xff]).unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        let diag: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{diag}");
+        assert!(diag.to_string().contains(code), "{diag}");
+    }
+}

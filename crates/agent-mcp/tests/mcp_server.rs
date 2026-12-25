@@ -1322,7 +1322,8 @@ async fn documented_workspace_is_session_bound_immutable_and_optional() {
     let topic = call(3, "runvil_doc", json!({"topics":["workspaces"]})).await;
     let docs = topic["result"]["structuredContent"]["markdown"]
         .as_str()
-        .unwrap();
+        .unwrap()
+        .replace("\r\n", "\n");
     let dir = TempDir::new().unwrap();
     for (name, block) in ["main.md", "hello.md"]
         .into_iter()

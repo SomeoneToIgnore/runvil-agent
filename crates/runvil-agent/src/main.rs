@@ -170,18 +170,26 @@ async fn run_with_credentials(
     no_keyring: bool,
     error_format: ErrorFormat,
 ) -> ExitCode {
+    let stdin_error = |message: &str| {
+        let diag = Diagnostic::new(
+            ExitKind::UsageOrCheck,
+            "cli.usage",
+            message.to_owned(),
+            ErrorCode::InvalidValue.prose(),
+            "Pass a UTF-8 prompt on stdin without --workspace or --input-file -.",
+        );
+        render_error(&diag, error_format, &Redactor::default())
+    };
     let mut request = request;
     if request.prompt.as_deref() == Some(std::path::Path::new("-")) {
         if request.input == Some(agent_host::InputSource::Stdin)
             || request.origin != agent_host::Origin::File
         {
-            eprintln!("stdin prompt conflicts with --input-file - or --workspace");
-            return ExitCode::from(2);
+            return stdin_error("stdin prompt conflicts with --input-file - or --workspace");
         }
         let mut source = String::new();
         if std::io::Read::read_to_string(&mut std::io::stdin(), &mut source).is_err() {
-            eprintln!("cannot read UTF-8 prompt from stdin");
-            return ExitCode::from(2);
+            return stdin_error("cannot read UTF-8 prompt from stdin");
         }
         request.origin = agent_host::Origin::Source(source);
         request.prompt = Some("inline.md".into());

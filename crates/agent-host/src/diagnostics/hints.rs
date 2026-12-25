@@ -75,6 +75,13 @@ fn classify_special_reason(
             String::from("cli.unknown_help_scope"),
             String::from("List topics with `runvil doc` or call `runvil_doc` without arguments."),
         )),
+        "workspace" => Some((
+            ExitKind::UsageOrCheck,
+            String::from("cli.workspace_invalid"),
+            String::from(
+                "Check the workspace directory, runvil.toml, prompt names and file grants.",
+            ),
+        )),
         "include_dir" => Some((
             ExitKind::UsageOrCheck,
             String::from("cli.include_dir_invalid"),

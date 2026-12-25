@@ -28,7 +28,7 @@ pub(crate) fn list_resources() -> Value {
             {
                 "uri": "runvil://models/roles",
                 "name": "Runvil Model Role Bindings",
-                "description": "Active default/strong/fast/small/creative role bindings and configured provider summary (masked hints only).",
+                "description": "Active default/strong/fast/small/creative role bindings.",
                 "mimeType": "application/json"
             }
         ]
