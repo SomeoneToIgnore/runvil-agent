@@ -7,6 +7,10 @@ use tempfile::TempDir;
 use super::*;
 use crate::plugins::PluginTier;
 
+fn has_pack(set: &runvil::PluginSet, name: &str) -> bool {
+    set.packs().any(|pack| *pack.fqn == *name)
+}
+
 #[tokio::test]
 async fn replay_refuses_a_shadowing_file_even_with_the_shipped_name_and_version() {
     use crate::{JournalOptions, PluginOptions, ReplaySpec, RunOutcome, RunRequest};
@@ -229,8 +233,8 @@ fn concurrent_first_load_runs_once_and_outlives_hosts() {
         &weak.upgrade().unwrap()
     ));
     assert!(Arc::ptr_eq(&run.set.plugins()[0], &docs.set.plugins()[0]));
-    assert!(docs.set.packs().any(|p| p.fqn == "runvil/cli"));
-    assert!(!run.set.packs().any(|p| p.fqn == "runvil/cli"));
+    assert!(has_pack(&docs.set, "runvil/cli"));
+    assert!(!has_pack(&run.set, "runvil/cli"));
     drop((docs, run));
     assert!(weak.upgrade().is_some());
     drop(sets);
@@ -299,7 +303,7 @@ fn canonical_aliases_preserve_allowlist_and_shadow_policy() {
     assert_eq!(full.active.len(), 4);
     let approved = sets.select(&only, false).unwrap();
     assert_eq!(approved.active.len(), 1);
-    assert!(!approved.set.packs().any(|p| p.fqn == "runvil/web"));
+    assert!(!has_pack(&approved.set, "runvil/web"));
     assert!(Arc::ptr_eq(
         &approved.set.plugins()[0],
         &full.set.plugins()[0]

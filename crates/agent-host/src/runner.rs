@@ -1568,7 +1568,7 @@ fn parse_failure(
 }
 
 fn collect_pack_fqns(host: &Host) -> Vec<String> {
-    host.packs().map(|pack| pack.fqn.to_owned()).collect()
+    host.packs().map(|pack| pack.fqn.to_string()).collect()
 }
 
 fn build_vfs(workdir: Option<&Path>) -> Result<VfsRef, Error> {
