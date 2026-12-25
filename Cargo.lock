@@ -2067,7 +2067,7 @@ dependencies = [
 [[package]]
 name = "plugin-web"
 version = "0.1.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-web?rev=2a810d1491ebfb465cfdbc3c6e78ec2d3d2fe6e8#2a810d1491ebfb465cfdbc3c6e78ec2d3d2fe6e8"
+source = "git+https://github.com/cppalliance/runvil-plugin-web?rev=cec16500de05a9df0fdec930642c2942ea967c0c#cec16500de05a9df0fdec930642c2942ea967c0c"
 dependencies = [
  "encoding_rs",
  "htmd",

@@ -48,7 +48,7 @@ tokio = { version = "1", default-features = false, features = ["fs", "io-std", "
 toml = "1"
 url = "2"
 urls-plugin = { package = "plugin-urls", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-urls", rev = "3fad56122635206cf1661aad701712663eefb836", default-features = false }
-web-plugin = { package = "plugin-web", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-web", rev = "2a810d1491ebfb465cfdbc3c6e78ec2d3d2fe6e8", default-features = false }
+web-plugin = { package = "plugin-web", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-web", rev = "cec16500de05a9df0fdec930642c2942ea967c0c", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
