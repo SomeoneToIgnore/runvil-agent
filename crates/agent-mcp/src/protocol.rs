@@ -27,11 +27,14 @@ const SERVER_INSTRUCTIONS: &str = "Runvil authors, checks, runs and debugs Markd
 2. Use `runvil_check` for offline validation. Execute with `runvil_run`. Set `journal` for replay or later inspection. Ordinary runs are unrecorded by default.\n\
 3. Set `wait_seconds` to 0 for background work (default 25). Poll `runvil_inspect` with job_id and wait_seconds. Disconnecting leaves jobs running. Use `runvil_cancel` to stop one.\n\
 4. Inspect a recording with journal and run_id. For a pause, pass pause_seq as at. Use `runvil_replay` with until_before for edits. Repeat workdir for disk access and offline for model-free runs.\n\
-5. Use `runvil_models` for active roles and provider/model names.";
+5. Use `runvil_models` for active roles and provider/model names.\n\
+6. Single prompts need no workspace. For a directory read runvil_doc with topics [\"workspaces\"]. Call runvil_open with directory. Pass the returned workspace to runvil_get_workspace for prompts and settings. Use workspace and a listed prompt in runvil_check and runvil_run. Release with runvil_close.";
 
 /// Metadata stored per active `Mcp-Session-Id`.
 #[derive(Debug, Clone)]
 pub(crate) struct SessionRecord {
+    pub(crate) workspaces: Arc<Mutex<BTreeMap<String, agent_host::Workspace>>>,
+    touched: std::time::Instant,
     pub(crate) protocol_version: String,
 }
 
@@ -53,24 +56,48 @@ impl SessionStore {
             let _ = write!(id, "{b:02x}");
         }
         let mut guard = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.insert(id.clone(), SessionRecord { protocol_version });
+        let evicted = if guard.len() >= 256 {
+            let oldest = guard
+                .iter()
+                .min_by_key(|(_, r)| r.touched)
+                .map(|(id, _)| id.clone());
+            oldest.and_then(|key| guard.remove(&key))
+        } else {
+            None
+        };
+        guard.insert(
+            id.clone(),
+            SessionRecord {
+                protocol_version,
+                workspaces: Arc::default(),
+                touched: std::time::Instant::now(),
+            },
+        );
+        drop(guard);
+        drop(evicted);
         id
     }
 
     pub(crate) fn get(&self, id: &str) -> Option<SessionRecord> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(id)
-            .cloned()
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let record = sessions.get_mut(id)?;
+        if record.touched.elapsed() > std::time::Duration::from_secs(3600) {
+            let old = sessions.remove(id);
+            drop(sessions);
+            drop(old);
+            return None;
+        }
+        record.touched = std::time::Instant::now();
+        Some(record.clone())
     }
 
     pub(crate) fn remove(&self, id: &str) -> bool {
-        self.sessions
+        let removed = self
+            .sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(id)
-            .is_some()
+            .remove(id);
+        removed.is_some()
     }
 }
 

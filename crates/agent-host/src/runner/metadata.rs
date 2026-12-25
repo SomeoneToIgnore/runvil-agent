@@ -266,6 +266,7 @@ pub(super) fn snapshot(env: &ExecEnv, routes: &Routes, search_rps: Option<f64>) 
         },
         "policy": {
             "timeout_seconds": req.timeout,
+            "workspace":super::workspace::grants(&req.origin),
             "vfs": if workdir { "workdir" } else { "memory" },
             "trace": trace,
             "output": if req.output.is_some() { "file" } else { "return" },

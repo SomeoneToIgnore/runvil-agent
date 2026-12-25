@@ -293,7 +293,7 @@ fn stdio_bridge_autostarts_single_daemon_reuses_it_and_stops_cleanly() {
         by_id.insert(id, frame);
     }
     let tools = by_id[&2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 12);
     let version = agent_host::DISPLAY_VERSION;
     assert_eq!(r1["result"]["serverInfo"]["version"], version);
     let doc = tools

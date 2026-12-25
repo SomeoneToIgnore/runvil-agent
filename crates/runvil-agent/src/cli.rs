@@ -548,6 +548,7 @@ pub(crate) struct CommonRunArgs {
     pub(crate) no_keyring: bool,
     pub(crate) trace: Option<TraceTarget>,
     pub(crate) workdir: Option<PathBuf>,
+    pub(crate) workspace: Option<PathBuf>,
     pub(crate) brave_key: Option<String>,
     pub(crate) search_rps: Option<f64>,
     pub(crate) model: Option<String>,
@@ -573,6 +574,9 @@ impl CommonRunArgs {
             role_models.insert(role, target);
         }
         let req = RunRequest {
+            origin: self
+                .workspace
+                .map_or(agent_host::Origin::File, agent_host::Origin::Directory),
             prompt,
             check,
             input: self.input,
@@ -1145,7 +1149,7 @@ struct RawCommonRunArgs {
         long = "plugins-dir",
         value_name = "DIR",
         value_parser = parse_non_empty_path,
-        help = "Search DIR for C-ABI library plugins after prompt dir (repeatable)"
+        help = "Trust DIR for native Plugins at startup (repeatable)"
     )]
     plugin_dirs: Vec<PathBuf>,
     #[arg(
@@ -1197,6 +1201,8 @@ struct RawCommonRunArgs {
         help = "Mount DIR at / for tool calls. Repeat on each run, including replay, step and continue (default: memory VFS)"
     )]
     workdir: Option<PathBuf>,
+    #[arg(long, value_name="DIR", value_parser=parse_non_empty_path, help="Run an indexed prompt by filename in DIR (optional runvil.toml)")]
+    workspace: Option<PathBuf>,
     #[arg(
         long = "brave-key",
         value_name = "KEY",
@@ -1282,6 +1288,7 @@ impl RawCommonRunArgs {
             no_keyring: self.no_keyring,
             trace: self.trace,
             workdir: self.workdir,
+            workspace: self.workspace,
             brave_key: self.brave_key,
             search_rps: self.search_rps,
             model: self.model,
@@ -1721,6 +1728,7 @@ mod tests {
             outcome,
             ParseOutcome::Run {
                 request: Box::new(RunRequest {
+                    origin: agent_host::Origin::File,
                     prompt: Some(PathBuf::from("prompts/diligence.md")),
                     check: true,
                     input: Some(InputSource::Inline(String::from("Alphabet Inc."))),

@@ -167,7 +167,20 @@ pub async fn start_server(options: ServeOptions) -> Result<ServerHandle, McpErro
     let build_id = current_build_id();
 
     let tools = Arc::new(ToolContext {
-        runtime: SharedRuntime::new(),
+        runtime: SharedRuntime::new()
+            .with_run_credentials(options.no_keyring, options.credentials_dir.clone())
+            .start(
+                agent_host::PluginOptions::default(),
+                agent_host::ModelOptions {
+                    search_rps: options.search_rps,
+                    ..Default::default()
+                },
+                agent_host::Startup::Live,
+            )
+            .await
+            .map_err(|e| McpError::Config(e.message))?,
+        session: None,
+        origin: agent_host::Origin::File,
         jobs: JobRegistry::new(),
         no_keyring: options.no_keyring,
         default_search_rps: options.search_rps,
@@ -386,20 +399,24 @@ async fn handle_mcp_post(req: Request<Incoming>, state: &Arc<DaemonState>) -> Re
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let session_version = session_id_hdr
+    let session = session_id_hdr
         .as_deref()
-        .and_then(|sid| state.sessions.get(sid))
-        .map_or_else(
-            || {
-                req.headers()
-                    .get("mcp-protocol-version")
-                    .and_then(|v| v.to_str().ok())
-                    .filter(|v| is_supported_protocol_version(v))
-                    .unwrap_or("2025-03-26")
-                    .to_owned()
-            },
-            |rec| rec.protocol_version,
-        );
+        .and_then(|sid| state.sessions.get(sid));
+    let tools = Arc::new(ToolContext {
+        session: session.clone(),
+        ..(*state.tools).clone()
+    });
+    let session_version = session.map_or_else(
+        || {
+            req.headers()
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| is_supported_protocol_version(v))
+                .unwrap_or("2025-03-26")
+                .to_owned()
+        },
+        |rec| rec.protocol_version,
+    );
 
     let body_bytes = match read_bounded_body(req.into_body(), MAX_POST_BODY_BYTES).await {
         Ok(b) => b,
@@ -424,18 +441,10 @@ async fn handle_mcp_post(req: Request<Incoming>, state: &Arc<DaemonState>) -> Re
         && let Some(token) = progress_token
         && is_streaming_tool_call(&parsed)
     {
-        return build_sse_tool_response(parsed, session_version, token, Arc::clone(state));
+        return build_sse_tool_response(parsed, session_version, token, Arc::clone(state), tools);
     }
 
-    match dispatch_rpc(
-        &parsed,
-        &session_version,
-        &state.sessions,
-        &state.tools,
-        None,
-    )
-    .await
-    {
+    match dispatch_rpc(&parsed, &session_version, &state.sessions, &tools, None).await {
         RpcReply::Accepted => empty_response(StatusCode::ACCEPTED),
         RpcReply::Response {
             body,
@@ -456,13 +465,13 @@ fn build_sse_tool_response(
     session_version: String,
     token: Value,
     state: Arc<DaemonState>,
+    tools: Arc<ToolContext>,
 ) -> Response<RespBody> {
     let (out_tx, out_rx) = mpsc::channel::<Bytes>(SSE_CHANNEL_CAPACITY);
 
     tokio::spawn(async move {
         let (prog_tx, mut prog_rx) = mpsc::channel::<ProgressFrame>(SSE_CHANNEL_CAPACITY);
         let sessions = Arc::clone(&state.sessions);
-        let tools = Arc::clone(&state.tools);
 
         let rpc_fut = async move {
             let reply =

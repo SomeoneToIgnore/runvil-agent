@@ -2,10 +2,17 @@
 
 Use `runvil --version` or `runvil -V` to check the Agent version and UTC build time. MCP clients can read both in `serverInfo.version` and the `runvil_doc` tool description.
 
+## Choosing a prompt
+
+Run a standalone file by path. Use `runvil -` for one complete UTF-8 document on stdin. Supply input separately from stdin in that case. MCP clients pass `prompt` or `source` to check and run. Inline source has no implicit filesystem lookup.
+
+Use `runvil --workspace DIR main.md` for a directory of Markdown prompts and an optional `runvil.toml`. The separate `--workdir DIR` mounts project files for this run. Run `runvil doc workspaces` for a two-file example, file permissions, model defaults and the complete MCP workflow. A child always inherits the same role bindings. The largest required context for each role applies throughout the linked graph.
+
 ## Subcommands
 
 ```text
-runvil [run] <PROMPT_FILE> [OPTIONS]
+runvil [run] <PROMPT_FILE|-> [OPTIONS]
+runvil [run] --workspace DIR <PROMPT_NAME> [OPTIONS]
 runvil <replay|step|continue> <RUN_ID> [PROMPT_FILE] [OPTIONS]
 runvil runs [--journal <PATH>] [--json]
 runvil inspect <RUN_ID> [INSPECT_OPTIONS]
@@ -74,7 +81,7 @@ For failures, use `facts.run_id` and `facts.journal` from JSON diagnostics. `run
 | `--include-dir`, `--prompts-dir` | Repeatable paths between prompt directory and `RUNVIL_INCLUDE_DIRS`. |
 | `--workdir <DIR>` | Mount as `/` instead of isolated memory. Lua `store` stays separate. |
 | `--check` | `run` only. Offline validation of prompts, Plugins and supplied input before execution or journaling. Every linked prompt including the entry needs `runvil: 0`. |
-| `--offline` | Disable live inference and Brave search. Fresh runs get an empty catalog. |
+| `--offline` | Disable live inference, Brave search and outbound MCP calls. Fresh runs get an empty catalog. |
 | `--model <NAME>` | Override `RUNVIL_MODEL` and stored `default` with `endpoint/model`. |
 | `--role <ROLE=MODEL>` | Repeatable, e.g. `--role strong=anthropic/claude-opus-4-6`. |
 | `--no-keyring` | Use flags and environment only. |
@@ -152,6 +159,16 @@ Keys, roles and endpoints use the OS keyring or encrypted fallback `~/.runvil/cr
 
 ## Plugins, Web Search, Journal, and Inspection
 
+Install only trusted native Plugins. Every loaded Plugin can read the complete startup credentials. A directory of prompts never supplies libraries. Configure trusted locations at launch. MCP calls cannot add Plugin paths or change the daemon keyring policy.
+
+The outbound `mcp` Plugin uses `~/.runvil/mcp.json` or the file named by `RUNVIL_MCP_CONFIG`. This is separate from clients connecting to Agent. For example, configure a local server and an HTTP server with the following application file.
+
+```json
+{"mcpServers":{"notes":{"command":"notes-server","args":["--stdio"]},"issues":{"url":"https://example.org/mcp","headers":{"Authorization":"Bearer ${env:ISSUES_TOKEN}"}}}}
+```
+
+Use a direct executable, optional literal arguments, an optional fixed `cwd` and explicit `env` entries. Do not use shell command lines. The process receives only the configured environment. Connections and server state are shared by workspaces in this application. Use `runvil doc mcp` for the prelude.
+
 | Flag / Subcommand | Meaning |
 |---|---|
 | `--brave-key KEY`, `--search-rps RPS` | Direct search key and positive finite requests per second. |
@@ -185,7 +202,7 @@ Let cancellation finish. After interruption keep the database, `-wal` and `-shm`
 
 `runvil service install` accepts `--port`, `--search-rps` and `--no-keyring`, registers and starts a login service and prints client config. Use `service status`, `start`, `stop` or `uninstall`. Service commands accept `--json`.
 
-CLI and MCP direct Web searches share pacing per Brave key including retries (default 1 RPS; flags override `RUNVIL_SEARCH_RPS`). Changing root or rate preserves pending waits. Keys resolve from flags, `BRAVE_API_KEY`, then saved credentials. Trusted Plugins receiving the resource can read it. Rotation affects new jobs. Live continuation uses current credentials and the recorded deployment and rate unless you override the rate. Change deployment at record zero.
+CLI and MCP direct Web searches share pacing per Brave key including retries (default 1 RPS; flags override `RUNVIL_SEARCH_RPS`). Changing root or rate preserves pending waits. Keys resolve from flags, `BRAVE_API_KEY`, then saved credentials. Trusted Plugins receiving the resource can read it. The daemon snapshots credentials and role defaults at startup. Restart it to pick up changes. Live continuation uses current credentials and the recorded deployment and rate unless you override the rate. Change deployment at record zero.
 
 Choose one `.cursor/mcp.json` configuration:
 
@@ -199,6 +216,8 @@ Choose one `.cursor/mcp.json` configuration:
   ```
 
 ### Author and debug with MCP
+
+For a collection, read `runvil://docs/workspaces`. Create files with your editor, then call `runvil_open` with `directory`. Query the returned `workspace` with `runvil_get_workspace` for prompt names and properties. Pass that ID with `prompt` for check, run and replay. A closed, expired or foreign ID fails. Open again after edits. Use `runvil_close` to release a handle. Admitted jobs retain the old collection.
 
 1. Call `runvil_doc` for the index, then pass `{"topics":["engine/models"]}` or read `runvil://docs/engine/models`. Try `runvil://docs/model-card`, `runvil_models` and `runvil_check`.
 2. For `runvil_run`, pass `model` as `endpoint/model`, supply `roles`, use the daemon's configured bindings or set `offline: true`. Set `journal` to record. Required journals default to `RUNVIL_JOURNAL`, then workdir, prompt parent or daemon run directory. `:memory:` lasts one execution. Separate concurrent writers.

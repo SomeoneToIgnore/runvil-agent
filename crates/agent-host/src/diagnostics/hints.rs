@@ -455,13 +455,17 @@ fn build_runtime_fix_hint(error: &Error, offline: bool) -> String {
     match error.code {
         ErrorCode::RequirementsUnmet => {
             let reason = error.facts.get(&ErrorFact::Reason).and_then(Value::as_str);
-            if reason == Some("model_absent") {
+            if reason == Some("model_requirements") {
+                String::from(
+                    "Bind the reported role to a model that satisfies all linked prompts. Use `--role` or the workspace's `[models]` table and check the required context window.",
+                )
+            } else if reason == Some("model_absent") {
                 String::from(
                     "Use `runvil models` to find an available model and pass `--model <endpoint>/<model>` or bind the required role with `--role`.",
                 )
             } else {
                 String::from(
-                    "Place the plugin library in the prompt directory, `~/.runvil/plugins`, or the system Runvil plugins directory, pass `--plugins-dir <DIR>` / `--plugin <PATH>`, or remove unused entries from the prompt's `uses:` list.",
+                    "Check `plugins.enable` in the workspace and the application Plugin list. Install missing Plugins at startup with `--plugins-dir <DIR>` or `--plugin <PATH>`, or remove unused entries from `uses:`.",
                 )
             }
         }
@@ -494,7 +498,7 @@ fn build_runtime_fix_hint(error: &Error, offline: bool) -> String {
             "Check the tool's parameter schema and fix the argument table passed to `tools.call`.",
         ),
         ErrorCode::UnboundTool => String::from(
-            "Verify the tool ID (`pack/tool`) and ensure its plugin is in the prompt directory, `--plugins-dir <DIR>`, `~/.runvil/plugins`, the system Runvil plugins directory, or `--plugin <PATH>`.",
+            "Verify the tool ID (`pack/tool`) and ensure its plugin is in `--plugins-dir <DIR>`, `~/.runvil/plugins`, the system Runvil plugins directory, or `--plugin <PATH>`.",
         ),
         ErrorCode::OutOfScopeTool => String::from(
             "Offer the tool in the section with `tools.offer` before the model attempts to call it.",

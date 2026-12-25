@@ -40,6 +40,7 @@ pub struct JournalOptions {
 }
 
 pub(super) struct ReplayPreflight {
+    pub(super) playback: bool,
     pub(super) journal: Journal,
     pub(super) archived: Option<PromptDiscovery>,
     agent: Value,
@@ -157,7 +158,16 @@ pub(super) async fn load_replay_preflight(
     } else {
         Value::Null
     };
+    let playback = !replacement
+        && spec.fork_point == ForkPoint::PauseOrEnd
+        && matches!(
+            parent_info.status,
+            runvil_journal::RunStatus::Completed
+                | runvil_journal::RunStatus::Failed
+                | runvil_journal::RunStatus::Canceled
+        );
     Ok(ReplayPreflight {
+        playback,
         journal,
         archived,
         agent,

@@ -338,3 +338,64 @@ fn keyless_loopback_model_calls_brave_search_in_models_loop() {
     server.stop();
     brave.stop();
 }
+
+#[test]
+fn workspace_roles_cover_unexecuted_grandchildren_and_ignore_unlinked_prompts() {
+    let dir = TempDir::new().unwrap();
+    let write = |name: &str, requirements: &str| {
+        fs::write(dir.path().join(format!("{name}.md")), format!(
+            "---\nrunvil: 0\nname: {name}\ndescription: Window check\n{requirements}\n---\n\n## Run\n\n```lua\nreturn 'no inference'\n```\n"
+        )).unwrap();
+    };
+    write("main", "prompts: [child.md]");
+    write("child", "prompts: [leaf.md]");
+    write("unlinked", "models:\n  strong:\n    min_context: 900000");
+    fs::write(
+        dir.path().join("runvil.toml"),
+        "[models]\ndefault = \"openai/gpt-5\"\nstrong = \"openai/gpt-5\"\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+    let run = |minimum| {
+        write(
+            "leaf",
+            &format!("models:\n  strong:\n    min_context: {minimum}"),
+        );
+        isolated_bin(dir.path())
+            .current_dir(dir.path())
+            .env("OPENAI_API_KEY", "unused")
+            .env("RUNVIL_MODEL", "unknown/overridden")
+            .env("RUNVIL_MCP_CONFIG", dir.path().join("mcp.json"))
+            .env_remove("RUNVIL_JOURNAL")
+            .args([
+                "--workspace",
+                ".",
+                "main.md",
+                "--no-keyring",
+                "--no-user-plugins",
+                "--no-system-plugins",
+            ])
+            .output()
+            .unwrap()
+    };
+    let exact = run(400_000);
+    assert!(exact.status.success(), "{exact:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&exact.stdout).trim(),
+        "no inference"
+    );
+    let small = run(400_001);
+    assert!(!small.status.success());
+    let report = String::from_utf8_lossy(&small.stderr);
+    for expected in [
+        "requirements_unmet",
+        "leaf.md",
+        "strong",
+        "400001",
+        "400000",
+        "--role",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
+    assert!(!report.contains("--plugin"));
+}

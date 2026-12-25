@@ -23,17 +23,19 @@ use crate::redact::Redactor;
 
 /// Process-wide shared runtime state hoisted across concurrent
 /// [`crate::execute_shared`] prompt runs:
-/// - Loaded Plugins and approved selections. Hosts are private unless the
-///   application explicitly opens a scope with [`Self::open_host_scope`].
+/// - After [`Self::start`], standalone requests share a default Host and each
+///   open workspace retains its own Host. Unstarted callers can opt into
+///   shared attachments with [`Self::open_host_scope`].
 /// - One direct broker for the current defaults. Overrides and replay share
 ///   its HTTP connections and credential-scoped pacing through [`BrokerPool`].
-/// - The loaded Web Plugin shares search connections and pacing by Brave
-///   key. Each run supplies its own resource to the Plugin.
+/// - A started application shares Plugin instances and credentials across Hosts.
+///   Workspaces restrict access when they attach. Each run gets its own catalog.
 /// - In-process active SQLite journal path guard preventing intra-process
 ///   lock races when two concurrent runs target the same journal file.
 #[derive(Clone, Default)]
 pub struct SharedRuntime {
     pub(super) plugins: Arc<PluginSets>,
+    pub(super) application: Option<Arc<super::workspace::Application>>,
     pub(super) scope: Option<Arc<HostScopeId>>,
     pub(super) credentials: Option<CredentialPolicy>,
     pub(super) pool: BrokerPool,

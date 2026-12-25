@@ -1,6 +1,6 @@
 # Developing Runvil Agent
 
-For Agent-only changes, use ordinary Cargo commands. They use the Git revisions pinned in `Cargo.toml` and `Cargo.lock`.
+The current Plugin API migration uses the sibling paths below. Ordinary Cargo commands use those paths and the tracked lockfile. Keep the checkouts together until published revisions are available.
 
 ## Check the whole ecosystem
 
@@ -11,6 +11,7 @@ runvil-agent/
 runvil-cloud-providers/
 runvil-core/
 runvil-plugin-api/
+runvil-plugin-mcp/
 runvil-plugin-bashkit/
 runvil-plugin-std/
 runvil-plugin-urls/
@@ -26,13 +27,13 @@ cargo local-test-all
 cargo local-clippy-all
 ```
 
-Each command runs Cargo in all eight workspaces with their default features. Check and Clippy cover all targets. The [Rust runner](tools/local/src/main.rs) reports failures by repository, continues through the remaining workspaces and returns a failing exit status if any failed.
+Each command runs Cargo in all nine workspaces with their default features. Check and Clippy cover all targets. The [Rust runner](tools/local/src/main.rs) reports failures by repository, continues through the remaining workspaces and returns a failing exit status if any failed.
 
 On the first ecosystem run and whenever a workspace's tracked `Cargo.lock` changes, the runner copies that lockfile to `target/local/Cargo.lock` before applying sibling patches. This keeps unrelated dependencies on their pinned versions when compatible. Later runs reuse the development lockfile.
 
 - `runvil-plugin-api` supplies the local SDK and system bindings to Core and the plugins.
 - `runvil-core` supplies the engine and client. Web and Agent use the same local client.
-- `runvil-plugin-std`, `runvil-plugin-urls` and `runvil-plugin-web` run their own suites as well as participating in Agent integration.
+- `runvil-plugin-mcp`, `runvil-plugin-std`, `runvil-plugin-urls` and `runvil-plugin-web` run their own suites as well as participating in Agent integration.
 - `runvil-plugin-bashkit` builds and tests against the local SDK even while Agent has it disabled.
 - `runvil-cloud-providers` builds and tests the model catalog independently. Testing the generator does not publish a catalog or test how Agent consumes new metadata.
 - `runvil-agent` tests the application with its active local dependencies.
@@ -41,7 +42,7 @@ The `runvil` installer and website, the `runvil-docs` guide and `runvil-design` 
 
 ## Work on Agent with local dependencies
 
-For a faster loop, run just the Agent workspace from the same directory. This needs Core, Plugin API, Std, URLs and Web.
+For a faster loop, run just the Agent workspace from the same directory. This needs Core, Plugin API, MCP, Std, URLs and Web.
 
 ```sh
 cargo local-check
@@ -61,6 +62,10 @@ cargo tree --config .cargo/local.toml
 ```
 
 Look for sibling paths next to Runvil packages. If you see a Git revision instead, check the patch URL, package name and version requirement. The ecosystem runner checks for Runvil Git dependencies before building. When adding a dependency, put its patch in the configuration used by its consumers: [Plugin API](.cargo/local-api.toml), [Web](.cargo/local-web.toml) or [Agent](.cargo/local.toml). Agent includes Web's configuration, which includes the API patches.
+
+## Check the two MCP transports
+
+Build the debug Agent here and the library under `../runvil-plugin-mcp` with `cargo build --locked` in each checkout. Run `python ../runvil-plugin-mcp/tests/transports.py -v`. The local fixtures check both a linked and dynamically loaded client. Finish compiling the executable before starting this test on Windows.
 
 ## Verify the pinned build
 

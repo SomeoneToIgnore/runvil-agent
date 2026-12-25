@@ -339,7 +339,7 @@ async fn tool_schemas_are_sorted_flat_annotated_and_resources_render() {
     .await;
     let tools_val: Value = serde_json::from_str(&raw).expect("tools");
     let tools = tools_val["result"]["tools"].as_array().expect("arr");
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 12);
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().expect("n"))
@@ -541,8 +541,7 @@ fn assert_job_routes(requests: &[String]) {
         "stored".into(),
         ("openai", Some(STORED_OPENAI_KEY), "probe"),
     );
-    expected.insert("environment".into(), ("openai", None, "probe"));
-    expected.insert("after".into(), ("custom", Some(ROTATED_KEY), "pro"));
+    expected.insert("after".into(), ("custom", Some(ORIGINAL_KEY), "pro"));
     assert_eq!(requests.len(), expected.len());
     for request in requests {
         let (headers, body) = request.split_once("\r\n\r\n").expect("HTTP request");
@@ -803,6 +802,10 @@ async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_
         args["prompt"] = json!(prompt);
         args["wait_seconds"] = json!(30);
         let value = call_tool(&client, &handle, &sid, id, "runvil_run", args).await;
+        if id == 201 {
+            assert_eq!(value["result"]["structuredContent"]["code"], "cli.usage");
+            continue;
+        }
         assert_eq!(
             value["result"]["structuredContent"]["output"], "LLM_OK",
             "{value}"
@@ -836,10 +839,7 @@ fn assert_brave_sends(calls: &[(Instant, String)]) {
                     .then(|| value.trim())
             })
             .collect();
-        let expected = match params["q"].as_ref() {
-            "next" | "rejected" => BRAVE_B,
-            _ => BRAVE_A,
-        };
+        let expected = BRAVE_A;
         assert!(
             matches!(tokens.as_slice(), [token] if *token == expected),
             "unexpected credential on send {i}: {}",
@@ -851,12 +851,12 @@ fn assert_brave_sends(calls: &[(Instant, String)]) {
                 .any(|line| line.to_ascii_lowercase().starts_with("authorization:"))
         );
     }
-    assert_eq!(calls.len(), 8);
+    assert_eq!(calls.len(), 9);
     queries[..5].sort_unstable();
     assert_eq!(
         queries,
         [
-            "job2", "job3", "job4", "job5", "job6", "again", "next", "rejected"
+            "job2", "job3", "job4", "job5", "job6", "again", "next", "rejected", "removed"
         ]
     );
     // Allow loopback scheduling jitter, but catch both bursts and the 1 RPS default.
@@ -998,12 +998,20 @@ async fn five_search_only_jobs_share_brave_spacing_and_pin_credentials() {
         "{next}"
     );
     assert_search_error(&run(9, "rejected", false).await, "403");
-    let missing = "the host offers no web search";
-    assert_search_error(&run(10, "environment", true).await, missing);
+    assert_eq!(
+        run(10, "environment", true).await["result"]["structuredContent"]["code"],
+        "cli.usage"
+    );
     assert!(store.remove("brave").expect("remove Brave key"));
-    assert_search_error(&run(11, "removed", false).await, missing);
+    assert_eq!(
+        run(11, "removed", false).await["result"]["structuredContent"]["output"],
+        "removed"
+    );
     std::fs::write(creds.join("credentials.vault.toml"), "[").expect("break vault");
-    assert_search_error(&run(12, "environment", true).await, missing);
+    assert_eq!(
+        run(12, "environment", true).await["result"]["structuredContent"]["code"],
+        "cli.usage"
+    );
     handle.shutdown().await;
     brave.stop();
     assert_brave_sends(&calls.lock().expect("search log"));
@@ -1291,5 +1299,100 @@ async fn sse_progress_notifications_are_monotonic_and_precede_final_response() {
     }
     assert!(saw_final, "missing final JSON-RPC response frame");
 
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn documented_workspace_is_session_bound_immutable_and_optional() {
+    let handle = start_server(ServeOptions {
+        port: 0,
+        no_keyring: true,
+        publish_daemon_file: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let client = loopback_client();
+    let (sid, init) = init_session(&client, &handle).await;
+    let (other, _) = init_session(&client, &handle).await;
+    assert!(init.to_string().contains("runvil_get_workspace"));
+    let call = |id, name, args| call_tool(&client, &handle, &sid, id, name, args);
+    let index = call(2, "runvil_doc", json!({})).await;
+    assert!(index.to_string().contains("workspaces"));
+    let topic = call(3, "runvil_doc", json!({"topics":["workspaces"]})).await;
+    let docs = topic["result"]["structuredContent"]["markdown"]
+        .as_str()
+        .unwrap();
+    let dir = TempDir::new().unwrap();
+    for (name, block) in ["main.md", "hello.md"]
+        .into_iter()
+        .zip(docs.split("\x60\x60\x60\x60markdown\n").skip(1))
+    {
+        std::fs::write(
+            dir.path().join(name),
+            block.split("\x60\x60\x60\x60").next().unwrap(),
+        )
+        .unwrap();
+    }
+    let opened = call(4, "runvil_open", json!({"directory":dir.path()})).await;
+    let id = opened["result"]["structuredContent"]["workspace"]
+        .as_str()
+        .unwrap();
+    let key = json!({"workspace":id});
+    let info = call(5, "runvil_get_workspace", key.clone()).await;
+    let properties = &info["result"]["structuredContent"];
+    assert_eq!(properties["prompts"], json!(["hello.md", "main.md"]));
+    assert!(properties["config"].is_null());
+    assert_eq!(properties["workspace"], id);
+    let foreign = call_tool(
+        &client,
+        &handle,
+        &other,
+        6,
+        "runvil_get_workspace",
+        key.clone(),
+    )
+    .await;
+    assert_eq!(
+        foreign["result"]["structuredContent"]["code"],
+        "workspace.unknown"
+    );
+    let args = json!({"workspace":id,"prompt":"main.md"});
+    let checked = call(7, "runvil_check", args).await;
+    assert_eq!(
+        checked["result"]["structuredContent"]["included_prompts"], 1,
+        "{checked}"
+    );
+    let source = std::fs::read_to_string(dir.path().join("hello.md")).unwrap();
+    std::fs::write(dir.path().join("hello.md"), "broken").unwrap();
+    let invalid = call(
+        8,
+        "runvil_run",
+        json!({"workspace":id,"prompt":"../main.md","offline":true}),
+    )
+    .await;
+    assert_eq!(invalid["result"]["isError"], true);
+    let result = call(
+        9,
+        "runvil_run",
+        json!({"workspace":id,"prompt":"main.md","offline":true}),
+    )
+    .await;
+    assert_eq!(
+        result["result"]["structuredContent"]["output"], "hello",
+        "{result}"
+    );
+    let closed = call(10, "runvil_close", key.clone()).await;
+    assert_eq!(closed["result"]["structuredContent"]["closed"], true);
+    let stale = call(11, "runvil_get_workspace", key).await;
+    assert_eq!(
+        stale["result"]["structuredContent"]["code"],
+        "workspace.unknown"
+    );
+    let inline = call(12, "runvil_run", json!({"source":source,"offline":true})).await;
+    assert_eq!(
+        inline["result"]["structuredContent"]["output"], "hello",
+        "{inline}"
+    );
     handle.shutdown().await;
 }

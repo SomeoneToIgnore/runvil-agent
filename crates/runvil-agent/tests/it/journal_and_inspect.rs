@@ -286,7 +286,8 @@ async fn direct_brave_replay_defers_credentials_and_pins_deployment_and_rate() {
         assert_eq!(agent["routes"]["brave"]["origin"], origin);
         rates.push(agent["activation"]["search_rps"].as_f64().unwrap());
     }
-    assert_eq!(rates, [5.0, 5.0, 5.0, 8.0, 5.0, 5.0]);
+    // A rejected live credential snapshot fails before publishing a child run.
+    assert_eq!(rates, [5.0, 5.0, 5.0, 8.0, 5.0]);
 }
 
 #[test]

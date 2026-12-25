@@ -28,8 +28,8 @@ pub(super) struct CredentialPolicy {
 }
 
 impl SharedRuntime {
-    /// Configure the credential source for jobs on this clone. Opening the
-    /// store is deferred until a fresh catalog or a live service needs it.
+    /// Select the credential store before [`Self::start`]. A started application
+    /// retains its snapshot for its entire lifetime, including cloned handles.
     #[must_use]
     pub fn with_run_credentials(mut self, no_keyring: bool, vault: Option<PathBuf>) -> Self {
         self.credentials = Some(CredentialPolicy { no_keyring, vault });
@@ -86,13 +86,23 @@ impl SharedRuntime {
         }
     }
 
-    async fn resolve_options(
+    pub(super) async fn resolve_options(
         &self,
         mut options: ModelOptions,
         mut redactor: Redactor,
     ) -> Result<ModelOptions, Error> {
         if options.offline {
             return Ok(options);
+        }
+        if let Some(app) = &self.application {
+            let mut snapshot = app.model.clone();
+            snapshot.role_models = options.role_models;
+            snapshot.model = options.model;
+            if snapshot.model.is_some() || app.model.model.is_some() {
+                snapshot.stored_role_models.remove("default");
+            }
+            snapshot.search_rps = options.search_rps.or(snapshot.search_rps);
+            return Ok(snapshot);
         }
         let Some(policy) = self.credentials.clone() else {
             options.capture_brave_env(broker::non_empty_env);
@@ -365,6 +375,9 @@ impl LiveServices for Services {
     fn prepare_tool<'a>(&'a self, tool: &'a ToolId) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             self.continuation.check(&[tool.pack()])?;
+            if self.options.offline && tool.pack().to_string() == "mcp" {
+                return Err(Error::unavailable());
+            }
             if tool.to_string() == "web/search" {
                 self.search
                     .get_or_init(|| self.web_search())
@@ -404,6 +417,16 @@ impl Vfs for Workdir {
 
 pub(super) fn vfs(env: &ExecEnv) -> Result<VfsRef, Error> {
     let path = &env.request.workdir;
+    if let Some(parent) = &env.jstate.pinned
+        && parent.agent["policy"]["workspace"] != super::workspace::grants(&env.request.origin)
+    {
+        return Err(conflict("workspace permissions changed"));
+    }
+    if let super::Origin::Workspace(ws) = &env.request.origin
+        && let Some(vfs) = ws.vfs(path.as_deref())?
+    {
+        return Ok(vfs);
+    }
     if let Some(parent) = &env.jstate.pinned
         && (path.is_some() || parent.agent["policy"]["vfs"] == "workdir")
     {

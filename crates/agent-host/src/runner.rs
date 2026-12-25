@@ -6,6 +6,8 @@ mod live;
 mod metadata;
 mod output;
 mod plugin_sets;
+mod workspace;
+pub use workspace::{FileGrants, Origin, Startup, Workspace, WorkspaceInfo};
 #[cfg(test)]
 mod routing_tests;
 
@@ -53,6 +55,8 @@ pub(crate) const CHECKPOINT_PENDING: &str =
 /// Request parameters for executing, checking, or replaying a Runvil prompt.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RunRequest {
+    /// How to interpret the prompt name. The default is an ordinary file.
+    pub origin: Origin,
     /// Entry `.md` prompt path (`Some` on `run`; optional override on `replay`).
     pub prompt: Option<PathBuf>,
     /// Validate prompts (including their versions), plugins, and input without running.
@@ -450,58 +454,83 @@ impl SharedRuntime {
         let redactor = Redactor::from_env(None);
         self.check_scope()
             .map_err(|error| parse_failure(error, redactor.clone(), String::new(), true))?;
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let discovered = discover_plugins(&PluginSearchConfig {
-            prompt_dir: Some(cwd),
-            cli_dirs: plugins.dirs.clone(),
-            cli_files: plugins.files.clone(),
-            user_dir: default_user_plugin_dir(),
-            system_dir: sys::default_system_plugin_dir(),
-            allow_user_dir: !plugins.no_user && !plugins.no_default,
-            allow_system_dir: !plugins.no_system && !plugins.no_default,
-            allow_builtins: !plugins.no_default,
-        })
-        .map_err(|error| {
-            HostFailure::new(
-                HostError::Plugin {
-                    error: Box::new(error),
-                    notes: Vec::new(),
-                    extra_facts: Vec::new(),
-                },
-                redactor.clone(),
-                String::new(),
-                true,
-            )
-        })?;
-        let approved = Selection::new(discovered.files, discovered.load_builtins)
-            .and_then(|selection| self.plugins.select(&selection, true))
-            .map_err(|errors| {
+
+        let approved = if let Some(app) = &self.application {
+            app.approved.clone()
+        } else {
+            let discovered = discover_plugins(&PluginSearchConfig {
+                prompt_dir: None,
+                cli_dirs: plugins.dirs.clone(),
+                cli_files: plugins.files.clone(),
+                user_dir: default_user_plugin_dir(),
+                system_dir: sys::default_system_plugin_dir(),
+                allow_user_dir: !plugins.no_user && !plugins.no_default,
+                allow_system_dir: !plugins.no_system && !plugins.no_default,
+                allow_builtins: !plugins.no_default,
+            })
+            .map_err(|error| {
                 HostFailure::new(
-                    plugin_failure(errors, None),
+                    HostError::Plugin {
+                        error: Box::new(error),
+                        notes: Vec::new(),
+                        extra_facts: Vec::new(),
+                    },
                     redactor.clone(),
                     String::new(),
                     true,
                 )
             })?;
-        let scopes: Vec<HelpScope<'_>> =
-            topics.iter().map(|t| HelpScope::from(t.as_str())).collect();
-        let markdown = approved.set.help(&scopes).map_err(|error| {
-            let error = if error.code == ErrorCode::InvalidValue {
-                with_fact(error, ErrorFact::Reason, "help_scope")
-            } else {
-                error
-            };
-            HostFailure::new(
-                HostError::Parse {
-                    error: Box::new(error),
-                    notes: Vec::new(),
-                    extra_facts: Vec::new(),
-                },
-                redactor,
-                String::new(),
-                true,
-            )
-        })?;
+            Selection::new(discovered.files, discovered.load_builtins)
+                .and_then(|selection| selection.install(serde_json::Map::default()))
+                .map_err(|errors| {
+                    HostFailure::new(
+                        plugin_failure(errors, None),
+                        redactor.clone(),
+                        String::new(),
+                        true,
+                    )
+                })?
+        };
+        let all = topics.iter().any(|t| t == "all");
+        let index = topics.is_empty() || topics.iter().any(|t| t == "index");
+        let scopes: Vec<_> = topics
+            .iter()
+            .filter(|t| !matches!(t.as_str(), "cli" | "workspaces"))
+            .map(|t| HelpScope::from(t.as_str()))
+            .collect();
+        let mut markdown = if scopes.is_empty() && !index {
+            String::new()
+        } else {
+            approved.set.help(&scopes).map_err(|error| {
+                let error = if error.code == ErrorCode::InvalidValue {
+                    with_fact(error, ErrorFact::Reason, "help_scope")
+                } else {
+                    error
+                };
+                HostFailure::new(
+                    HostError::Parse {
+                        error: Box::new(error),
+                        notes: Vec::new(),
+                        extra_facts: Vec::new(),
+                    },
+                    redactor,
+                    String::new(),
+                    true,
+                )
+            })?
+        };
+        if index {
+            markdown.push_str("\n- `runvil/cli` (documentation only) — use `cli` for commands and flags.\n- `workspaces` — create a directory of prompts and open, query, check, run or close it with MCP.\n");
+        }
+        if all || topics.iter().any(|t| t == "cli") {
+            markdown.push_str(if all { "\n### " } else { "\n# " });
+            markdown.push_str("`runvil/cli` (documentation only)\n\n");
+            markdown.push_str(include_str!("../../../docs/cli.md"));
+        }
+        if all || topics.iter().any(|t| t == "workspaces") {
+            markdown.push('\n');
+            markdown.push_str(include_str!("../../../docs/workspaces.md"));
+        }
         Ok(markdown.split_inclusive('\n').map(pack_heading).collect())
     }
 
@@ -522,7 +551,7 @@ impl SharedRuntime {
     }
 }
 
-/// The CLI Pack exists only while rendering help. Older Harness versions
+/// CLI documentation exists only while rendering help. Older Harness versions
 /// also print scalar declarations, but prompt frontmatter requires a list.
 fn pack_heading(line: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
@@ -599,7 +628,7 @@ async fn execute_with_hooks(
 
 async fn prepare_host_and_env(
     mut request: RunRequest,
-    hooks: SharedHooks,
+    mut hooks: SharedHooks,
 ) -> Result<(Arc<Host>, ExecEnv), HostFailure> {
     let mut redactor = hooks
         .progress
@@ -650,16 +679,38 @@ async fn prepare_host_and_env(
         None => (None, None),
     };
 
-    let archived = replay_preflight
+    let mut archived = replay_preflight
         .as_mut()
         .and_then(|pre| pre.archived.take());
     if let Some(preflight) = &replay_preflight {
         preflight.constrain_plugins(&mut request.plugins);
     }
+    if hooks.runtime.application.is_none()
+        && hooks.runtime.credentials.is_some()
+        && replay_preflight.is_some()
+    {
+        let startup = if offline || replay_preflight.as_ref().is_some_and(|p| p.playback) {
+            Startup::Offline
+        } else {
+            Startup::Continuation
+        };
+        hooks.runtime = hooks
+            .runtime
+            .start(request.plugins.clone(), request.model.clone(), startup)
+            .await
+            .map_err(|error| {
+                parse_failure(error, redactor.clone(), initial_display.clone(), offline)
+            })?;
+    }
+    let app = hooks.runtime.application.as_deref();
+    if let Err(error) = workspace::resolve(&hooks.runtime, &mut request, &mut archived).await {
+        return Err(parse_failure(error, redactor, initial_display, offline));
+    }
     let prompt_display = archived
         .as_ref()
         .map_or(initial_display, |a| a.prompt_display.clone());
     let (discovery, discovered_plugins) = match discover_all(
+        app.is_some(),
         request.prompt.clone(),
         archived,
         request.include_dirs.clone(),
@@ -696,11 +747,7 @@ async fn assemble_host(
     let offline = request.model.offline;
     let mut warnings = discovery.warnings.clone();
     warnings.extend(discovered_plugins.warnings.clone());
-    let raw_model = request
-        .model
-        .model
-        .clone()
-        .or_else(|| broker::non_empty_env("RUNVIL_MODEL"));
+    let raw_model = hooks.runtime.default_model(&request.model);
     let jstate = match prepare_journal_state(
         &request,
         &discovery,
@@ -725,9 +772,24 @@ async fn assemble_host(
         }
     };
 
-    let searched_plugin_dirs = discovered_plugins.searched_dirs;
+    let searched_plugin_dirs = hooks
+        .runtime
+        .application
+        .as_ref()
+        .map_or(discovered_plugins.searched_dirs, |app| {
+            app.searched_dirs.clone()
+        });
     let runtime = hooks.runtime.clone();
+    let origin = request.origin.clone();
     let (host, plugins) = match tokio::task::spawn_blocking(move || {
+        if let Some(app) = runtime.application {
+            let host = if let Origin::Workspace(ws) = origin {
+                ws.host()
+            } else {
+                app.host.clone()
+            };
+            return Ok((host, app.approved.clone()));
+        }
         let selection = Selection::new(discovered_plugins.files, discovered_plugins.load_builtins)?;
         runtime.host_for(&selection)
     })
@@ -795,6 +857,7 @@ async fn drop_host(host: Arc<Host>, mode: HostDropMode) {
 }
 
 async fn discover_all(
+    installed: bool,
     prompt: Option<PathBuf>,
     archived: Option<PromptDiscovery>,
     include_dirs: Vec<PathBuf>,
@@ -810,8 +873,19 @@ async fn discover_all(
                     extra_facts: Vec::new(),
                 })?,
         };
+        if installed {
+            return Ok((
+                discovery,
+                DiscoveredPlugins {
+                    files: Vec::new(),
+                    searched_dirs: Vec::new(),
+                    warnings: Vec::new(),
+                    load_builtins: false,
+                },
+            ));
+        }
         let discovered = discover_plugins(&PluginSearchConfig {
-            prompt_dir: discovery.prompt_dir.clone(),
+            prompt_dir: None,
             cli_dirs: plugins.dirs,
             cli_files: plugins.files,
             user_dir: default_user_plugin_dir(),
@@ -1097,9 +1171,12 @@ async fn build_run_setup(
         )
     })?;
 
-    let resources = routing
-        .resources()
-        .map_err(|error| plugin_failure(vec![error], Some(&env.assets.discovery)))?;
+    let resources = if env.hooks.runtime.application.is_some() {
+        Ok(runvil::harness::HostResources::new())
+    } else {
+        routing.resources()
+    }
+    .map_err(|error| plugin_failure(vec![error], Some(&env.assets.discovery)))?;
     let (routes, search_rps) = routing.metadata();
     if let Some(session) = &env.jstate.session {
         let metadata = metadata::snapshot(env, routes, search_rps);
@@ -1152,6 +1229,14 @@ async fn build_run_setup(
     let setup = routing
         .setup(env.jstate.session.as_ref(), recorder, args_json)
         .map_err(|error| enrich_parse_error(error, &env.assets.discovery, &[], &[]))?;
+    let setup = if env.request.model.offline
+        && env.jstate.pinned.is_none()
+        && env.hooks.runtime.application.is_some()
+    {
+        setup.live_services(Arc::new(workspace::Offline))
+    } else {
+        setup
+    };
     Ok((setup.vfs(vfs).resources(resources), trace_recorder))
 }
 

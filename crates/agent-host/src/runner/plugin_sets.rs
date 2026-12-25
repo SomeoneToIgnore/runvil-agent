@@ -26,6 +26,47 @@ pub(super) struct Selection {
 }
 
 impl Selection {
+    pub(super) fn install(
+        &self,
+        credentials: serde_json::Map<String, Value>,
+    ) -> Result<Arc<Approved>, Vec<Error>> {
+        let mut builder = PluginSet::builder().with_credentials(credentials);
+        let mut paths = BTreeSet::new();
+        for file in &self.files {
+            if !paths.insert(&file.path) {
+                return Err(vec![Error::setup("plugins", "duplicate Plugin path")]);
+            }
+            builder = builder.with_plugin_file(&file.path);
+        }
+        if self.load_builtins {
+            builder = builder
+                .with_plugin(runvil_plugin_sdk::entry::<std_plugin::Std>)
+                .with_plugin(runvil_plugin_sdk::entry::<web_plugin::Web>)
+                .with_plugin(runvil_plugin_sdk::entry::<urls_plugin::Urls>)
+                .with_plugin(runvil_plugin_sdk::entry::<lexical_plugin::Lexical>)
+                .with_plugin(runvil_plugin_sdk::entry::<mcp_plugin::Mcp>);
+        }
+        let (set, reports) = builder.build();
+        let (active, warnings, approvals) = inspect_reports(&reports, self, false)?;
+        let stateless_slots = set
+            .plugins()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                matches!(p.source(), PluginSource::Linked)
+                    && matches!(p.name(), "std" | "web" | "urls" | "lexical")
+            })
+            .map(|(slot, _)| slot)
+            .collect();
+        Ok(Arc::new(Approved {
+            set,
+            stateless_slots,
+            active,
+            approvals,
+            warnings,
+        }))
+    }
+
     // Discovery has already applied the allowlist and assigned precedence.
     // Open the same canonical path that we use for the cache key.
     pub(super) fn new(

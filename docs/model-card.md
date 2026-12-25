@@ -1,5 +1,7 @@
 # Operating `runvil` (Model Entry Card)
 
+For one file pass `prompt` to `runvil_run`. For inline Markdown pass `source` alone or pipe it to `runvil -`. For a collection, read `runvil_doc` with `{"topics":["workspaces"]}` or `runvil doc workspaces`. Save the Markdown files, then call `runvil_open` with `directory`. Pass the returned `workspace` to `runvil_get_workspace`. Send that same ID and a listed `prompt` to both `runvil_check` and `runvil_run`. Finish with `runvil_close`. A CLI invocation can use `runvil --workspace ./greetings main.md --offline`.
+
 Use `runvil --version` or `runvil -V` to check the Agent version and UTC build time. MCP clients can read both in `serverInfo.version` and the `runvil_doc` tool description.
 
 Save as `hello.md`.

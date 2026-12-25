@@ -1,4 +1,4 @@
-//! MCP tool catalog (9 deterministically sorted tools with flat <5 KB schemas
+//! MCP tool catalog (12 deterministically sorted tools with flat <5 KB schemas
 //! and explicit `ToolAnnotations`) and tool execution handlers.
 
 use std::collections::BTreeMap;
@@ -24,7 +24,12 @@ const DEFAULT_WAIT_SECONDS: u64 = 25;
 const MAX_WAIT_SECONDS: u64 = 120;
 
 /// Context shared across tool calls inside one daemon process.
+mod workspaces;
+
+#[derive(Clone)]
 pub(crate) struct ToolContext {
+    pub(crate) session: Option<crate::protocol::SessionRecord>,
+    pub(crate) origin: agent_host::Origin,
     // Detached jobs can outlive a transport session. Share approved Plugins
     // across calls but give each check and job its own Host.
     pub(crate) runtime: SharedRuntime,
@@ -35,11 +40,8 @@ pub(crate) struct ToolContext {
 }
 
 impl ToolContext {
-    fn run_runtime(&self, args: &Map<String, Value>) -> SharedRuntime {
-        let no_keyring = self.no_keyring || optional_bool(args, "no_keyring").unwrap_or(false);
-        self.runtime
-            .clone()
-            .with_run_credentials(no_keyring, self.credentials_dir.clone())
+    fn run_runtime(&self, _args: &Map<String, Value>) -> SharedRuntime {
+        self.runtime.clone()
     }
 
     fn open_store(&self) -> CredentialStore {
@@ -77,7 +79,18 @@ impl ToolOutcome {
     }
 }
 
-/// Returns the 9 Runvil MCP tools in deterministic alphabetical order.
+fn workspace_id_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "workspace": { "type": "string", "description": "Exact workspace ID returned by runvil_open in this session." }
+        },
+        "required": ["workspace"],
+        "additionalProperties": false
+    })
+}
+
+/// Returns the 12 Runvil MCP tools in deterministic alphabetical order.
 /// Every schema stays flat (<5 KB), has zero `$defs`/`$ref`/`anyOf`/`oneOf`,
 /// omits optional fields from `required`, and populates all 4 `ToolAnnotations`.
 #[must_use]
@@ -105,17 +118,14 @@ pub(crate) fn list_tools() -> Value {
                 json!({
                     "type": "object",
                     "properties": {
-                        "prompt": { "type": "string", "description": "Path to the entry Runvil .md prompt file." },
+                        "prompt": { "type": "string", "description": "File path or exact indexed filename with workspace. Omit when using source." },
                         "workdir": { "type": "string", "description": "Optional base directory for resolving relative paths." },
                         "input": { "description": "Optional inline text or JSON object argument to validate against args: schema." },
                         "include_dirs": { "type": "array", "items": { "type": "string" }, "description": "Additional prompt search directories for prompts: includes." },
-                        "plugins_dir": { "type": "array", "items": { "type": "string" }, "description": "Additional C-ABI plugin directories." },
-                        "no_user_plugins": { "type": "boolean", "description": "Skip ~/.runvil/plugins discovery." },
-                        "no_system_plugins": { "type": "boolean", "description": "Skip system Runvil plugins directory." }
-                    },
-                    "required": ["prompt"]
+                    }
                 }),
             ),
+            tool_def("runvil_close","Close Workspace","Release a workspace ID. Admitted jobs continue. Use runvil_cancel to stop a job.",ToolProfile::Workspace,workspace_id_schema()),
             tool_def(
                 "runvil_continue",
                 "Continue Paused Run",
@@ -126,7 +136,7 @@ pub(crate) fn list_tools() -> Value {
             tool_def(
                 "runvil_doc",
                 "Read Runvil Docs",
-                &format!("Runvil {}. Read Markdown help. Omit topics for the index. The quick-start card is a separate resource at runvil://docs/model-card.", agent_host::DISPLAY_VERSION),
+                &format!("Runvil {}. Read Markdown help. Omit topics for the index. Read workspaces to create and run a collection. The quick-start card is a separate resource at runvil://docs/model-card.", agent_host::DISPLAY_VERSION),
                 hints_read_local(),
                 json!({
                     "type": "object",
@@ -135,6 +145,7 @@ pub(crate) fn list_tools() -> Value {
                     }
                 }),
             ),
+            tool_def("runvil_get_workspace","Get Workspace","Read an open snapshot. Returns prompts, directory, config, models, plugins, packs, MCP servers and file permissions. Use a listed prompt with this workspace.",hints_read_local(),workspace_id_schema()),
             tool_def(
                 "runvil_inspect",
                 "Inspect Job or Journal Run",
@@ -155,6 +166,9 @@ pub(crate) fn list_tools() -> Value {
                     }
                 }),
             ),
+            tool_def("runvil_open","Open Workspace","Open an existing directory of Markdown prompts and optional runvil.toml. Read runvil_doc topic workspaces. Returns workspace and prompts for this session.",ToolProfile::Workspace,json!({
+                "type":"object","properties":{"directory":{"type":"string","description":"Directory containing .md prompts."}},"required":["directory"],"additionalProperties":false
+            })),
             tool_def(
                 "runvil_replay",
                 "Prefix-Replay Recorded Run",
@@ -165,7 +179,7 @@ pub(crate) fn list_tools() -> Value {
             tool_def(
                 "runvil_run",
                 "Run Runvil Prompt",
-                "Execute a .md prompt. Set journal to record it. Returns a job_id if still running after wait_seconds (default 25).",
+                "Execute a file, source or workspace prompt. Set journal to record it. Returns a job_id if still running after wait_seconds (default 25).",
                 hints_run_workflow(),
                 run_schema(),
             ),
@@ -182,6 +196,7 @@ pub(crate) fn list_tools() -> Value {
 
 #[derive(Clone, Copy)]
 enum ToolProfile {
+    Workspace,
     ReadLocal,
     ReadNetwork,
     RunWorkflow,
@@ -196,6 +211,7 @@ fn tool_def(
     input_schema: Value,
 ) -> Value {
     let (read_only, destructive, idempotent, open_world) = match profile {
+        ToolProfile::Workspace => (false, false, false, false),
         ToolProfile::ReadLocal => (true, false, true, false),
         ToolProfile::ReadNetwork => (true, false, true, true),
         ToolProfile::RunWorkflow => (false, false, false, true),
@@ -217,7 +233,17 @@ fn tool_def(
             "openWorldHint": open_world,
         }),
     );
-    obj.insert(String::from("inputSchema"), input_schema);
+    let mut schema = input_schema;
+    if matches!(
+        name,
+        "runvil_run" | "runvil_check" | "runvil_replay" | "runvil_step" | "runvil_continue"
+    ) {
+        schema["properties"]["workspace"] = json!({"type":"string","description":"Workspace ID returned by runvil_open in this session. Pass a listed prompt name. Omit include_dirs."});
+        if matches!(name, "runvil_run" | "runvil_check") {
+            schema["properties"]["source"] = json!({"type":"string","description":"Complete standalone Markdown instead of prompt. Omit workspace and include_dirs."});
+        }
+    }
+    obj.insert(String::from("inputSchema"), schema);
     Value::Object(obj)
 }
 
@@ -241,14 +267,14 @@ fn run_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "prompt": { "type": "string", "description": "Path to the entry Runvil .md prompt file." },
+            "prompt": { "type": "string", "description": "File path or exact indexed filename with workspace. Omit when using source." },
             "input": { "description": "Optional inline text string or JSON object matching the prompt's args: schema." },
             "workdir": { "type": "string", "description": "Optional directory mounted as / for tool calls and base for relative paths." },
             "include_dirs": { "type": "array", "items": { "type": "string" }, "description": "Additional prompt search directories." },
             "model": { "type": "string", "description": "Select endpoint/model, for example openai/gpt-5. Live runs require a model or role binding from arguments or configuration." },
             "roles": { "type": "object", "description": "Map default/strong/fast/small/creative to endpoint/model. A role can be supplied without a model override." },
             "offline": { "type": "boolean", "description": "Disable live inference and Brave search." },
-            "no_keyring": { "type": "boolean", "description": "Skip OS keyring credential and role lookups for this run." },
+            "no_keyring": { "type": "boolean", "description": "Must match daemon startup policy. Omit for normal use." },
             "timeout": { "type": "integer", "description": "Optional hard wall-clock timeout in seconds (omit for multi-hour runs)." },
             "wait_seconds": { "type": "integer", "description": "Inline wait budget in seconds before returning background job_id (default 25, 0..=120)." },
             "journal": { "type": "string", "description": "Set a SQLite path for reliable inspection and replay. Otherwise recording requires a breakpoint, dump_store or RUNVIL_JOURNAL." },
@@ -257,7 +283,7 @@ fn run_schema() -> Value {
             "dump_store": { "type": "string", "description": "Export reconstructed store and VFS files to this directory." },
             "output": { "type": "string", "description": "Write final Markdown output atomically to this file path." }
         },
-        "required": ["prompt"]
+        "additionalProperties":false
     })
 }
 
@@ -269,7 +295,7 @@ fn replay_schema() -> Value {
             "prompt": { "type": "string", "description": "Explicit edited prompt path. Omit to use the archived sources." },
             "workdir": { "type": "string", "description": "Repeat to mount this directory at / for tools and resolve relative paths." },
             "offline": { "type": "boolean", "description": "Replay recorded answers and disable live inference and Brave search." },
-            "no_keyring": { "type": "boolean", "description": "Skip stored credentials for new live work." },
+            "no_keyring": { "type": "boolean", "description": "Must match daemon startup policy. Omit for normal use." },
             "input": { "description": "Optional JSON object or text input override." },
             "journal": { "type": "string", "description": "SQLite journal path." },
             "until_before": { "type": "string", "description": "Replay prefix up to before this section name." },
@@ -295,7 +321,7 @@ fn step_schema() -> Value {
             "prompt": { "type": "string", "description": "Explicit edited prompt path. Omit to use the archived sources." },
             "workdir": { "type": "string", "description": "Repeat to mount this directory at / for tools and resolve relative paths." },
             "offline": { "type": "boolean", "description": "Replay recorded answers and disable live inference and Brave search." },
-            "no_keyring": { "type": "boolean", "description": "Skip stored credentials for new live work." },
+            "no_keyring": { "type": "boolean", "description": "Must match daemon startup policy. Omit for normal use." },
             "effect": { "type": "boolean", "description": "When true, step one effect answer instead of one section." },
             "journal": { "type": "string", "description": "SQLite journal path." },
             "dump_store": { "type": "string", "description": "Directory to dump store/VFS snapshot." },
@@ -316,7 +342,7 @@ fn continue_schema() -> Value {
             "prompt": { "type": "string", "description": "Explicit edited prompt path. Omit to use the archived sources." },
             "workdir": { "type": "string", "description": "Repeat to mount this directory at / for tools and resolve relative paths." },
             "offline": { "type": "boolean", "description": "Replay recorded answers and disable live inference and Brave search." },
-            "no_keyring": { "type": "boolean", "description": "Skip stored credentials for new live work." },
+            "no_keyring": { "type": "boolean", "description": "Must match daemon startup policy. Omit for normal use." },
             "journal": { "type": "string", "description": "SQLite journal path." },
             "stop_before": { "type": "string", "description": "Pause before the named section." },
             "stop_after": { "type": "string", "description": "Pause after the named section." },
@@ -362,7 +388,7 @@ pub(crate) async fn dispatch_tool(
     raw_args: Option<&Value>,
     progress_tx: Option<&mpsc::Sender<ProgressFrame>>,
 ) -> Option<ToolOutcome> {
-    let args = match raw_args {
+    let mut args = match raw_args {
         None | Some(Value::Null) => Map::new(),
         Some(Value::Object(map)) => map.clone(),
         Some(_) => {
@@ -374,6 +400,29 @@ pub(crate) async fn dispatch_tool(
         }
     };
 
+    if matches!(
+        name,
+        "runvil_open" | "runvil_close" | "runvil_get_workspace"
+    ) {
+        return Some(workspaces::handle(ctx, name, &args).await);
+    }
+    let bound;
+    let ctx = if matches!(
+        name,
+        "runvil_run" | "runvil_check" | "runvil_replay" | "runvil_step" | "runvil_continue"
+    ) {
+        let origin = match workspaces::select(ctx, name, &mut args) {
+            Ok(origin) => origin,
+            Err(out) => return Some(out),
+        };
+        bound = ToolContext {
+            origin,
+            ..ctx.clone()
+        };
+        &bound
+    } else {
+        ctx
+    };
     match name {
         "runvil_doc" => Some(handle_doc(ctx, &args).await),
         "runvil_check" => Some(handle_check(ctx, &args).await),
@@ -419,28 +468,18 @@ async fn handle_check(ctx: &ToolContext, args: &Map<String, Value>) -> ToolOutco
             "Pass `prompt` pointing to a Runvil `.md` file.",
         );
     };
-    let prompt = resolve_rel(workdir.as_deref(), Path::new(prompt_raw));
+    let prompt = workspaces::path(ctx, workdir.as_deref(), prompt_raw);
     let include_dirs = string_array(args, "include_dirs")
         .into_iter()
         .map(|d| resolve_rel(workdir.as_deref(), Path::new(&d)))
         .collect();
-    let plugin_dirs = string_array(args, "plugins_dir")
-        .into_iter()
-        .map(|d| resolve_rel(workdir.as_deref(), Path::new(&d)))
-        .collect();
-
     let request = RunRequest {
+        origin: ctx.origin.clone(),
         prompt: Some(prompt),
         check: true,
         input: parse_input_value(args.get("input")),
         include_dirs,
-        plugins: PluginOptions {
-            dirs: plugin_dirs,
-            no_user: optional_bool(args, "no_user_plugins").unwrap_or(false),
-            no_system: optional_bool(args, "no_system_plugins").unwrap_or(false),
-            ..PluginOptions::default()
-        },
-        ..RunRequest::default()
+        ..Default::default()
     };
 
     match ctx.runtime.execute(request).await {
@@ -470,16 +509,7 @@ async fn handle_models(ctx: &ToolContext, args: &Map<String, Value>) -> ToolOutc
         }));
     }
     let store = ctx.open_store();
-    let roles = match store.roles() {
-        Ok(r) => r,
-        Err(err) => {
-            return ToolOutcome::err(
-                "auth.store_error",
-                err.to_string(),
-                "Run `runvil auth status` to inspect your credential store.",
-            );
-        }
-    };
+    let roles = ctx.runtime.role_defaults();
     let discover = optional_bool(args, "discover").unwrap_or(true);
     let provider_filter = optional_str(args, "provider");
     let providers = if discover {
@@ -632,7 +662,7 @@ async fn handle_run(
             "Pass `prompt` pointing to a Runvil `.md` file.",
         );
     };
-    let prompt = resolve_rel(workdir.as_deref(), Path::new(prompt_raw));
+    let prompt = workspaces::path(ctx, workdir.as_deref(), prompt_raw);
     let stop = match parse_stop_condition(args, false) {
         Ok(s) => s,
         Err(out) => return out,
@@ -705,8 +735,7 @@ async fn handle_replay_like(
         );
     };
     let workdir = optional_path(args, "workdir");
-    let prompt =
-        optional_str(args, "prompt").map(|p| resolve_rel(workdir.as_deref(), Path::new(p)));
+    let prompt = optional_str(args, "prompt").map(|p| workspaces::path(ctx, workdir.as_deref(), p));
     let journal = job_journal(args, workdir.as_deref(), prompt.as_deref(), true);
 
     let fork_point = match kind {
@@ -817,6 +846,7 @@ fn build_run_request(
     }
 
     Ok(RunRequest {
+        origin: ctx.origin.clone(),
         prompt,
         check: false,
         input: parse_input_value(args.get("input")),
@@ -1045,6 +1075,8 @@ mod tests {
         )?;
         let ctx = ToolContext {
             runtime: SharedRuntime::new(),
+            session: None,
+            origin: agent_host::Origin::File,
             jobs: JobRegistry::new(),
             no_keyring: true,
             default_search_rps: None,

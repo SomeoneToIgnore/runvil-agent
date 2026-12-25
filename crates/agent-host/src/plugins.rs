@@ -15,8 +15,7 @@ use crate::discovery::{CanonicalDirs, list_files_with_ext};
 /// Plugin discovery flags supplied by the caller.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginOptions {
-    /// Explicit plugin search directories (`--plugins-dir`), searched after the
-    /// prompt directory.
+    /// Explicit application plugin directories (`--plugins-dir`), searched in order.
     pub dirs: Vec<PathBuf>,
     /// Explicit plugin library files (`--plugin`); when non-empty, disables
     /// implicit directory and built-in discovery.

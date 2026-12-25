@@ -2,7 +2,6 @@
 //! `resources/read`) backed by `PluginSet::help`, `docs/model-card.md`, and
 //! masked `agent-auth` role/provider status.
 
-use agent_auth::CredentialStore;
 use agent_host::{PluginOptions, SharedRuntime};
 use serde_json::{Value, json};
 
@@ -75,7 +74,7 @@ pub(crate) async fn read_resource(
         return Ok(("text/markdown", md));
     }
     if uri == "runvil://models/roles" {
-        let payload = read_roles_summary(no_keyring)?;
+        let payload = json!({"storage":if no_keyring {"disabled (--no-keyring)"}else{"startup snapshot"},"roles":runtime.role_defaults()});
         let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| String::from("{}"));
         return Ok(("application/json", text));
     }
@@ -96,35 +95,4 @@ async fn render_doc_blocking(
             let diag = agent_host::Diagnostic::from_host_failure(&failure);
             diag.render_text(failure.redactor())
         })
-}
-
-fn read_roles_summary(no_keyring: bool) -> Result<Value, String> {
-    if no_keyring {
-        return Ok(json!({
-            "storage": "disabled (--no-keyring)",
-            "roles": {},
-            "configured_providers": [],
-        }));
-    }
-    let store = CredentialStore::open_default();
-    let roles = store.roles().map_err(|err| err.to_string())?;
-    let statuses = store.list_status().map_err(|err| err.to_string())?;
-    let configured: Vec<Value> = statuses
-        .into_iter()
-        .filter(|row| row.source != agent_auth::CredentialSource::Unset)
-        .map(|row| {
-            json!({
-                "id": row.id,
-                "display_name": row.display_name,
-                "source": row.source,
-                "hint": row.hint,
-                "effective_base_url": row.effective_base_url,
-            })
-        })
-        .collect();
-    Ok(json!({
-        "storage": store.storage_kind().label(),
-        "roles": roles,
-        "configured_providers": configured,
-    }))
 }

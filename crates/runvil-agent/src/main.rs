@@ -160,12 +160,7 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
             request,
             no_keyring,
             error_format,
-        } => {
-            let scope = app.open_host_scope();
-            let status = run_with_credentials(&scope, *request, no_keyring, error_format).await;
-            scope.close_host_scope();
-            status
-        }
+        } => run_with_credentials(&app, *request, no_keyring, error_format).await,
     }
 }
 
@@ -175,6 +170,22 @@ async fn run_with_credentials(
     no_keyring: bool,
     error_format: ErrorFormat,
 ) -> ExitCode {
+    let mut request = request;
+    if request.prompt.as_deref() == Some(std::path::Path::new("-")) {
+        if request.input == Some(agent_host::InputSource::Stdin)
+            || request.origin != agent_host::Origin::File
+        {
+            eprintln!("stdin prompt conflicts with --input-file - or --workspace");
+            return ExitCode::from(2);
+        }
+        let mut source = String::new();
+        if std::io::Read::read_to_string(&mut std::io::stdin(), &mut source).is_err() {
+            eprintln!("cannot read UTF-8 prompt from stdin");
+            return ExitCode::from(2);
+        }
+        request.origin = agent_host::Origin::Source(source);
+        request.prompt = Some("inline.md".into());
+    }
     // Only a fresh setup failure is safe to retry. A rejected live round
     // can follow successful writes, including in an unjournaled run.
     let retry_template = (!no_keyring
@@ -183,7 +194,7 @@ async fn run_with_credentials(
     .then(|| request.clone());
     let runtime = runtime.clone().with_run_credentials(no_keyring, None);
 
-    match runtime.execute(request).await {
+    match run_once(&runtime, request).await {
         Ok(outcome) => finish_run(Ok(outcome), error_format),
         Err(failure) => {
             if let Some(retry_req) = retry_template
@@ -192,11 +203,48 @@ async fn run_with_credentials(
                     .await
                     .is_some()
             {
-                return finish_run(runtime.execute(retry_req).await, error_format);
+                return finish_run(run_once(&runtime, retry_req).await, error_format);
             }
             finish_run(Err(failure), error_format)
         }
     }
+}
+
+async fn run_once(runtime: &SharedRuntime, request: RunRequest) -> Result<RunOutcome, HostFailure> {
+    if request.journal.replay.is_some() {
+        return runtime.execute(request).await;
+    }
+    let startup = if request.check || request.model.offline {
+        agent_host::Startup::Offline
+    } else {
+        agent_host::Startup::Live
+    };
+    let runtime = runtime
+        .clone()
+        .start(request.plugins.clone(), request.model.clone(), startup)
+        .await
+        .map_err(|error| {
+            let kind = if error.code == runvil::ErrorCode::PluginLoadFailed {
+                HostError::Plugin {
+                    error: Box::new(error),
+                    notes: vec![],
+                    extra_facts: vec![],
+                }
+            } else {
+                HostError::Parse {
+                    error: Box::new(error),
+                    notes: vec![],
+                    extra_facts: vec![],
+                }
+            };
+            HostFailure::new(
+                kind,
+                request.redactor(),
+                String::new(),
+                startup == agent_host::Startup::Offline,
+            )
+        })?;
+    runtime.execute(request).await
 }
 
 fn finish_run(result: Result<RunOutcome, HostFailure>, error_format: ErrorFormat) -> ExitCode {

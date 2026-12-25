@@ -322,7 +322,7 @@ fn check_and_run_multi_file_includes_and_missing_include_diagnostic() {
     assert_eq!(String::from_utf8(ok_check.stdout).unwrap(), "");
     assert_eq!(
         String::from_utf8(ok_check.stderr).unwrap().trim(),
-        "ok: main.md (1 included prompt, 4 plugins loaded)"
+        "ok: main.md (1 included prompt, 5 plugins loaded)"
     );
 
     let ok_run = bin()
@@ -458,7 +458,7 @@ fn plugin_allowlist_and_plugin_load_failures_enforce_exit_codes() {
     );
     assert_eq!(
         isolated_diag["facts"]["searched_plugin_dirs"],
-        json!([dir.to_string_lossy(), empty_plugins.to_string_lossy()])
+        json!([empty_plugins.to_string_lossy()])
     );
 
     let bad_plugin = bin()
@@ -486,11 +486,18 @@ fn plugin_allowlist_and_plugin_load_failures_enforce_exit_codes() {
         .arg("json")
         .output()
         .unwrap();
-    assert_eq!(discovered_broken.status.code(), Some(5));
-    let prompt_dir_diag =
-        serde_json::from_str::<Value>(&String::from_utf8(discovered_broken.stderr).unwrap())
-            .unwrap();
-    assert_eq!(prompt_dir_diag["code"], json!("plugin.load_failed"));
+    // Prompt directories do not participate in native Plugin discovery.
+    assert_eq!(discovered_broken.status.code(), Some(2));
+    let diag: Value = serde_json::from_slice(&discovered_broken.stderr).unwrap();
+    assert_eq!(diag["code"], "prompt.requirements_unmet");
+    let explicit = bin()
+        .arg(&bash_prompt)
+        .arg("--plugin")
+        .arg(&prompt_dir_plugin)
+        .arg("--check")
+        .output()
+        .unwrap();
+    assert_eq!(explicit.status.code(), Some(5));
 }
 
 #[test]
@@ -737,4 +744,72 @@ fn help_model_and_doc_subcommand_render_index_full_and_subsets() {
         let bad_err = String::from_utf8(bad.stderr).unwrap();
         assert!(bad_err.contains(unknown));
     }
+}
+
+#[test]
+fn workspace_grants_apply_to_the_selected_project_and_never_the_prompt_directory() {
+    let dir = TempDir::new().unwrap();
+    let prompts = dir.path().join("prompts");
+    let project = dir.path().join("project");
+    fs::create_dir(&prompts).unwrap();
+    for sub in ["src", "logs", "hidden"] {
+        fs::create_dir_all(project.join(sub)).unwrap();
+    }
+    fs::write(project.join("src/in.txt"), "original").unwrap();
+    fs::write(project.join("hidden/other.txt"), "other").unwrap();
+    fs::write(
+        prompts.join("runvil.toml"),
+        r#"
+[plugins]
+enable = ["std"]
+[files]
+read = ["src"]
+write = ["logs"]
+"#,
+    )
+    .unwrap();
+    let run = |script: &str| {
+        let text = format!(
+            "---\nrunvil: 0\nname: test\ndescription: Test grants\nuses: [std]\n---\n\n## Run\n\n```lua\n{script}\n```\n"
+        );
+        fs::write(prompts.join("main.md"), text).unwrap();
+        bin()
+            .current_dir(dir.path())
+            .env_remove("RUNVIL_JOURNAL")
+            .args([
+                "--workspace",
+                "prompts",
+                "main.md",
+                "--offline",
+                "--no-keyring",
+                "--workdir",
+            ])
+            .arg(&project)
+            .output()
+            .unwrap()
+    };
+    let result = run(
+        "local text = tools.call('std/read', {path = '/src/in.txt'})\nreturn tools.call('std/write', {path = '/logs/out.txt', contents = text})",
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        fs::read_to_string(project.join("logs/out.txt")).unwrap(),
+        "original"
+    );
+    assert!(!prompts.join("logs/out.txt").exists());
+    for script in [
+        "return tools.call('std/write', {path='/src/in.txt', contents='forbidden'})",
+        "return tools.call('std/read', {path='/hidden/other.txt'})",
+    ] {
+        let denied = run(script);
+        assert!(!denied.status.success());
+        assert!(
+            String::from_utf8_lossy(&denied.stderr).contains("outside workspace file grants"),
+            "{denied:?}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(project.join("src/in.txt")).unwrap(),
+        "original"
+    );
 }

@@ -17,7 +17,6 @@ use crate::discovery::{CanonicalDirs, list_files_with_ext, read_utf8_file};
 pub(crate) struct PromptDiscovery {
     pub(crate) finder: Arc<AgentPromptFinder>,
     pub(crate) entry_name: String,
-    pub(crate) prompt_dir: Option<PathBuf>,
     pub(crate) prompt_display: String,
     pub(crate) searched_dirs: Vec<PathBuf>,
     pub(crate) warnings: Vec<String>,
@@ -53,7 +52,6 @@ impl AgentPromptFinder {
             }),
             prompt_display: entry_name.clone(),
             entry_name,
-            prompt_dir: None,
             searched_dirs: Vec::new(),
             warnings: Vec::new(),
         })
@@ -112,7 +110,6 @@ impl AgentPromptFinder {
         Ok(PromptDiscovery {
             finder,
             entry_name,
-            prompt_dir: Some(prompt_dir),
             prompt_display: prompt.to_string_lossy().into_owned(),
             searched_dirs,
             warnings,
