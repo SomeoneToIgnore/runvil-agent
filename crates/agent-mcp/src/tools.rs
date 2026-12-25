@@ -126,7 +126,7 @@ pub(crate) fn list_tools() -> Value {
             tool_def(
                 "runvil_doc",
                 "Read Runvil Docs",
-                "Read Markdown help. Omit topics for the index. The quick-start card is a separate resource at runvil://docs/model-card.",
+                &format!("Runvil {}. Read Markdown help. Omit topics for the index. The quick-start card is a separate resource at runvil://docs/model-card.", agent_host::DISPLAY_VERSION),
                 hints_read_local(),
                 json!({
                     "type": "object",

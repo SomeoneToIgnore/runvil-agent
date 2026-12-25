@@ -11,6 +11,21 @@ use tempfile::TempDir;
 
 use crate::common::bin;
 
+#[test]
+fn version_flags_report_the_agent_build() {
+    for flag in ["--version", "-V"] {
+        let output = bin().arg(flag).output().unwrap();
+        assert!(output.status.success());
+        let line = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            line.trim(),
+            format!("runvil {}", agent_host::DISPLAY_VERSION)
+        );
+        assert!(line.starts_with(concat!("runvil ", env!("CARGO_PKG_VERSION"), " (")));
+        assert!(line.trim().ends_with(" UTC)"));
+    }
+}
+
 fn read_json_line(reader: &mut BufReader<std::process::ChildStdout>) -> Value {
     let mut line = String::new();
     let n = reader.read_line(&mut line).expect("read stdout line");
@@ -252,6 +267,13 @@ fn stdio_bridge_autostarts_single_daemon_reuses_it_and_stops_cleanly() {
     }
     let tools = by_id[&2]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 9);
+    let version = agent_host::DISPLAY_VERSION;
+    assert_eq!(r1["result"]["serverInfo"]["version"], version);
+    let doc = tools
+        .iter()
+        .find(|tool| tool["name"] == "runvil_doc")
+        .unwrap();
+    assert!(doc["description"].as_str().unwrap().contains(version));
     for name in [
         "runvil_run",
         "runvil_replay",

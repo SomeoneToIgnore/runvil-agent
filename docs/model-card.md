@@ -1,5 +1,7 @@
 # Operating `runvil` (Model Entry Card)
 
+Use `runvil --version` or `runvil -V` to check the Agent version and UTC build time. MCP clients can read both in `serverInfo.version` and the `runvil_doc` tool description.
+
 Save as `hello.md`.
 
 ````markdown

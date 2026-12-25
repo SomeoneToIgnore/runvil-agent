@@ -268,6 +268,7 @@ pub(super) fn snapshot(env: &ExecEnv, routes: &Routes, search_rps: Option<f64>) 
     json!({
         "version": 1,
         "agent_version": env!("CARGO_PKG_VERSION"),
+        "agent_built_at": crate::BUILT_AT,
         "routes": routes,
         "activation": {
             "catalog": if pinned { "recorded" } else { "fresh" },

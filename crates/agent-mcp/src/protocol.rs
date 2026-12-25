@@ -276,9 +276,9 @@ fn handle_initialize(
         "serverInfo": {
             "name": "runvil",
             "title": "Runvil Prompt Daemon",
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": agent_host::DISPLAY_VERSION,
         },
-        "instructions": SERVER_INSTRUCTIONS,
+        "instructions": format!("Runvil {}. {SERVER_INSTRUCTIONS}", agent_host::DISPLAY_VERSION),
     });
 
     RpcReply::Response {

@@ -3,17 +3,17 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "BSL-1.0"
 repository = "https://github.com/cppalliance/runvil-agent"
 
 [workspace.dependencies]
-agent-auth = { path = "crates/agent-auth", version = "0.0.0" }
-agent-host = { path = "crates/agent-host", version = "0.0.0" }
-agent-mcp = { path = "crates/agent-mcp", version = "0.0.0" }
-agent-service = { path = "crates/agent-service", version = "0.0.0" }
+agent-auth = { path = "crates/agent-auth", version = "0.3.0" }
+agent-host = { path = "crates/agent-host", version = "0.3.0" }
+agent-mcp = { path = "crates/agent-mcp", version = "0.3.0" }
+agent-service = { path = "crates/agent-service", version = "0.3.0" }
 base64 = "0.23"
 # bashkit-plugin = { package = "plugin-bashkit", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-bashkit", rev = "60a59f7d7f4ab4379b998b0d231602cf71b3e4df", default-features = false }
 bytes = "1"
@@ -42,6 +42,7 @@ subtle = { version = "2", default-features = false }
 syn = { version = "3", features = ["full"] }
 tempfile = "3"
 thiserror = "2"
+time = "0.3"
 tokio = { version = "1", default-features = false, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "1"
 url = "2"

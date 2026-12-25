@@ -27,6 +27,9 @@ url.workspace = true
 urls-plugin.workspace = true
 web-plugin.workspace = true
 
+[build-dependencies]
+time.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

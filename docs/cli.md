@@ -1,5 +1,7 @@
 # `runvil` Command-Line Reference
 
+Use `runvil --version` or `runvil -V` to check the Agent version and UTC build time. MCP clients can read both in `serverInfo.version` and the `runvil_doc` tool description.
+
 ## Subcommands
 
 ```text

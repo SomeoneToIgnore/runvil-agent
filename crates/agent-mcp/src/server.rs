@@ -332,6 +332,7 @@ fn handle_health(state: &DaemonState) -> Response<RespBody> {
     let payload = json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
+        "built_at": agent_host::BUILT_AT,
         "build_id": state.build_id,
         "pid": std::process::id(),
         "active_jobs": state.tools.jobs.active_count(),

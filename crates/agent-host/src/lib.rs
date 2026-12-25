@@ -19,6 +19,7 @@ mod redact;
 mod runner;
 mod sys;
 mod trace;
+mod version;
 
 pub use crate::args::InputSource;
 pub use crate::diagnostics::Diagnostic;
@@ -47,3 +48,5 @@ pub use crate::runner::execute_shared;
 pub use crate::runner::render_help;
 pub use crate::runner::resolve_journal_path;
 pub use crate::trace::TraceTarget;
+pub use crate::version::BUILT_AT;
+pub use crate::version::DISPLAY_VERSION;

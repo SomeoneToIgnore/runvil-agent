@@ -843,7 +843,12 @@ where
 
     let parsed = match RawCli::try_parse_from(argv) {
         Ok(cli) => cli,
-        Err(error) if error.kind() == ErrorKind::DisplayHelp => {
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) =>
+        {
             return Ok(ParseOutcome::Help(error.render().to_string()));
         }
         Err(error) => return Err(map_clap_error(&error, hint_format)),
@@ -854,7 +859,7 @@ where
 
 fn prepare_argv(raw_args: Vec<String>) -> (Vec<String>, ErrorFormat) {
     let sub_name = match raw_args.first().map(String::as_str) {
-        Some("-h" | "--help" | "help") => None,
+        Some("-h" | "--help" | "help" | "-V" | "--version") => None,
         Some(
             sub @ ("run" | "replay" | "step" | "continue" | "runs" | "inspect" | "doc" | "auth"
             | "login" | "models" | "serve" | "mcp" | "service"),
@@ -984,7 +989,7 @@ fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
     name = "runvil",
     about = "Run and debug Runvil .md prompts from the CLI or MCP. Use `--help-model` for a working example and topic index.",
     override_usage = "runvil <PROMPT_FILE> [OPTIONS]\n       runvil <COMMAND>",
-    disable_version_flag = true
+    version = agent_host::DISPLAY_VERSION
 )]
 struct RawCli {
     #[command(subcommand)]
