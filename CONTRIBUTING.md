@@ -1,6 +1,6 @@
 # Developing Runvil Agent
 
-The current Plugin API migration uses the sibling paths below. Ordinary Cargo commands use those paths and the tracked lockfile. Keep the checkouts together until published revisions are available.
+Ordinary Cargo commands use pinned Git revisions and the tracked lockfile. Use the local commands below to work with sibling checkouts.
 
 ## Check the whole ecosystem
 

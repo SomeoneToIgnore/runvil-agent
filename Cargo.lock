@@ -28,7 +28,7 @@ dependencies = [
  "rand 0.9.5",
  "reqwest",
  "rpassword",
- "runvil-client 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b)",
+ "runvil-client",
  "runvil-keys",
  "serde",
  "serde_json",
@@ -44,11 +44,12 @@ version = "0.3.0"
 dependencies = [
  "harness-client",
  "plugin-lexical",
+ "plugin-mcp-client",
  "plugin-std",
  "plugin-urls",
  "plugin-web",
  "runvil",
- "runvil-client 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b)",
+ "runvil-client",
  "runvil-journal",
  "runvil-keys",
  "runvil-plugin-sdk",
@@ -59,6 +60,7 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
+ "toml",
  "url",
 ]
 
@@ -77,7 +79,7 @@ dependencies = [
  "rand 0.9.5",
  "reqwest",
  "runvil",
- "runvil-client 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b)",
+ "runvil-client",
  "runvil-journal",
  "serde",
  "serde_json",
@@ -475,6 +477,18 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "chrono"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
+dependencies = [
+ "iana-time-zone",
+ "num-traits",
+ "serde",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -893,12 +907,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "futures"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a31d2a3fbaaeb2af2368bbdd904aa8e812d3c04a1ee10d3171f52d556e5d0a3"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "futures-executor",
+ "futures-io",
+ "futures-sink",
+ "futures-task",
+ "futures-util",
+]
+
+[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
 dependencies = [
  "futures-core",
+ "futures-sink",
 ]
 
 [[package]]
@@ -906,6 +936,17 @@ name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
+
+[[package]]
+name = "futures-executor"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "031b47cf1a3c6cc8bc2fc76cd437f521619387907d469316e7c0bc278f1f5432"
+dependencies = [
+ "futures-core",
+ "futures-task",
+ "futures-util",
+]
 
 [[package]]
 name = "futures-io"
@@ -955,6 +996,7 @@ version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
+ "futures-channel",
  "futures-core",
  "futures-io",
  "futures-macro",
@@ -1016,10 +1058,10 @@ dependencies = [
 [[package]]
 name = "harness-client"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 dependencies = [
  "runvil",
- "runvil-client 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b)",
+ "runvil-client",
  "serde_json",
  "tokio",
 ]
@@ -1027,7 +1069,7 @@ dependencies = [
 [[package]]
 name = "harness-plugin-loader"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 dependencies = [
  "libloading",
  "runvil-plugin",
@@ -1038,7 +1080,7 @@ dependencies = [
 [[package]]
 name = "harness-runner"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 dependencies = [
  "futures-util",
  "harness-plugin-loader",
@@ -1046,7 +1088,7 @@ dependencies = [
  "runvil-engine",
  "runvil-plugin",
  "runvil-plugin-sys",
- "runvil-types 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b)",
+ "runvil-types",
  "serde_json",
  "tracing",
 ]
@@ -1242,6 +1284,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "iana-time-zone"
+version = "0.1.65"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e31bc9ad994ba00e440a8aa5c9ef0ec67d5cb5e5cb0cc7f8b744a35b389cc470"
+dependencies = [
+ "android_system_properties",
+ "core-foundation-sys",
+ "iana-time-zone-haiku",
+ "js-sys",
+ "log",
+ "wasm-bindgen",
+ "windows-core",
+]
+
+[[package]]
+name = "iana-time-zone-haiku"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1353,6 +1419,8 @@ checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -1662,6 +1730,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
+name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "num"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1943,15 +2023,30 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "plugin-lexical"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 dependencies = [
  "runvil-plugin-sdk",
 ]
 
 [[package]]
+name = "plugin-mcp-client"
+version = "0.1.0"
+source = "git+https://github.com/cppalliance/runvil-plugin-mcp?rev=4feff3d903fdd465d54b37cc3b0bea5e28d125a3#4feff3d903fdd465d54b37cc3b0bea5e28d125a3"
+dependencies = [
+ "futures-util",
+ "process-wrap",
+ "reqwest",
+ "rmcp",
+ "runvil-plugin-sdk",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
 name = "plugin-std"
 version = "0.1.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-std?rev=bbd1329626f06aaaf0e1b423923b18039b61da50#bbd1329626f06aaaf0e1b423923b18039b61da50"
+source = "git+https://github.com/cppalliance/runvil-plugin-std?rev=85ec2fd73b9bb89f0d1c8995f82af7487dc2bf81#85ec2fd73b9bb89f0d1c8995f82af7487dc2bf81"
 dependencies = [
  "pdfmd",
  "regex",
@@ -1963,7 +2058,7 @@ dependencies = [
 [[package]]
 name = "plugin-urls"
 version = "0.1.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-urls?rev=304bdc1ea2e1c5377c7124505483d6e394fd95bb#304bdc1ea2e1c5377c7124505483d6e394fd95bb"
+source = "git+https://github.com/cppalliance/runvil-plugin-urls?rev=3fad56122635206cf1661aad701712663eefb836#3fad56122635206cf1661aad701712663eefb836"
 dependencies = [
  "fluent-uri",
  "runvil-plugin-sdk",
@@ -1972,7 +2067,7 @@ dependencies = [
 [[package]]
 name = "plugin-web"
 version = "0.1.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-web?rev=abc49e3faafd83569253f532bb81e5121bb018cc#abc49e3faafd83569253f532bb81e5121bb018cc"
+source = "git+https://github.com/cppalliance/runvil-plugin-web?rev=2a810d1491ebfb465cfdbc3c6e78ec2d3d2fe6e8#2a810d1491ebfb465cfdbc3c6e78ec2d3d2fe6e8"
 dependencies = [
  "encoding_rs",
  "htmd",
@@ -1982,7 +2077,7 @@ dependencies = [
  "mime",
  "readabilityrs",
  "reqwest",
- "runvil-client 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=b3e69341b98e46bb57aa8cbcd7097097cc816d03)",
+ "runvil-client",
  "runvil-plugin-sdk",
  "serde_json",
  "thiserror",
@@ -2050,6 +2145,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "process-wrap"
+version = "10.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e3f4237d0e4741eb50bc5584db701f1299c85fa31ff0274dd6445e79dc42d12"
+dependencies = [
+ "futures",
+ "indexmap",
+ "nix",
+ "tokio",
+ "tracing",
+ "windows",
 ]
 
 [[package]]
@@ -2327,6 +2436,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmcp"
+version = "3.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d24a7e92f4bcaa36b97fa93c4fa7ca8f3e669eced949345b3462dba333c7f909"
+dependencies = [
+ "base64",
+ "bytes",
+ "chrono",
+ "futures",
+ "http",
+ "indexmap",
+ "libc",
+ "pin-project-lite",
+ "process-wrap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sse-stream",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "rpassword"
 version = "7.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2350,7 +2486,7 @@ dependencies = [
 [[package]]
 name = "runvil"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 dependencies = [
  "harness-plugin-loader",
  "harness-runner",
@@ -2369,7 +2505,7 @@ dependencies = [
  "clap",
  "harness-client",
  "runvil",
- "runvil-client 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b)",
+ "runvil-client",
  "runvil-journal",
  "serde",
  "serde_json",
@@ -2381,30 +2517,13 @@ dependencies = [
 [[package]]
 name = "runvil-client"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=b3e69341b98e46bb57aa8cbcd7097097cc816d03#b3e69341b98e46bb57aa8cbcd7097097cc816d03"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 dependencies = [
  "bytes",
  "httpdate",
  "reqwest",
- "runvil-providers 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=b3e69341b98e46bb57aa8cbcd7097097cc816d03)",
- "runvil-types 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=b3e69341b98e46bb57aa8cbcd7097097cc816d03)",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "runvil-client"
-version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
-dependencies = [
- "bytes",
- "httpdate",
- "reqwest",
- "runvil-providers 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b)",
- "runvil-types 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b)",
+ "runvil-providers",
+ "runvil-types",
  "serde",
  "serde_json",
  "sha2",
@@ -2415,23 +2534,23 @@ dependencies = [
 [[package]]
 name = "runvil-engine"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 dependencies = [
  "runvil-engine-types",
  "runvil-lua",
  "runvil-markdown",
  "runvil-prompt",
  "runvil-runtime",
- "runvil-types 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b)",
+ "runvil-types",
  "runvil-vfs",
 ]
 
 [[package]]
 name = "runvil-engine-types"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 dependencies = [
- "runvil-types 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b)",
+ "runvil-types",
  "serde",
  "serde_json",
  "sha2",
@@ -2440,10 +2559,10 @@ dependencies = [
 [[package]]
 name = "runvil-journal"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 dependencies = [
  "runvil",
- "runvil-types 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b)",
+ "runvil-types",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2454,15 +2573,15 @@ dependencies = [
 [[package]]
 name = "runvil-keys"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 dependencies = [
  "apple-native-keyring-store",
  "aws-lc-rs",
  "flate2",
  "keyring-core",
  "rand 0.9.5",
- "runvil-providers 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b)",
- "runvil-types 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b)",
+ "runvil-providers",
+ "runvil-types",
  "serde",
  "serde_json",
  "toml",
@@ -2474,12 +2593,12 @@ dependencies = [
 [[package]]
 name = "runvil-lua"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 dependencies = [
  "mlua",
  "runvil-engine-types",
  "runvil-markdown",
- "runvil-types 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b)",
+ "runvil-types",
  "runvil-vfs",
  "serde",
  "serde_json",
@@ -2488,7 +2607,7 @@ dependencies = [
 [[package]]
 name = "runvil-markdown"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 dependencies = [
  "pulldown-cmark",
  "serde",
@@ -2499,7 +2618,7 @@ dependencies = [
 [[package]]
 name = "runvil-plugin"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 dependencies = [
  "runvil-engine-types",
  "runvil-lua",
@@ -2509,8 +2628,8 @@ dependencies = [
 
 [[package]]
 name = "runvil-plugin-sdk"
-version = "0.12.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-api?rev=3b4e2085b86d1192bbffc06e5e51fefa8f5cc83a#3b4e2085b86d1192bbffc06e5e51fefa8f5cc83a"
+version = "0.13.0"
+source = "git+https://github.com/cppalliance/runvil-plugin-api?rev=622b5498c7d41a07651f2cfd5fac2e75454a1bd0#622b5498c7d41a07651f2cfd5fac2e75454a1bd0"
 dependencies = [
  "runvil-plugin-sys",
  "serde",
@@ -2519,13 +2638,13 @@ dependencies = [
 
 [[package]]
 name = "runvil-plugin-sys"
-version = "0.12.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-api?rev=3b4e2085b86d1192bbffc06e5e51fefa8f5cc83a#3b4e2085b86d1192bbffc06e5e51fefa8f5cc83a"
+version = "0.13.0"
+source = "git+https://github.com/cppalliance/runvil-plugin-api?rev=622b5498c7d41a07651f2cfd5fac2e75454a1bd0#622b5498c7d41a07651f2cfd5fac2e75454a1bd0"
 
 [[package]]
 name = "runvil-prompt"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 dependencies = [
  "pulldown-cmark",
  "runvil-engine-types",
@@ -2538,22 +2657,10 @@ dependencies = [
 [[package]]
 name = "runvil-providers"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=b3e69341b98e46bb57aa8cbcd7097097cc816d03#b3e69341b98e46bb57aa8cbcd7097097cc816d03"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 dependencies = [
  "percent-encoding",
- "runvil-types 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=b3e69341b98e46bb57aa8cbcd7097097cc816d03)",
- "serde",
- "serde_json",
- "url",
-]
-
-[[package]]
-name = "runvil-providers"
-version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
-dependencies = [
- "percent-encoding",
- "runvil-types 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b)",
+ "runvil-types",
  "serde",
  "serde_json",
  "sha2",
@@ -2563,7 +2670,7 @@ dependencies = [
 [[package]]
 name = "runvil-runtime"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 dependencies = [
  "mlua",
  "regex",
@@ -2571,7 +2678,7 @@ dependencies = [
  "runvil-lua",
  "runvil-markdown",
  "runvil-prompt",
- "runvil-types 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b)",
+ "runvil-types",
  "runvil-vfs",
  "serde",
  "serde_json",
@@ -2581,16 +2688,7 @@ dependencies = [
 [[package]]
 name = "runvil-types"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=b3e69341b98e46bb57aa8cbcd7097097cc816d03#b3e69341b98e46bb57aa8cbcd7097097cc816d03"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "runvil-types"
-version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 dependencies = [
  "serde",
  "serde_json",
@@ -2599,7 +2697,7 @@ dependencies = [
 [[package]]
 name = "runvil-vfs"
 version = "0.3.0"
-source = "git+https://github.com/cppalliance/runvil-core?rev=c70548978ab14ea93c003e13dc11d9df6ec5981b#c70548978ab14ea93c003e13dc11d9df6ec5981b"
+source = "git+https://github.com/cppalliance/runvil-core?rev=c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7#c8b5ba6d1f2ff09c0d99322e6b011c067ba828a7"
 
 [[package]]
 name = "rusqlite"
@@ -3004,6 +3102,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sse-stream"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c25ac7aff0abd1dbc474536e40416e1102c7dd9bfba0b9861c6d357f835dcfb4"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http-body",
+ "http-body-util",
+ "pin-project-lite",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3242,6 +3353,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-stream"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
+dependencies = [
+ "futures-core",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
 name = "tokio-util"
 version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3250,6 +3372,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]
@@ -3656,6 +3779,73 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows"
+version = "0.62.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580"
+dependencies = [
+ "windows-collections",
+ "windows-core",
+ "windows-future",
+ "windows-numerics",
+]
+
+[[package]]
+name = "windows-collections"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23b2d95af1a8a14a3c7367e1ed4fc9c20e0a26e79551b1454d72583c97cc6610"
+dependencies = [
+ "windows-core",
+]
+
+[[package]]
+name = "windows-core"
+version = "0.62.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb"
+dependencies = [
+ "windows-implement",
+ "windows-interface",
+ "windows-link 0.2.1",
+ "windows-result 0.4.1",
+ "windows-strings 0.5.1",
+]
+
+[[package]]
+name = "windows-future"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
+dependencies = [
+ "windows-core",
+ "windows-link 0.2.1",
+ "windows-threading",
+]
+
+[[package]]
+name = "windows-implement"
+version = "0.60.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "053e2e040ab57b9dc951b72c264860db7eb3b0200ba345b4e4c3b14f67855ddf"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "windows-interface"
+version = "0.59.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f316c4a2570ba26bbec722032c4099d8c8bc095efccdc15688708623367e358"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3686,14 +3876,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-numerics"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
+dependencies = [
+ "windows-core",
+ "windows-link 0.2.1",
+]
+
+[[package]]
 name = "windows-registry"
 version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "12fbe4d85e19fcacc2735a3585205c4fb144b6a434db14d4c17919f2caca2ae7"
 dependencies = [
  "windows-link 0.101.0",
- "windows-result",
- "windows-strings",
+ "windows-result 0.101.0",
+ "windows-strings 0.101.0",
+]
+
+[[package]]
+name = "windows-result"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
+dependencies = [
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -3703,6 +3912,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a02baed928b12dbc90e3a37d1504af179d275e13427510f6bcded0607c9251a7"
 dependencies = [
  "windows-link 0.101.0",
+]
+
+[[package]]
+name = "windows-strings"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
+dependencies = [
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -3746,6 +3964,15 @@ dependencies = [
  "windows_x86_64_gnu",
  "windows_x86_64_gnullvm",
  "windows_x86_64_msvc",
+]
+
+[[package]]
+name = "windows-threading"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
+dependencies = [
+ "windows-link 0.2.1",
 ]
 
 [[package]]

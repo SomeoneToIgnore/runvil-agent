@@ -7,7 +7,7 @@ use std::process::{Command, ExitCode, Stdio};
 
 const WORKSPACES: &[(&str, Option<&str>)] = &[
     ("runvil-plugin-api", None),
-    ("runvil-plugin-mcp",None),
+    ("runvil-plugin-mcp", Some("local-api.toml")),
     ("runvil-core", Some("local-api.toml")),
     ("runvil-plugin-bashkit", Some("local-api.toml")),
     ("runvil-plugin-std", Some("local-api.toml")),

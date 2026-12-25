@@ -19,3 +19,6 @@ plugin-urls = { path = "../runvil-plugin-urls/crates/plugin-urls" }
 
 [patch."https://github.com/cppalliance/runvil-plugin-web"]
 plugin-web = { path = "../runvil-plugin-web/crates/plugin-web" }
+
+[patch."https://github.com/cppalliance/runvil-plugin-mcp"]
+plugin-mcp-client = { path = "../runvil-plugin-mcp/crates/plugin-mcp-client" }
