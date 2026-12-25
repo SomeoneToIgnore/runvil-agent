@@ -38,6 +38,7 @@ impl Continuation {
         // Core compares this roster with the current snapshot before the
         // first step. Offered Packs are not authoritative after shadowing.
         let mut owners = BTreeMap::new();
+        let rag = PackId::parse("rag")?;
         for binding in Vec::<Binding>::deserialize(roster).map_err(make_recorder_error)? {
             if !binding.available || binding.kind != "plugin" {
                 continue;
@@ -46,7 +47,8 @@ impl Continuation {
                 .plugin_slot
                 .filter(|&i| i < plugins.len())
                 .ok_or_else(|| make_recorder_error("invalid winning Plugin slot"))?;
-            if !approved.stateless_slots.contains(&slot) {
+            let restored = binding.id == rag && super::super::rag::restores(&approved.set, slot);
+            if !restored && !approved.stateless_slots.contains(&slot) {
                 owners.insert(binding.id, slot);
             }
         }

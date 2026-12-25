@@ -77,9 +77,19 @@ pub(super) struct Application {
     servers: Vec<String>,
     pub(super) searched_dirs: Vec<PathBuf>,
     live: bool,
+    rag: super::rag::Settings,
 }
 
 impl Application {
+    pub(super) fn execution_host(&self, offline: bool) -> Arc<Host> {
+        if offline && self.live {
+            return Host::builder(Arc::new(PromptSet::new()))
+                .with_plugins(self.approved.set.clone())
+                .build_with_settings(|p| self.rag.for_plugin(p, true));
+        }
+        self.host.clone()
+    }
+
     fn defaults(&self) -> BTreeMap<String, String> {
         let mut roles = self.model.stored_role_models.clone();
         if let Some(default) = &self.model.model {
@@ -184,6 +194,19 @@ fn install(
             })
             .collect();
         document.insert("providers".into(), Value::Object(providers));
+        if let Some((base_url, token)) = &model.hub {
+            let mut hub = json!({"base_url":base_url});
+            if let Some(token) = token {
+                hub["token"] = json!(token.expose_secret());
+            }
+            document.insert("rag".into(), hub);
+        } else if model
+            .invalid_endpoint_urls
+            .iter()
+            .any(|id| id == "huggingface")
+        {
+            document.insert("rag".into(), json!({"base_url":""}));
+        }
         if let Some(search) =
             broker::direct_search(&model, model.search_rps, &mut Redactor::default())?
         {
@@ -200,9 +223,10 @@ fn install(
                 .next()
                 .unwrap_or_else(|| error("installation failed"))
         })?;
+    let rag = super::rag::Settings::for_process(live);
     let host = Host::builder(Arc::new(PromptSet::new()))
         .with_plugins(approved.set.clone())
-        .build();
+        .build_with_settings(|p| rag.for_plugin(p, false));
     Ok(Application {
         model,
         approved,
@@ -210,6 +234,7 @@ fn install(
         servers,
         searched_dirs,
         live,
+        rag,
     })
 }
 
@@ -325,6 +350,7 @@ struct Opened {
     info: WorkspaceInfo,
     host: Arc<Host>,
     application: Arc<Application>,
+    settings: BTreeMap<String, Value>,
     finder: Arc<AgentPromptFinder>,
     roles: BTreeMap<String, String>,
 }
@@ -344,8 +370,16 @@ impl Workspace {
     pub fn info(&self) -> &WorkspaceInfo {
         &self.0.info
     }
-    pub(super) fn host(&self) -> Arc<Host> {
-        self.0.host.clone()
+    pub(super) fn execution_host(&self, offline: bool) -> Result<Arc<Host>, Error> {
+        let app = &self.0.application;
+        if offline && app.live {
+            let mut settings = self.0.settings.clone();
+            app.rag.apply(&mut settings, true);
+            return Host::builder(self.0.finder.clone())
+                .with_plugins(app.approved.set.clone())
+                .build_selected(&settings);
+        }
+        Ok(self.0.host.clone())
     }
     pub(super) fn vfs(&self, path: Option<&Path>) -> Result<Option<VfsRef>, Error> {
         let Some(files) = &self.info().files else {
@@ -546,6 +580,7 @@ fn open(app: &Arc<Application>, dir: &Path) -> Result<Workspace, Error> {
     } else if settings.contains_key("mcp") {
         servers.clone_from(&app.servers);
     }
+    app.rag.apply(&mut settings, false);
     let host = Host::builder(finder.clone())
         .with_plugins(app.approved.set.clone())
         .build_selected(&settings)?;
@@ -566,6 +601,7 @@ fn open(app: &Arc<Application>, dir: &Path) -> Result<Workspace, Error> {
         info,
         host,
         application: app.clone(),
+        settings,
         finder,
         roles: config.models,
     })))

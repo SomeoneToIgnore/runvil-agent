@@ -12,6 +12,7 @@ publish = false
 # bashkit-plugin.workspace = true
 harness-client.workspace = true
 lexical-plugin.workspace = true
+rag-plugin.workspace = true
 mcp-plugin.workspace = true
 toml.workspace = true
 runvil.workspace = true

@@ -138,6 +138,36 @@ jobs:
           RUSTFLAGS: ${{ matrix.ext == 'zip' && '-C target-feature=+crt-static' || '' }}
         run: cargo build --locked --release -p runvil-agent --bin runvil --target ${{ matrix.target }}
 
+      - name: Stage the pinned CPU library and notices
+        if: matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'aarch64-apple-darwin'
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --format-version 1 --locked | ConvertFrom-Json -Depth 100
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $manifest = ($metadata.packages | Where-Object name -eq 'plugin-rag').manifest_path
+          $root = Split-Path (Split-Path (Split-Path $manifest))
+          $library = & (Join-Path $root 'scripts/install-runtime.ps1') -Destination dist/runvil-runtime
+          if ($IsMacOS) {
+            codesign --force --sign - $library
+            codesign --verify --strict $library
+          }
+
+      - name: Stage the Linux x64 CPU library and notices
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The Ubuntu release container has no PowerShell. Keep this pin in
+          # sync with scripts/install-runtime.ps1 in the RAG Plugin.
+          archive=onnxruntime-linux-x64-1.31.1
+          curl --fail --location --retry 3 -o runtime.tgz "https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/$archive.tgz"
+          echo 'c849e36a1ef3e22d4ff217b9d1ce4a3cf5b9467b975610913ae959ad5b16bdc9  runtime.tgz' | sha256sum --check -
+          tar -xzf runtime.tgz
+          mkdir -p dist/runvil-runtime
+          cp -L "$archive/lib/libonnxruntime.so" dist/runvil-runtime/libonnxruntime.so
+          cp "$archive/LICENSE" dist/runvil-runtime/onnxruntime-LICENSE
+          cp "$archive/ThirdPartyNotices.txt" dist/runvil-runtime/onnxruntime-ThirdPartyNotices.txt
+
       - name: Package archive (Unix)
         if: matrix.ext == 'tar.gz'
         shell: bash
@@ -146,7 +176,7 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
           chmod +x "dist/${{ matrix.bin }}"
-          tar -C dist -czf "runvil-${{ matrix.target }}.tar.gz" "${{ matrix.bin }}"
+          (cd dist && tar -czf "../runvil-${{ matrix.target }}.tar.gz" *)
 
       - name: Package archive (Windows)
         if: matrix.ext == 'zip'
@@ -155,7 +185,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
-          Compress-Archive -Path "dist/${{ matrix.bin }}" -DestinationPath "runvil-${{ matrix.target }}.zip" -Force
+          Compress-Archive -Path "dist/*" -DestinationPath "runvil-${{ matrix.target }}.zip" -Force
 
       - name: Smoke test packaged archive (Unix)
         if: matrix.ext == 'tar.gz'

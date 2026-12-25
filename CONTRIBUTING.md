@@ -13,6 +13,7 @@ runvil-core/
 runvil-plugin-api/
 runvil-plugin-mcp/
 runvil-plugin-bashkit/
+runvil-plugin-rag/
 runvil-plugin-std/
 runvil-plugin-urls/
 runvil-plugin-web/
@@ -27,13 +28,13 @@ cargo local-test-all
 cargo local-clippy-all
 ```
 
-Each command runs Cargo in all nine workspaces with their default features. Check and Clippy cover all targets. The [Rust runner](tools/local/src/main.rs) reports failures by repository, continues through the remaining workspaces and returns a failing exit status if any failed.
+Each command runs Cargo in all ten workspaces with their default features. Check and Clippy cover all targets. The [Rust runner](tools/local/src/main.rs) reports failures by repository, continues through the remaining workspaces and returns a failing exit status if any failed.
 
 On the first ecosystem run and whenever a workspace's tracked `Cargo.lock` changes, the runner copies that lockfile to `target/local/Cargo.lock` before applying sibling patches. This keeps unrelated dependencies on their pinned versions when compatible. Later runs reuse the development lockfile.
 
 - `runvil-plugin-api` supplies the local SDK and system bindings to Core and the plugins.
 - `runvil-core` supplies the engine and client. Web and Agent use the same local client.
-- `runvil-plugin-mcp`, `runvil-plugin-std`, `runvil-plugin-urls` and `runvil-plugin-web` run their own suites as well as participating in Agent integration.
+- `runvil-plugin-mcp`, `runvil-plugin-rag`, `runvil-plugin-std`, `runvil-plugin-urls` and `runvil-plugin-web` run their own suites as well as participating in Agent integration.
 - `runvil-plugin-bashkit` builds and tests against the local SDK even while Agent has it disabled.
 - `runvil-cloud-providers` builds and tests the model catalog independently. Testing the generator does not publish a catalog or test how Agent consumes new metadata.
 - `runvil-agent` tests the application with its active local dependencies.
@@ -66,6 +67,16 @@ Look for sibling paths next to Runvil packages. If you see a Git revision instea
 ## Check the two MCP transports
 
 Build the debug Agent here and the library under `../runvil-plugin-mcp` with `cargo build --locked` in each checkout. Run `python ../runvil-plugin-mcp/tests/transports.py -v`. The local fixtures check both a linked and dynamically loaded client. Finish compiling the executable before starting this test on Windows.
+
+## Verify CPU retrieval and replay
+
+Follow the [RAG setup guide](https://github.com/cppalliance/runvil-plugin-rag/blob/master/NATIVE.md) to provision the model. Set `RUNVIL_TEST_CACHE` to the absolute path of the embeddings directory and `RUNVIL_TEST_RUNTIME` to the absolute path of the CPU library. Then run the offline integration test.
+
+```sh
+cargo test --locked -p runvil-agent --test it hybrid_resume_queries_live_then_replays_without_assets -- --ignored
+```
+
+The test records a hybrid search, repeats the query live after a journal fork and replays the child with an empty cache and missing library. The ordinary test suite uses lexical mode and requires no downloads.
 
 ## Test the credentials console
 

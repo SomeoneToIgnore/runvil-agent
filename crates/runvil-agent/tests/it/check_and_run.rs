@@ -322,7 +322,7 @@ fn check_and_run_multi_file_includes_and_missing_include_diagnostic() {
     assert_eq!(String::from_utf8(ok_check.stdout).unwrap(), "");
     assert_eq!(
         String::from_utf8(ok_check.stderr).unwrap().trim(),
-        "ok: main.md (1 included prompt, 5 plugins loaded)"
+        "ok: main.md (1 included prompt, 6 plugins loaded)"
     );
 
     let ok_run = bin()

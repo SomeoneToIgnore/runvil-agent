@@ -213,6 +213,28 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Downloaded binary cannot execute on this system (exit code $LASTEXITCODE)"
     }
+    # Older releases and lexical-only targets have no CPU runtime.
+    $RuntimeSource = [System.IO.Path]::Combine($TempDir, "runvil-runtime")
+    if (Test-Path -LiteralPath $RuntimeSource -PathType Container) {
+        $RuntimeDir = [System.IO.Path]::Combine($InstallDir, "runvil-runtime")
+        $RuntimeInfo = [System.IO.Directory]::CreateDirectory($RuntimeDir)
+        if ($RuntimeInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing to install into a linked runtime directory at $RuntimeDir"
+        }
+        foreach ($File in "onnxruntime-LICENSE", "onnxruntime-ThirdPartyNotices.txt", "onnxruntime.dll") {
+            $Destination = [System.IO.Path]::Combine($RuntimeDir, $File)
+            if (Test-Path -LiteralPath $Destination -PathType Container) {
+                throw "Install destination is a directory at $Destination"
+            }
+            $StagedFile = [System.IO.Path]::Combine($RuntimeDir, [System.IO.Path]::GetRandomFileName())
+            try {
+                [System.IO.File]::Copy([System.IO.Path]::Combine($RuntimeSource, $File), $StagedFile)
+                Move-Item -LiteralPath $StagedFile -Destination $Destination -Force
+            } finally {
+                Remove-Item -LiteralPath $StagedFile -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
     Move-Item -LiteralPath $StagedExe -Destination $DestExe -Force
     $StagedExe = $null
 

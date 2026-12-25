@@ -602,6 +602,7 @@ impl CommonRunArgs {
                 search_rps: self.search_rps,
                 endpoints: Vec::new(),
                 invalid_endpoint_urls: Vec::new(),
+                hub: None,
             },
             journal: JournalOptions {
                 journal: self.journal,
@@ -1754,6 +1755,7 @@ mod tests {
                         search_rps: Some(2.5),
                         endpoints: Vec::new(),
                         invalid_endpoint_urls: Vec::new(),
+                        hub: None,
                     },
                     journal: JournalOptions::default(),
                 }),

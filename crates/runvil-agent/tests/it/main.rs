@@ -15,3 +15,4 @@ mod check_and_run;
 mod journal_and_inspect;
 mod mcp_and_service;
 mod providers;
+mod rag;

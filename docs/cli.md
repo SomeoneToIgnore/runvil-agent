@@ -163,6 +163,12 @@ Use `runvil auth --focus hf` to open Hugging Face Hub under **Search & Downloads
 
 To use a mirror, pass its HTTPS root with `--url` or set `HF_ENDPOINT`. Without `--url`, `auth set hf` saves the current Hub root, including any `HF_ENDPOINT` override, alongside the token. To configure a mirror and token entirely through the environment, set both variables. Changing only the URL leaves a saved token inactive at the new destination. You can still remove it or re-enter it for that Hub. `runvil auth test hf` checks `/api/whoami-v2` at the configured Hub.
 
+## Run-local retrieval
+
+Declare `uses: [rag]`. Use `runvil doc rag` for examples and `runvil doc rag/query` for filters and result fields. Index names are shared across sections and concurrent tasks in a single run. Replaying a query returns its saved answer. On resume, the linked Pack observes completed mutations and the first live search waits for reconstruction. Clearing an index leaves document text and search results in the journal.
+
+The default hybrid mode uses CPU inference. Agent looks for ONNX Runtime in `runvil-runtime/` beside its executable and stores verified BGE-small-en-v1.5 data under `~/.runvil/embeddings`. Set `RUNVIL_EMBEDDINGS_DIR` to an absolute cache path and `RUNVIL_ONNX_RUNTIME` to an absolute trusted library path to override these locations. Windows x64, Linux x64 and Apple silicon archives include the library. Other targets require a compatible library or lexical mode. An online live run may fetch about 35 MB on first use. `--offline` requires a preinstalled cache for live semantic work. Check, help and recorded playback never provision a model. See [runtime setup](https://github.com/cppalliance/runvil-plugin-rag/blob/master/NATIVE.md) for preinstallation. Use `rag.create("sources", {method="lexical"})` to work without either asset.
+
 ## Plugins, Web Search, Journal, and Inspection
 
 Install only trusted native Plugins. Every loaded Plugin can read the complete startup credentials. A directory of prompts never supplies libraries. Configure trusted locations at launch. MCP calls cannot add Plugin paths or change the daemon keyring policy.

@@ -276,6 +276,30 @@ if ! "$STAGED" --help >/dev/null 2>&1; then
   exit 1
 fi
 
+# Older releases and lexical-only targets have no CPU runtime.
+if [ -d "$TMP_DIR/runvil-runtime" ]; then
+  runtime="$PHYS_DIR/runvil-runtime"
+  if [ -L "$runtime" ]; then
+    printf '%s\n' "refusing to install into symlink $runtime" >&2
+    exit 1
+  fi
+  mkdir -p "$runtime"
+  case "$OS" in
+    Darwin) library=libonnxruntime.dylib ;;
+    *) library=libonnxruntime.so ;;
+  esac
+  for file in onnxruntime-LICENSE onnxruntime-ThirdPartyNotices.txt "$library"; do
+    [ ! -d "$runtime/$file" ] || exit 1
+    staged_file=$(mktemp "$runtime/.install.XXXXXX")
+    if ! cp "$TMP_DIR/runvil-runtime/$file" "$staged_file" ||
+       ! chmod 644 "$staged_file" ||
+       ! mv -f "$staged_file" "$runtime/$file"; then
+      rm -f "$staged_file"
+      exit 1
+    fi
+  done
+fi
+
 mv -f "$STAGED" "$DEST"
 STAGED=""
 

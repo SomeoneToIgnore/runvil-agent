@@ -6,6 +6,7 @@ mod live;
 mod metadata;
 mod output;
 mod plugin_sets;
+mod rag;
 mod workspace;
 pub use workspace::{FileGrants, Origin, Startup, Workspace, WorkspaceInfo};
 #[cfg(test)]
@@ -117,6 +118,9 @@ impl ModelOptions {
             return Ok(());
         }
         let resolved = store.resolve_for_run(!no_keyring)?;
+        self.hub = resolved
+            .huggingface
+            .map(|hub| (hub.base_url.into(), hub.token));
         self.endpoints = resolved.endpoints;
         self.invalid_endpoint_urls = resolved.invalid_endpoint_urls;
         self.capture_brave_env(broker::non_empty_env);
@@ -138,6 +142,9 @@ impl ModelOptions {
     }
 
     fn add_secrets(&self, redactor: &mut Redactor) {
+        if let Some((_, Some(token))) = &self.hub {
+            redactor.add_secret(token.expose_secret());
+        }
         if let Some(key) = &self.brave_key {
             redactor.add_secret(key);
         }
@@ -626,16 +633,21 @@ async fn execute_with_hooks(
     result
 }
 
-async fn prepare_host_and_env(
-    mut request: RunRequest,
-    mut hooks: SharedHooks,
-) -> Result<(Arc<Host>, ExecEnv), HostFailure> {
+fn request_redactor(request: &RunRequest, hooks: &SharedHooks) -> Redactor {
     let mut redactor = hooks
         .progress
         .as_ref()
         .and_then(|progress| progress.redactor.clone())
         .unwrap_or_else(|| Redactor::from_env(None));
     request.model.add_secrets(&mut redactor);
+    redactor
+}
+
+async fn prepare_host_and_env(
+    mut request: RunRequest,
+    mut hooks: SharedHooks,
+) -> Result<(Arc<Host>, ExecEnv), HostFailure> {
+    let mut redactor = request_redactor(&request, &hooks);
     let offline = request.model.offline;
     let initial_display = request
         .prompt
@@ -703,6 +715,9 @@ async fn prepare_host_and_env(
             })?;
     }
     let app = hooks.runtime.application.as_deref();
+    if let Some(app) = app {
+        app.model.add_secrets(&mut redactor);
+    }
     if let Err(error) = workspace::resolve(&hooks.runtime, &mut request, &mut archived).await {
         return Err(parse_failure(error, redactor, initial_display, offline));
     }
@@ -784,14 +799,14 @@ async fn assemble_host(
     let (host, plugins) = match tokio::task::spawn_blocking(move || {
         if let Some(app) = runtime.application {
             let host = if let Origin::Workspace(ws) = origin {
-                ws.host()
+                ws.execution_host(offline).map_err(|err| vec![err])?
             } else {
-                app.host.clone()
+                app.execution_host(offline)
             };
             return Ok((host, app.approved.clone()));
         }
         let selection = Selection::new(discovered_plugins.files, discovered_plugins.load_builtins)?;
-        runtime.host_for(&selection)
+        runtime.host_for_policy(&selection, !offline)
     })
     .await
     {
@@ -1739,7 +1754,7 @@ mod tests {
             RunOutcome::CheckPassed {
                 prompt_name: String::from("diligence.md"),
                 included_prompts: 0,
-                plugins_loaded: 4,
+                plugins_loaded: 5,
                 warnings: Vec::new(),
             }
         );

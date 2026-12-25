@@ -139,7 +139,7 @@ fn rejected_check_and_help_keep_loads_without_pinning_any_versions() {
     };
     let other = app.open_host_scope();
     let (_, approved) = other.host_for(&clean).unwrap();
-    assert_eq!(approved.active.len(), 4);
+    assert_eq!(approved.active.len(), 5);
     let help = app.plugins.select(&clean, true).unwrap();
     assert!(
         help.set
@@ -300,7 +300,7 @@ fn canonical_aliases_preserve_allowlist_and_shadow_policy() {
     .unwrap();
     let all = Selection::new(vec![file(PluginTier::PromptDir)], true).unwrap();
     let full = sets.select(&all, false).unwrap();
-    assert_eq!(full.active.len(), 4);
+    assert_eq!(full.active.len(), 5);
     let approved = sets.select(&only, false).unwrap();
     assert_eq!(approved.active.len(), 1);
     assert!(!has_pack(&approved.set, "runvil/web"));

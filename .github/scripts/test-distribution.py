@@ -2,6 +2,7 @@ import argparse
 import functools
 import hashlib
 import http.server
+import io
 import os
 import pathlib
 import shutil
@@ -36,13 +37,19 @@ def check_action_metadata(repo_root: pathlib.Path) -> None:
     subprocess.run(["ruby", "-e", ruby_check, str(repo_root / "action.yml")], check=True)
 
 
-def pack_archive(src_bin: pathlib.Path, dest_archive: pathlib.Path, bin_name: str, is_windows: bool) -> str:
+def pack_archive(src_bin: pathlib.Path, dest_archive: pathlib.Path, bin_name: str, is_windows: bool, runtime=()) -> str:
     if is_windows:
         with zipfile.ZipFile(dest_archive, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.write(src_bin, arcname=bin_name)
+            for file in runtime:
+                zf.writestr("runvil-runtime/" + file, file)
     else:
         with tarfile.open(dest_archive, "w:gz") as tf:
             tf.add(src_bin, arcname=bin_name)
+            for file in runtime:
+                entry = tarfile.TarInfo("runvil-runtime/" + file)
+                entry.size = len(file)
+                tf.addfile(entry, io.BytesIO(file.encode()))
     return hashlib.sha256(dest_archive.read_bytes()).hexdigest()
 
 
@@ -65,7 +72,9 @@ def run_smoke(args: argparse.Namespace) -> None:
         d.mkdir(parents=True)
 
     latest_archive = latest_dir / archive_name
-    latest_digest = pack_archive(built_bin, latest_archive, bin_name, is_windows)
+    library = "onnxruntime.dll" if is_windows else "libonnxruntime.dylib" if "darwin" in args.target else "libonnxruntime.so"
+    runtime = (library, "onnxruntime-LICENSE", "onnxruntime-ThirdPartyNotices.txt")
+    latest_digest = pack_archive(built_bin, latest_archive, bin_name, is_windows, runtime)
     (latest_dir / "SHA256SUMS").write_text(f"{latest_digest}  {archive_name}\n", encoding="utf-8")
 
     with tempfile.TemporaryDirectory() as stub_tmp:
@@ -107,6 +116,8 @@ def run_smoke(args: argparse.Namespace) -> None:
         try:
             res = run_installer("latest", tmp_path / "latest")
             assert res.returncode == 0, f"latest install failed:\n{res.stdout}\n{res.stderr}"
+            for file in runtime:
+                assert (tmp_path / "latest" / "runvil-runtime" / file).read_text() == file
             subprocess.run([str(tmp_path / "latest" / bin_name), "prompts/staker.md", "--check", "--input", "Bloomberg LP"], check=True)
 
             res = run_installer("0.0.0-test", tmp_path / "pinned")
@@ -116,6 +127,7 @@ def run_smoke(args: argparse.Namespace) -> None:
 
             assert run_installer("v0.0.0-bad", tmp_path / "bad").returncode != 0
             assert not (tmp_path / "bad" / bin_name).exists()
+            assert not (tmp_path / "bad" / "runvil-runtime").exists()
 
             if not is_windows:
                 fake_home = tmp_path / "profile-home"

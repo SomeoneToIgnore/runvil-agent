@@ -10,6 +10,7 @@ const WORKSPACES: &[(&str, Option<&str>)] = &[
     ("runvil-plugin-mcp", Some("local-api.toml")),
     ("runvil-core", Some("local-api.toml")),
     ("runvil-plugin-bashkit", Some("local-api.toml")),
+    ("runvil-plugin-rag", Some("local-api.toml")),
     ("runvil-plugin-std", Some("local-api.toml")),
     ("runvil-plugin-urls", Some("local-api.toml")),
     ("runvil-plugin-web", Some("local-web.toml")),

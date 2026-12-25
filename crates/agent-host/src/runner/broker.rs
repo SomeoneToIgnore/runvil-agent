@@ -145,6 +145,8 @@ pub struct ModelOptions {
     pub endpoints: Vec<Endpoint>,
     /// Routes that must fail locally instead of falling back to another server.
     pub invalid_endpoint_urls: Vec<String>,
+    /// Hub root and optional bearer token from the startup credential snapshot.
+    pub hub: Option<(String, Option<SecretString>)>,
 }
 
 impl fmt::Debug for ModelOptions {

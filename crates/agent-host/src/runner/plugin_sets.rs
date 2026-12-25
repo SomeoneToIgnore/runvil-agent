@@ -44,7 +44,8 @@ impl Selection {
                 .with_plugin(runvil_plugin_sdk::entry::<web_plugin::Web>)
                 .with_plugin(runvil_plugin_sdk::entry::<urls_plugin::Urls>)
                 .with_plugin(runvil_plugin_sdk::entry::<lexical_plugin::Lexical>)
-                .with_plugin(runvil_plugin_sdk::entry::<mcp_plugin::Mcp>);
+                .with_plugin(runvil_plugin_sdk::entry::<mcp_plugin::Mcp>)
+                .with_plugin(runvil_plugin_sdk::entry::<rag_plugin::Rag>);
         }
         let (set, reports) = builder.build();
         let (active, warnings, approvals) = inspect_reports(&reports, self, false)?;
@@ -269,6 +270,7 @@ impl PluginSets {
                     self.linked::<web_plugin::Web>(),
                     self.linked::<urls_plugin::Urls>(),
                     self.linked::<lexical_plugin::Lexical>(),
+                    self.linked::<rag_plugin::Rag>(),
                 ]);
             }
             let mut failures = Vec::new();
@@ -284,7 +286,8 @@ impl PluginSets {
             let (set, reports) = builder.build();
             let (active, warnings, approvals) = inspect_reports(&reports, selection, docs)?;
             self.approve_versions(&reports, selection)?;
-            // Only the four linked implementations above opt in. The set
+            // The four stateless linked implementations opt in. RAG restores
+            // state separately through the replay observer. The set
             // deduplicates handles, so match its slots by allocation rather
             // than by registration order, Plugin name, version or Pack id.
             let shipped = &loads[selection.files.len()..];
@@ -294,6 +297,7 @@ impl PluginSets {
                 .enumerate()
                 .filter(|(_, plugin)| {
                     matches!(plugin.source(), PluginSource::Linked)
+                        && plugin.name() != "rag"
                         && shipped
                             .iter()
                             .flatten()
@@ -384,7 +388,7 @@ fn inspect_reports(
 
 // The allocation is the scope identity. Its private map supplies the other
 // half of the Host key, so external clients cannot choose another scope's ID.
-type HostCache = BTreeMap<Selection, Arc<OnceLock<Arc<Host>>>>;
+type HostCache = BTreeMap<(Selection, super::rag::Settings), Arc<OnceLock<Arc<Host>>>>;
 pub(super) struct HostScopeId(Mutex<Option<HostCache>>);
 
 impl Drop for HostScopeId {
@@ -438,13 +442,27 @@ impl SharedRuntime {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn host_for(
         &self,
         key: &Selection,
     ) -> Result<(Arc<Host>, Arc<Approved>), Vec<Error>> {
+        self.host_for_policy(key, false)
+    }
+
+    pub(super) fn host_for_policy(
+        &self,
+        key: &Selection,
+        downloads: bool,
+    ) -> Result<(Arc<Host>, Arc<Approved>), Vec<Error>> {
         self.check_scope().map_err(|error| vec![error])?;
         let approved = self.plugins.select(key, false)?;
-        let attach = || build_host(Arc::clone(&approved.set));
+        let config = super::rag::Settings::for_process(downloads);
+        let attach = || {
+            Host::builder(Arc::new(PromptSet::new()))
+                .with_plugins(approved.set.clone())
+                .build_with_settings(|p| config.for_plugin(p, false))
+        };
         let Some(scope) = &self.scope else {
             return Ok((attach(), approved));
         };
@@ -454,15 +472,9 @@ impl SharedRuntime {
             .unwrap_or_else(PoisonError::into_inner)
             .as_mut()
             .ok_or_else(|| vec![Error::setup("host_scope", "Host scope is closed")])?
-            .entry(key.clone())
+            .entry((key.clone(), config.clone()))
             .or_default()
             .clone();
-        Ok((Arc::clone(slot.get_or_init(attach)), approved))
+        Ok((slot.get_or_init(attach).clone(), approved))
     }
-}
-
-fn build_host(plugins: Arc<PluginSet>) -> Arc<Host> {
-    Host::builder(Arc::new(PromptSet::new()))
-        .with_plugins(plugins)
-        .build()
 }
