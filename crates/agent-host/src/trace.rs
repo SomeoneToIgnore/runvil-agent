@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 
 use crate::discovery::ensure_parent_dir;
 use crate::redact::Redactor;
-use crate::runner::metadata::{Routes, Target};
+use crate::runner::metadata::{Routes, Target, TraceRoute, redact_error_secrets};
 
 /// Destination for streaming redacted JSONL trace records (`--trace`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +97,7 @@ struct TraceState {
     next_run_id: i64,
     active_run_id: Option<RunId>,
     ended: bool,
+    private_paths: Vec<String>,
 }
 
 impl TraceRecorder {
@@ -146,8 +147,19 @@ impl TraceRecorder {
                 next_run_id: 1,
                 active_run_id: None,
                 ended: false,
+                private_paths: Vec::new(),
             }),
         })
+    }
+
+    pub(crate) fn record_private_path(&self, path: String) {
+        if path.len() <= 1 {
+            return;
+        }
+        let mut state = self.lock();
+        if !state.private_paths.contains(&path) {
+            state.private_paths.push(path);
+        }
     }
 
     pub(crate) fn emit_plugin_loaded(
@@ -208,20 +220,14 @@ impl TraceRecorder {
         self.emit_host_event("route_failed", payload)
     }
 
-    pub(crate) fn emit_model_error(
-        &self,
-        op: &'static str,
-        provider: Option<&str>,
-        model: Option<&str>,
-        origin: Option<&str>,
-        error: &Error,
-    ) {
+    pub(crate) fn emit_model_error(&self, op: &'static str, route: &TraceRoute, error: &Error) {
         let reason = error.facts.get(&ErrorFact::Reason).and_then(Value::as_str);
         let payload = json!({
             "op": op,
-            "provider": provider,
-            "model": model,
-            "origin": origin,
+            "endpoint": route.endpoint,
+            "provider": route.provider,
+            "model": route.model,
+            "origin": route.origin,
             "code": error.code.tag(),
             "prose": error.code.prose(),
             "reason": reason,
@@ -323,10 +329,17 @@ impl TraceRecorder {
 
     fn record_end_sync(&self, run: RunId, result: &Result<String, Error>) -> Result<(), Error> {
         let mut state = self.lock();
+        let mut redactor = self.redactor.detached();
+        if let Err(error) = result {
+            for path in &state.private_paths {
+                redactor.add_secret(path);
+            }
+            redact_error_secrets(error, &mut redactor);
+        }
         state.ended = true;
         write_entry(
             &mut state,
-            &self.redactor,
+            &redactor,
             EntryMeta::host(TokioTimer.now(), Some(run.get()), "run_end"),
             run_end_payload(result),
         )

@@ -710,13 +710,20 @@ fn trace_logs_route_and_model_connection_failures_without_leaking_paths() {
     let prompt = temp.path().join("ask.md");
     fs::write(
         &prompt,
-        "---\nname: a\ndescription: Ask\nrunvil: 0\n---\n\n## Ask\n\n```lua\nlocal ok = pcall(models.infer, models.get('fast'), 'hi')\nreturn ok and 'ok' or 'caught'\n```\n",
+        "---\nname: a\ndescription: Ask\nrunvil: 0\n---\n\n## Ask\n\n```lua\nreturn models.infer(models.get('fast'), 'hi')\n```\n",
     )
     .unwrap();
-    let drop_srv = MockHttpServer::start(|mut stream| {
+    let echo_srv = MockHttpServer::start(|mut stream| {
         let _ = read_http_request(&mut stream);
+        let body = b"{\"error\":{\"url\":\"https://example.invalid/v1/tenant(prod)/VERY_PRIVATE\",\"auth\":\"https://user:abc'CANARY@example.invalid/VERY_PRIVATE\",\"code\":\"keep_error_tag\",\"message\":\"depcanary-8000.proxy.runpod.net/v1 /PRIVATE_ROOT/v1/chat/completions http://user:CANARY@localhost/VERY_PRIVATE :PW_CANARY@test.invalid user:CANARY,pass@test.invalid/p user:CANARY@[::1]:443/p\",\"extra\":\"user:CANARY'pass@test.invalid/p\"}}";
+        let head = format!(
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body);
     });
-    let origin = format!("http://{}", drop_srv.addr());
+    let origin = format!("http://{}", echo_srv.addr());
     let trace = temp.path().join("trace.jsonl");
     let secret = "AIzaSyTraceLoggingSecret99";
 
@@ -725,9 +732,12 @@ fn trace_logs_route_and_model_connection_failures_without_leaking_paths() {
         &prompt,
         &trace,
         &[
-            "--model=openai//private/token=CANARY",
+            "--error-format=json",
+            "--model=openai/api.example.com/PRIVATE_ROOT/v1",
             "--role=fast=gemini/flash",
+            "--role=strong=openai-responses/gpt-5",
             "--role=small=runpod/depcanary/team/model",
+            "--role=creative=openai/depcanary.api.runpod.ai:443",
         ],
         &[
             ("OPENAI_API_KEY", "sk-openai-canary"),
@@ -740,40 +750,56 @@ fn trace_logs_route_and_model_connection_failures_without_leaking_paths() {
             ("RUNPOD_API_KEY", "rp_secret_canary"),
         ],
     );
-    drop_srv.stop();
-    assert_eq!(out.status.code(), Some(0));
+    echo_srv.stop();
+    assert_eq!(out.status.code(), Some(1));
 
+    let diag_stderr = String::from_utf8_lossy(&out.stderr);
     let (trace_text, entries) = read_trace_entries(&trace);
     for forbidden in [
         secret,
         "sk-openai-canary",
         "PRIVATE_ROOT",
         "CANARY",
+        "PW_CANARY",
         "depcanary",
+        "VERY_PRIVATE",
     ] {
         assert!(!trace_text.contains(forbidden), "{trace_text}");
+        assert!(!diag_stderr.contains(forbidden), "{diag_stderr}");
     }
     let find = |kind: &str| entries.iter().find(|e| e["kind"] == json!(kind)).unwrap();
     assert_eq!(find("run_start")["payload"]["model_origin"], json!(origin));
     let targets = find("route_resolved")["payload"]["targets"]
         .as_array()
         .unwrap();
-    assert!(
-        targets.iter().any(|t| {
-            t["provider"] == "openai" && t["model"].is_null() && t["origin"].is_null()
-        })
-    );
     assert!(targets.iter().any(|t| {
-        t["provider"] == "runpod"
+        t["endpoint"] == "openai"
+            && t["provider"] == "openai"
+            && t["model"].is_null()
+            && t["origin"].is_null()
+    }));
+    assert!(targets.iter().any(|t| {
+        t["endpoint"] == "openai-responses" && t["provider"] == "openai" && t["model"] == "gpt-5"
+    }));
+    assert!(targets.iter().any(|t| {
+        t["endpoint"] == "runpod"
+            && t["provider"] == "runpod"
             && t["model"] == "team/model"
             && t["origin"] == "https://api.runpod.ai"
     }));
     let model_err = &find("model_error")["payload"];
     assert_eq!(model_err["op"], json!("infer"));
+    assert_eq!(model_err["endpoint"], json!("gemini"));
     assert_eq!(model_err["provider"], json!("gemini"));
     assert_eq!(model_err["model"], json!("flash"));
     assert_eq!(model_err["origin"], json!(origin));
-    assert_eq!(model_err["code"], json!("transport"));
+    assert_eq!(model_err["code"], json!("rejected"));
+    let run_end_msg = find("run_end")["payload"]["message"].as_str().unwrap_or("");
+    assert!(!run_end_msg.contains("PRIVATE_ROOT"), "{run_end_msg}");
+    assert!(!run_end_msg.contains("VERY_PRIVATE"), "{run_end_msg}");
+    assert!(!run_end_msg.contains("CANARY"), "{run_end_msg}");
+    assert!(run_end_msg.contains("keep_error_tag"), "{run_end_msg}");
+    assert!(diag_stderr.contains("keep_error_tag"), "{diag_stderr}");
 }
 
 #[test]
@@ -783,7 +809,7 @@ fn trace_logs_rejected_key_and_setup_failures_without_leaking_userinfo() {
     let prompt = temp.path().join("ask.md");
     fs::write(
         &prompt,
-        "---\nname: a\ndescription: Ask\nrunvil: 0\n---\n\n## Ask\n\n```lua\nlocal ok = pcall(models.infer, models.get('fast'), 'hi')\nreturn ok and 'ok' or 'caught'\n```\n",
+        "---\nname: a\ndescription: Ask\nrunvil: 0\n---\n\n## Prep\n\n```lua\nvar.ready = true\n```\n\n## Ask\n\n```lua\nlocal ok = pcall(models.infer, models.get('fast'), 'hi')\nreturn ok and 'ok' or 'caught'\n```\n",
     )
     .unwrap();
     let auth_srv = MockHttpServer::start(|mut stream| {
@@ -792,21 +818,55 @@ fn trace_logs_rejected_key_and_setup_failures_without_leaking_userinfo() {
             b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
         );
     });
-    let auth_trace = temp.path().join("auth-trace.jsonl");
     let auth_url = format!("http://{}/v1beta", auth_srv.addr());
-    let auth_out = run_traced(
-        &creds,
-        &prompt,
-        &auth_trace,
-        &["--role=fast=gemini/flash"],
-        &[
-            ("GEMINI_API_KEY", "AIzaSyTraceLoggingSecret99"),
-            ("GEMINI_BASE_URL", &auth_url),
-        ],
-    );
+    let journal = temp.path().join("runs.db");
+    let stop_out = isolated_bin(&creds)
+        .arg(&prompt)
+        .args([
+            "--journal",
+            journal.to_str().unwrap(),
+            "--stop-before",
+            "Ask",
+            "--role=fast=gemini/flash",
+        ])
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env("GEMINI_API_KEY", "AIzaSyTraceLoggingSecret99")
+        .env("GEMINI_BASE_URL", &auth_url)
+        .output()
+        .unwrap();
+    assert_eq!(stop_out.status.code(), Some(0));
+
+    let replay_trace = temp.path().join("replay-trace.jsonl");
+    let replay_out = isolated_bin(&creds)
+        .args([
+            "continue",
+            "1",
+            "--journal",
+            journal.to_str().unwrap(),
+            "--trace",
+            replay_trace.to_str().unwrap(),
+        ])
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env("GEMINI_API_KEY", "AIzaSyTraceLoggingSecret99")
+        .env("GEMINI_BASE_URL", &auth_url)
+        .output()
+        .unwrap();
     auth_srv.stop();
-    assert_eq!(auth_out.status.code(), Some(0));
-    let (_, auth_entries) = read_trace_entries(&auth_trace);
+    assert_eq!(replay_out.status.code(), Some(0));
+    let (_, auth_entries) = read_trace_entries(&replay_trace);
+    assert!(
+        auth_entries
+            .iter()
+            .any(|e| e["kind"] == "route_resolved"
+                && e["payload"]["targets"][0]["endpoint"] == "gemini"),
+        "{auth_entries:?}"
+    );
     let auth_err = &auth_entries
         .iter()
         .find(|e| e["kind"] == "model_error")
@@ -820,14 +880,19 @@ fn trace_logs_rejected_key_and_setup_failures_without_leaking_userinfo() {
         &prompt,
         &fail_trace,
         &[
-            "--model=user:CANARY@test.invalid/private",
+            "--error-format=json",
+            "--model=user:e@test.invalid/private",
             "--role=fast=openai/ok",
         ],
         &[],
     );
     assert_eq!(bad.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(!stderr.contains("user:e@test.invalid"), "{stderr}");
+    let diag_json: Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(diag_json["code"], json!("provider.config"));
     let (fail_raw, fail_entries) = read_trace_entries(&fail_trace);
-    assert!(!fail_raw.contains("CANARY"), "{fail_raw}");
+    assert!(!fail_raw.contains("user:e@test.invalid"), "{fail_raw}");
     assert_eq!(fail_entries[0]["kind"], json!("route_failed"));
     assert_eq!(fail_entries[0]["payload"]["code"], json!("invalid_value"));
 }

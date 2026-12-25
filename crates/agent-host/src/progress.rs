@@ -118,6 +118,8 @@ pub struct ProgressSnapshot {
 pub struct InferenceFailure {
     /// Execution stage (`"setup"`, `"catalog"`, or `"infer"`).
     pub op: String,
+    /// Sanitized endpoint identifier when known (for example `openai-responses`).
+    pub endpoint: Option<String>,
     /// Sanitized provider name when known.
     pub provider: Option<String>,
     /// Sanitized model identifier when safe to expose.
@@ -379,6 +381,9 @@ fn redact_inference_failure(
     mut failure: InferenceFailure,
     redactor: &Redactor,
 ) -> InferenceFailure {
+    failure.endpoint = failure
+        .endpoint
+        .map(|s| redactor.redact_str(&s).into_owned());
     failure.provider = failure
         .provider
         .map(|s| redactor.redact_str(&s).into_owned());

@@ -25,6 +25,7 @@ const SECRET_PREFIXES: &[&str] = &[
     "AKIA",
     "AIza",
     "BSA",
+    "hf_",
     "rvk_",
     "rpa_",
     "sk-",

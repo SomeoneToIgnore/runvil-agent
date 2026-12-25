@@ -1488,8 +1488,9 @@ async fn mcp_reports_inference_failures_with_troubleshooting_guidance() {
     assert_eq!(sc["inference_error"]["model"], "flash");
     assert_eq!(sc["inference_error"]["origin"], drop_origin);
     assert_eq!(sc["inference_error"]["code"], "transport");
-    let inf_raw = serde_json::to_string(&sc["inference_error"]).expect("json");
-    assert!(!inf_raw.contains("PRIVATE_ROOT") && !inf_raw.contains(secret));
+    let full_raw = res.to_string();
+    assert!(!full_raw.contains("PRIVATE_ROOT"), "{full_raw}");
+    assert!(!full_raw.contains(secret), "{full_raw}");
     assert!(
         res["result"]["content"][0]["text"]
             .as_str()
@@ -1534,11 +1535,21 @@ async fn mcp_reports_inference_failures_with_troubleshooting_guidance() {
             .iter()
             .any(|s| s.as_str().unwrap_or("").contains("gemini"))
     );
-
-    let (_, _, roles_raw) = post_rpc(&client, &handle.mcp_url(), Some(&sid), &json!({
-        "jsonrpc": "2.0", "id": 13, "method": "resources/read", "params": { "uri": "runvil://models/roles" }
-    })).await;
-    assert!(!roles_raw.contains("PRIVATE_ROOT"), "{roles_raw}");
+    let hf_res = call_tool(
+        &client,
+        &handle,
+        &sid,
+        16,
+        "runvil_models",
+        json!({ "provider": "hf" }),
+    )
+    .await;
+    assert_eq!(
+        hf_res["result"]["structuredContent"]["troubleshooting"],
+        json!([
+            "Provider `hf` returned no discoverable model endpoints. Omit `provider` to list configured model providers."
+        ])
+    );
 
     let auth_res = call_tool(
         &client,
@@ -1559,6 +1570,13 @@ async fn mcp_reports_inference_failures_with_troubleshooting_guidance() {
         auth_res["result"]["structuredContent"]["inference_error"]["credential_env"],
         "OPENAI_API_KEY"
     );
+    assert!(
+        auth_res["result"]["structuredContent"]["troubleshooting"]
+            .as_array()
+            .expect("s")
+            .iter()
+            .any(|s| s.as_str().unwrap_or("").contains("restart the MCP daemon"))
+    );
 
     let no_model = call_tool(
         &client,
@@ -1575,8 +1593,94 @@ async fn mcp_reports_inference_failures_with_troubleshooting_guidance() {
         no_model["result"]["structuredContent"]["inference_error"]["op"],
         "setup"
     );
+    assert_eq!(
+        no_model["result"]["structuredContent"]["inference_error"]["reason"],
+        "provider_config"
+    );
+
+    let bad_ep = call_tool(
+        &client,
+        &handle,
+        &sid,
+        19,
+        "runvil_run",
+        json!({
+            "prompt": prompt.to_string_lossy(),
+            "model": "user:CANARY@test.invalid/private",
+            "wait_seconds": 15
+        }),
+    )
+    .await;
+    let bad_ep_raw = bad_ep.to_string();
+    assert!(!bad_ep_raw.contains("CANARY"), "{bad_ep_raw}");
 
     handle.shutdown().await;
     drop_srv.stop();
     auth_srv.stop();
+
+    let role_creds = temp.path().join("role-creds");
+    let role_store = agent_auth::CredentialStore::open_vault_only(role_creds.clone());
+    role_store
+        .set("openai", "OpaqueCustomSecretToken77")
+        .expect("opaque key");
+    role_store
+        .set_role("fast", Some("runpod/depcanary/team/m"))
+        .expect("seed role");
+    role_store
+        .set_role("strong", Some("openai/OpaqueCustomSecretToken77"))
+        .expect("seed secret role");
+    let role_handle = start_server(ServeOptions {
+        port: 0,
+        no_keyring: false,
+        credentials_dir: Some(role_creds),
+        publish_daemon_file: false,
+        ..ServeOptions::default()
+    })
+    .await
+    .expect("start role server");
+    role_store
+        .set_role("fast", Some("openai/changed-after-start"))
+        .expect("mutate role");
+    let (role_sid, _) = init_session(&client, &role_handle).await;
+    let role_models = call_tool(
+        &client,
+        &role_handle,
+        &role_sid,
+        17,
+        "runvil_models",
+        json!({ "discover": false }),
+    )
+    .await;
+    assert_eq!(
+        role_models["result"]["structuredContent"]["roles"]["fast"],
+        "runpod"
+    );
+    assert_eq!(
+        role_models["result"]["structuredContent"]["roles"]["strong"],
+        "openai"
+    );
+    assert!(
+        !role_models
+            .to_string()
+            .contains("OpaqueCustomSecretToken77")
+    );
+    let (roles_status, _, roles_raw) = post_rpc(&client, &role_handle.mcp_url(), Some(&role_sid), &json!({
+        "jsonrpc": "2.0", "id": 18, "method": "resources/read", "params": { "uri": "runvil://models/roles" }
+    })).await;
+    assert_eq!(roles_status.as_u16(), 200);
+    let roles_doc: Value = serde_json::from_str(&roles_raw).expect("roles rpc");
+    let roles_body: Value = serde_json::from_str(
+        roles_doc["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("roles text"),
+    )
+    .expect("roles json");
+    assert_eq!(roles_body["roles"]["fast"], "runpod");
+    assert_eq!(roles_body["roles"]["strong"], "openai");
+    assert!(!roles_raw.contains("depcanary"), "{roles_raw}");
+    assert!(
+        !roles_raw.contains("OpaqueCustomSecretToken77"),
+        "{roles_raw}"
+    );
+    role_handle.shutdown().await;
 }

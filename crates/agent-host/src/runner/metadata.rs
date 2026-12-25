@@ -125,21 +125,51 @@ fn parse_http_origin(raw: &str) -> Option<String> {
     (origin.len() <= 300).then_some(origin)
 }
 
-fn safe_provider(raw: &str) -> Option<String> {
+fn safe_provider_with(raw: &str, redactor: &crate::redact::Redactor) -> Option<String> {
     (!raw.is_empty()
         && raw.len() <= 64
         && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        && crate::redact::Redactor::default().redact_str(raw) == raw)
+        && redactor.redact_str(raw) == raw)
         .then(|| raw.to_owned())
 }
 
-fn safe_model(raw: &str) -> Option<String> {
+fn is_deployment_host(segment: &str) -> bool {
+    let host = segment
+        .split_once(':')
+        .map_or(segment, |(h, _)| h)
+        .trim_end_matches('.');
+    let lower = host.to_ascii_lowercase();
+    lower.contains(".proxy.")
+        || [".runpod.ai", ".runpod.net"]
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
+}
+
+fn is_scheme_free_host(segment: &str) -> bool {
+    segment.contains('.')
+        || segment.contains('@')
+        || segment.contains(':')
+        || segment.eq_ignore_ascii_case("localhost")
+}
+
+fn safe_model_with(raw: &str, redactor: &crate::redact::Redactor) -> Option<String> {
     if raw.is_empty() || raw.len() > 256 {
         return None;
     }
     let segments = raw.split('/').collect::<Vec<_>>();
+    if segments.iter().any(|seg| is_deployment_host(seg)) {
+        return None;
+    }
+    if segments.len() > 1
+        && (is_scheme_free_host(segments[0])
+            || segments
+                .iter()
+                .any(|seg| seg.to_ascii_lowercase().contains("runpod")))
+    {
+        return None;
+    }
     if segments.iter().enumerate().any(|(idx, seg)| {
         seg.is_empty()
             || matches!(*seg, "." | "..")
@@ -153,20 +183,27 @@ fn safe_model(raw: &str) -> Option<String> {
     }) {
         return None;
     }
-    if crate::redact::Redactor::default().redact_str(raw) != raw {
+    if redactor.redact_str(raw) != raw {
         return None;
     }
     Some(raw.to_owned())
 }
 
-/// Returns a safe `<provider>/<model>` or `<provider>` label without secrets, paths, or deployments.
-#[must_use]
-pub fn sanitize_selector(raw: &str) -> Option<String> {
-    match sanitize_selector_parts(raw) {
+pub(super) fn sanitize_selector_with(
+    raw: &str,
+    redactor: &crate::redact::Redactor,
+) -> Option<String> {
+    match sanitize_selector_parts_with(raw, redactor) {
         (Some(provider), Some(model)) => Some(format!("{provider}/{model}")),
         (Some(provider), None) => Some(provider),
         (None, _) => None,
     }
+}
+
+/// Returns a safe `<provider>/<model>` or `<provider>` label without secrets, paths, or deployments.
+#[must_use]
+pub fn sanitize_selector(raw: &str) -> Option<String> {
+    sanitize_selector_with(raw, &crate::redact::Redactor::default())
 }
 
 pub(super) fn private_base_path(base_url: &str) -> Option<String> {
@@ -204,8 +241,13 @@ pub fn redact_error_secrets(error: &Error, redactor: &mut crate::redact::Redacto
         }
     } {
         let after = &rest[pos..];
-        let end = after.find(char::is_whitespace).unwrap_or(after.len());
-        let token = after[..end].trim_end_matches([')', ']', '>', '"', '\'', '`', '.', ',', ';']);
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '`' | '<' | '>' | '{' | '}'))
+            .unwrap_or(after.len());
+        let mut token = after[..end].trim_end_matches([')', '\'', '.', ',', ';']);
+        if !token.contains("::") {
+            token = token.trim_end_matches(']');
+        }
         if let Some(origin) = parse_http_origin(token) {
             match token.strip_prefix(&origin) {
                 Some(suffix) if suffix.len() > 1 => redactor.add_secret(suffix),
@@ -217,36 +259,74 @@ pub fn redact_error_secrets(error: &Error, redactor: &mut crate::redact::Redacto
         }
         rest = &after[end..];
     }
+    for raw in error
+        .message
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '`' | '{' | '}'))
+    {
+        scan_error_token(raw, redactor);
+    }
 }
 
-fn sanitize_selector_parts(selector: &str) -> (Option<String>, Option<String>) {
+fn scan_error_token(raw: &str, redactor: &mut crate::redact::Redactor) {
+    let mut token = raw.trim_matches(['(', '<', ')', '>', '.', ',', ';', '"', '\'', '`', '{', '}']);
+    if !token.contains("::") {
+        token = token.trim_matches(['[', ']']);
+    }
+    if token.is_empty() || token.contains("://") {
+        return;
+    }
+    let host_prefix = token.split('/').next().unwrap_or(token);
+    if is_deployment_host(host_prefix) {
+        redactor.add_secret(token);
+        return;
+    }
+    if let Some((userinfo, host)) = token.rsplit_once('@')
+        && !host.is_empty()
+        && let Some((_, secret)) = userinfo.split_once(':')
+        && !secret.is_empty()
+    {
+        redactor.add_secret(token);
+    }
+}
+
+fn sanitize_selector_parts_with(
+    selector: &str,
+    redactor: &crate::redact::Redactor,
+) -> (Option<String>, Option<String>) {
     let Some((raw_provider, raw_model)) = broker::direct_parts(selector) else {
         return (None, None);
     };
-    let Some(provider) = safe_provider(raw_provider) else {
+    let Some(provider) = safe_provider_with(raw_provider, redactor) else {
         return (None, None);
     };
     let model = if provider.eq_ignore_ascii_case("runpod") && raw_model.contains('/') {
         None
     } else {
-        safe_model(raw_model)
+        safe_model_with(raw_model, redactor)
     };
     (Some(provider), model)
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TraceRoute {
+    pub(crate) endpoint: Option<String>,
+    pub(crate) provider: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) origin: Option<String>,
+}
+
 pub(crate) fn build_inference_failure(
     op: &'static str,
-    provider: Option<String>,
-    model: Option<String>,
-    origin: Option<String>,
+    route: TraceRoute,
     error: &Error,
 ) -> InferenceFailure {
     let reason = error.facts.get(&ErrorFact::Reason).and_then(Value::as_str);
     InferenceFailure {
         op: String::from(op),
-        provider,
-        model,
-        origin,
+        endpoint: route.endpoint,
+        provider: route.provider,
+        model: route.model,
+        origin: route.origin,
         code: String::from(error.code.tag()),
         reason: reason.map(str::to_owned),
         credential_env: credential_env(error, reason).map(str::to_owned),
@@ -274,7 +354,8 @@ pub(crate) fn setup_inference_failure(error: &Error) -> Option<InferenceFailure>
     if !is_inference_setup {
         return None;
     }
-    let (provider, model) = if matches!(
+    let default_redactor = crate::redact::Redactor::default();
+    let (endpoint, model) = if matches!(
         reason,
         Some("provider_auth" | "provider_rejected_key" | "provider_empty_key" | "provider_config")
     ) {
@@ -282,38 +363,59 @@ pub(crate) fn setup_inference_failure(error: &Error) -> Option<InferenceFailure>
             .facts
             .get(&ErrorFact::Path)
             .and_then(Value::as_str)
-            .map_or((None, None), sanitize_selector_parts)
+            .map_or((None, None), |path| {
+                sanitize_selector_parts_with(path, &default_redactor)
+            })
     } else {
         (None, None)
     };
+    let provider = endpoint.as_deref().map(canonical_provider_for_endpoint);
     Some(build_inference_failure(
-        "setup", provider, model, None, error,
+        "setup",
+        TraceRoute {
+            endpoint,
+            provider,
+            model,
+            origin: None,
+        },
+        error,
     ))
 }
 
+fn canonical_provider_for_endpoint(endpoint: &str) -> String {
+    if endpoint.eq_ignore_ascii_case("openai-responses") {
+        return String::from("openai");
+    }
+    harness_client::provider_by_name(endpoint)
+        .map_or_else(|| endpoint.to_owned(), |spec| spec.name.clone())
+}
+
 impl Target {
-    pub(super) fn trace_parts(&self) -> (Option<String>, Option<String>, Option<String>) {
+    pub(super) fn trace_parts(&self) -> TraceRoute {
+        let default_redactor = crate::redact::Redactor::default();
         let model = if self.provider.eq_ignore_ascii_case("runpod")
             && self.deployment.is_none()
             && self.model.contains('/')
         {
             None
         } else {
-            safe_model(&self.model)
+            safe_model_with(&self.model, &default_redactor)
         };
-        (
-            safe_provider(&self.provider),
+        TraceRoute {
+            endpoint: safe_provider_with(&self.server, &default_redactor),
+            provider: safe_provider_with(&self.provider, &default_redactor),
             model,
-            parse_http_origin(&self.endpoint.origin),
-        )
+            origin: parse_http_origin(&self.endpoint.origin),
+        }
     }
 
     pub(crate) fn trace_json(&self) -> Value {
-        let (provider, model, origin) = self.trace_parts();
+        let route = self.trace_parts();
         json!({
-            "provider": provider,
-            "model": model,
-            "origin": origin,
+            "endpoint": route.endpoint,
+            "provider": route.provider,
+            "model": route.model,
+            "origin": route.origin,
         })
     }
 }
@@ -337,10 +439,7 @@ impl Routes {
         parse_http_origin(&endpoint.origin)
     }
 
-    pub(super) fn trace_target(
-        &self,
-        id: &ModelId,
-    ) -> Option<(Option<String>, Option<String>, Option<String>)> {
+    pub(super) fn trace_target(&self, id: &ModelId) -> Option<TraceRoute> {
         match self {
             Self::Offline => None,
             Self::Direct { targets, .. } => {

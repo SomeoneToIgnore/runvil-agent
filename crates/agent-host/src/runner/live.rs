@@ -245,19 +245,15 @@ impl Routing {
                 services,
                 selected_model,
             } => {
-                if !observers.is_empty() {
-                    let _ = services.observers.set(observers);
-                }
+                let _ = services.observers.set(observers);
                 let session = session.ok_or_else(|| conflict("missing replay session"))?;
                 let mut setup = session.setup_deferred(services, timer)?;
                 setup.selected_model = selected_model;
                 Ok(setup)
             }
             Self::Fresh { resolved, .. } => {
-                if let Some(progress) = &observers.progress {
-                    for path in resolved.private_paths {
-                        progress.record_private_path(path);
-                    }
+                for path in resolved.private_paths {
+                    observers.record_private_path(path);
                 }
                 let broker = broker::trace_broker(resolved.broker, resolved.routes, observers);
                 Ok(match session {
@@ -378,13 +374,12 @@ impl Services {
                         .iter()
                         .find(|t| t.matches(id))
                         .ok_or_else(|| conflict("unrecorded direct model"))?;
-                    let progress = self.observers.get().and_then(|obs| obs.progress.as_ref());
                     let broker = broker::pinned_direct(
                         target,
                         self.credentials().await?,
                         &mut self.redactor.clone(),
                         &self.runtime,
-                        progress,
+                        self.observers.get(),
                     )?;
                     Ok((target, broker))
                 }

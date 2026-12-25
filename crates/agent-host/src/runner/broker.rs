@@ -20,7 +20,7 @@ use runvil_journal::JournalError;
 
 use super::live::CredentialPolicy;
 use super::metadata::{
-    EndpointId, Routes, Target, build_inference_failure, conflict, private_base_path,
+    EndpointId, Routes, Target, TraceRoute, build_inference_failure, conflict, private_base_path,
 };
 use super::plugin_sets::{HostScopeId, PluginSets};
 use crate::progress::{RunCancel, RunProgress};
@@ -188,11 +188,33 @@ pub(super) struct BrokerResolution {
 pub(super) struct RouteObservers {
     pub(super) trace: Option<Arc<TraceRecorder>>,
     pub(super) progress: Option<RunProgress>,
+    pub(super) private_paths: Arc<Mutex<Vec<String>>>,
 }
 
 impl RouteObservers {
     pub(super) fn is_empty(&self) -> bool {
         self.trace.is_none() && self.progress.is_none()
+    }
+
+    pub(super) fn record_private_path(&self, path: String) {
+        if path.len() <= 1 {
+            return;
+        }
+        {
+            let mut guard = self
+                .private_paths
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !guard.contains(&path) {
+                guard.push(path.clone());
+            }
+        }
+        if let Some(trace) = &self.trace {
+            trace.record_private_path(path.clone());
+        }
+        if let Some(progress) = &self.progress {
+            progress.record_private_path(path);
+        }
     }
 }
 
@@ -210,14 +232,16 @@ impl InferenceBroker for TracingBroker {
         Box::pin(async move {
             let result = inner.models().await;
             if let Err(err) = &result {
-                let origin = routes.trace_origin();
+                let route = TraceRoute {
+                    origin: routes.trace_origin(),
+                    ..TraceRoute::default()
+                };
                 if let Some(trace) = &observers.trace {
-                    trace.emit_model_error("catalog", None, None, origin.as_deref(), err);
+                    trace.emit_model_error("catalog", &route, err);
                 }
                 if let Some(progress) = &observers.progress {
-                    progress.record_inference_failure(build_inference_failure(
-                        "catalog", None, None, origin, err,
-                    ));
+                    progress
+                        .record_inference_failure(build_inference_failure("catalog", route, err));
                 }
             }
             result
@@ -244,21 +268,12 @@ impl InferenceBroker for TracingBroker {
         Box::pin(async move {
             let result = inner.infer(request, on_event).await;
             if let Err(err) = &result {
-                let (provider, model, origin) =
-                    routes.trace_target(&model_id).unwrap_or((None, None, None));
+                let route = routes.trace_target(&model_id).unwrap_or_default();
                 if let Some(trace) = &observers.trace {
-                    trace.emit_model_error(
-                        "infer",
-                        provider.as_deref(),
-                        model.as_deref(),
-                        origin.as_deref(),
-                        err,
-                    );
+                    trace.emit_model_error("infer", &route, err);
                 }
                 if let Some(progress) = &observers.progress {
-                    progress.record_inference_failure(build_inference_failure(
-                        "infer", provider, model, origin, err,
-                    ));
+                    progress.record_inference_failure(build_inference_failure("infer", route, err));
                 }
             }
             result
@@ -477,7 +492,7 @@ pub(super) fn pinned_direct(
     options: &ModelOptions,
     redactor: &mut Redactor,
     runtime: &SharedRuntime,
-    progress: Option<&RunProgress>,
+    observers: Option<&RouteObservers>,
 ) -> Result<Arc<dyn InferenceBroker>, Error> {
     let slug = target.slug()?;
     // The first authorized live operation froze all endpoints, including
@@ -487,10 +502,10 @@ pub(super) fn pinned_direct(
     if let Some(key) = endpoint.key() {
         redactor.add_secret(key.expose_secret());
     }
-    if let Some(progress) = progress
+    if let Some(obs) = observers
         && let Some(path) = private_base_path(endpoint.base_url().url())
     {
-        progress.record_private_path(path);
+        obs.record_private_path(path);
     }
     if Target::new(&slug, &id, &endpoint)? != *target {
         return Err(conflict(

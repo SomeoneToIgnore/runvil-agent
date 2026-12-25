@@ -2,9 +2,7 @@
 //! `resources/read`) backed by `PluginSet::help`, `docs/model-card.md`, and
 //! masked `agent-auth` role/provider status.
 
-use std::collections::BTreeMap;
-
-use agent_host::{PluginOptions, SharedRuntime, sanitize_selector};
+use agent_host::{PluginOptions, SharedRuntime};
 use serde_json::{Value, json};
 
 const MODEL_CARD: &str = include_str!("../../../docs/model-card.md");
@@ -76,11 +74,7 @@ pub(crate) async fn read_resource(
         return Ok(("text/markdown", md));
     }
     if uri == "runvil://models/roles" {
-        let roles = runtime
-            .role_defaults()
-            .into_iter()
-            .map(|(role, slug)| (role, sanitize_selector(&slug)))
-            .collect::<BTreeMap<_, _>>();
+        let roles = runtime.sanitized_role_defaults();
         let payload = json!({
             "storage": if no_keyring { "disabled (--no-keyring)" } else { "startup snapshot" },
             "roles": roles,

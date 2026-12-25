@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use runvil::harness::{RunId, RunRecorder};
@@ -412,6 +412,7 @@ struct ExecEnv {
     jstate: JournalState,
     redactor: Redactor,
     hooks: SharedHooks,
+    private_paths: Arc<Mutex<Vec<String>>>,
 }
 
 const CLI_DOC_PACK: PackInfo = PackInfo::new("runvil/cli")
@@ -857,6 +858,7 @@ async fn assemble_host(
             jstate,
             redactor,
             hooks,
+            private_paths: Arc::new(Mutex::new(Vec::new())),
         },
     ))
 }
@@ -1253,6 +1255,7 @@ async fn build_run_setup(
             broker::RouteObservers {
                 trace: trace_recorder.clone(),
                 progress: env.hooks.progress.clone(),
+                private_paths: Arc::clone(&env.private_paths),
             },
         )
         .map_err(|error| enrich_parse_error(error, &env.assets.discovery, &[], &[]))?;
@@ -1271,6 +1274,8 @@ fn routing_setup_error(host: &Host, env: &ExecEnv, error: Error) -> HostError {
     if error.code == ErrorCode::Canceled {
         return HostError::Interrupted { signal: "CANCEL" };
     }
+    let mut redactor = env.redactor.clone();
+    metadata::redact_error_secrets(&error, &mut redactor);
     if let Some(progress) = env.hooks.progress.as_ref()
         && let Some(failure) = metadata::setup_inference_failure(&error)
     {
@@ -1340,14 +1345,13 @@ async fn drive_and_finalize(
     let report = match report_result {
         Ok(report) => report,
         Err(error) => {
-            let reason = env.redactor.redact_str(&error.message);
+            let redactor = failure_redactor(&env.redactor, &env.private_paths, Some(&error));
+            let reason = redactor.redact_str(&error.message);
             env.jstate.abandon(&reason).await;
             let kind = enrich_runtime_error(error, host, &env.assets);
             return (
-                Err(
-                    HostFailure::new(kind, env.redactor, prompt_display, offline)
-                        .with_recording(&env.jstate),
-                ),
+                Err(HostFailure::new(kind, redactor, prompt_display, offline)
+                    .with_recording(&env.jstate)),
                 HostDropMode::WaitGracefully,
             );
         }
@@ -1358,9 +1362,38 @@ async fn drive_and_finalize(
     }
     let outcome = finalize_report(report, host, &env.request, env.assets, &env.jstate).await;
     let mapped = outcome.map_err(|kind| {
-        HostFailure::new(kind, env.redactor, prompt_display, offline).with_recording(&env.jstate)
+        let err = match &kind {
+            HostError::Parse { error, .. }
+            | HostError::Plugin { error, .. }
+            | HostError::Runtime { error, .. } => Some(error.as_ref()),
+            HostError::Journal { .. }
+            | HostError::JournalNotFound(_)
+            | HostError::TimedOut { .. }
+            | HostError::Interrupted { .. } => None,
+        };
+        let redactor = failure_redactor(&env.redactor, &env.private_paths, err);
+        HostFailure::new(kind, redactor, prompt_display, offline).with_recording(&env.jstate)
     });
     (mapped, HostDropMode::WaitGracefully)
+}
+
+fn failure_redactor(
+    base: &Redactor,
+    private_paths: &Mutex<Vec<String>>,
+    error: Option<&Error>,
+) -> Redactor {
+    let mut redactor = base.detached();
+    for path in private_paths
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+    {
+        redactor.add_secret(path);
+    }
+    if let Some(err) = error {
+        metadata::redact_error_secrets(err, &mut redactor);
+    }
+    redactor
 }
 
 async fn handle_cancel<F>(
