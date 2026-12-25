@@ -97,7 +97,7 @@ impl ProviderModels {
 }
 
 /// Probes `entry` at the caller's resolved URL using [`DirectClient::fetch_models`],
-/// OpenRouter `/auth/key`, or Brave Search.
+/// OpenRouter `/auth/key`, Brave Search, or Hugging Face Hub `/api/whoami-v2`.
 ///
 /// # Errors
 /// Returns an error for an invalid key, URL or client configuration.
@@ -109,19 +109,15 @@ pub async fn verify_credential(
     let secret = validate_secret(raw_secret)?;
     let base = validate_http_base(base_url)?;
 
-    match entry.probe {
-        ProbeKind::OpenrouterKey | ProbeKind::BraveSearch => {
-            probe_special_http(entry, &base, secret).await
-        }
-        ProbeKind::OpenaiModels | ProbeKind::AnthropicModels | ProbeKind::GeminiModels => {
-            let key = SecretString::new(secret)?;
-            let client = direct_probe(entry, BaseUrl::new(&base)?, Some(key))?;
-            Ok(outcome_from_models_result(
-                &entry.display_name,
-                client.fetch_models().await,
-            ))
-        }
+    if entry.kind != ProviderKind::Model || entry.probe == ProbeKind::OpenrouterKey {
+        return probe_special_http(entry, &base, secret).await;
     }
+    let key = SecretString::new(secret)?;
+    let client = direct_probe(entry, BaseUrl::new(&base)?, Some(key))?;
+    Ok(outcome_from_models_result(
+        &entry.display_name,
+        client.fetch_models().await,
+    ))
 }
 
 fn direct_probe(
@@ -146,7 +142,11 @@ pub async fn discover_models(
     provider_filter: Option<&str>,
 ) -> Result<Vec<ProviderModels>, Error> {
     let targets = if let Some(filter) = provider_filter {
-        vec![store.lookup_provider(filter)?]
+        let target = store.lookup_provider(filter)?;
+        if target.0.kind != ProviderKind::Model {
+            return Ok(Vec::new());
+        }
+        vec![target]
     } else {
         let statuses = store.list_status()?;
         let mut list = Vec::new();
@@ -204,7 +204,7 @@ fn discovery_inputs(
         let key = SecretString::new(validate_secret(&value)?)?;
         return Ok(Some((base, Some(key))));
     }
-    if !base.is_loopback() || entry.kind == ProviderKind::Search {
+    if !base.is_loopback() {
         return Ok(None);
     }
     // Saved overrides differ from the catalog default. An explicit environment
@@ -220,14 +220,6 @@ async fn fetch_provider_models(
     base_url: BaseUrl,
     secret_opt: Option<SecretString>,
 ) -> ProviderModels {
-    if entry.kind == ProviderKind::Search {
-        return ProviderModels {
-            provider_id: entry.id,
-            display_name: entry.display_name,
-            models: Vec::new(),
-            error: None,
-        };
-    }
     let client = match direct_probe(&entry, base_url, secret_opt) {
         Ok(client) => client,
         Err(err) => return ProviderModels::failed(entry, err.message),
@@ -319,11 +311,26 @@ async fn probe_special_http(
 
     let req = if entry.probe == ProbeKind::OpenrouterKey {
         client.get(format!("{base}/auth/key")).bearer_auth(secret)
-    } else {
+    } else if entry.probe == ProbeKind::BraveSearch {
         client
             .get(format!("{base}/web/search"))
             .header("x-subscription-token", secret)
             .query(&[("q", "runvil"), ("count", "1")])
+    } else if entry.id == "huggingface" {
+        if !base.starts_with("https://") && !BaseUrl::new(base)?.is_loopback() {
+            return Err(Error::setup(
+                "invalid_url",
+                "use HTTPS or a loopback URL for Hub tokens",
+            ));
+        }
+        client
+            .get(format!("{base}/api/whoami-v2"))
+            .bearer_auth(secret)
+    } else {
+        return Err(Error::setup(
+            "invalid_provider",
+            "unsupported credential probe",
+        ));
     };
 
     let response = match req.send().await {
@@ -339,6 +346,9 @@ async fn probe_special_http(
     match code {
         200..=299 => Ok(VerifyOutcome::Valid {
             message: format!("{} accepted the API key (HTTP {code})", entry.display_name),
+        }),
+        429 if entry.id == "huggingface" => Ok(VerifyOutcome::Unreachable {
+            message: "Hugging Face Hub rate limited verification (HTTP 429). Retry later.".into(),
         }),
         429 => Ok(VerifyOutcome::ValidRateLimited {
             message: format!(

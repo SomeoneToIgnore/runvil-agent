@@ -882,7 +882,7 @@ html, body {
         <span>Local &amp; Custom</span><span class="nav-badge" id="count-local">0</span>
       </button>
       <button class="nav-item" data-filter="tools" type="button">
-        <span>Web Search</span><span class="nav-badge" id="count-tools">0</span>
+        <span>Search &amp; Downloads</span><span class="nav-badge" id="count-tools">0</span>
       </button>
     </nav>
 
@@ -995,7 +995,7 @@ html, body {
     frontier: 'Frontier Models & Aggregators',
     fast: 'Fast & Regional Providers',
     local: 'Local, RunPod & Custom Endpoints',
-    tools: 'Web Search'
+    tools: 'Search & Downloads'
   };
 
   function showToast(message, kind = 'info') {
@@ -1030,6 +1030,9 @@ html, body {
   }
 
   function sourceBadge(p) {
+    if (p.saved_for_other_url) {
+      return { cls: 'chip chip--env', led: 'led led--amber', label: 'Saved for another URL' };
+    }
     const probe = state.probes[p.id];
     if (probe && probe.status === 'invalid_credentials') {
       return { cls: 'chip chip--bad', led: 'led led--red', label: 'Rejected (401/403)' };
@@ -1141,6 +1144,7 @@ html, body {
   }
 
   function renderProviderRow(p, focus) {
+    const hub = p.key_env === 'HF_TOKEN';
     const isOpen = state.expandedId === p.id;
     const row = document.createElement('div');
     row.className = 'provider-row'
@@ -1219,7 +1223,7 @@ html, body {
     keyField.className = 'drawer-field';
     const keyLbl = document.createElement('div');
     keyLbl.className = 'drawer-label';
-    keyLbl.innerHTML = `<span>API Key</span><code>${escapeHtml(p.key_env)}</code>`;
+    keyLbl.innerHTML = `<span>${hub ? 'Access token (optional)' : 'API Key'}</span><code>${escapeHtml(p.key_env)}</code>`;
 
     const inputWrap = document.createElement('div');
     inputWrap.className = 'key-input-wrap';
@@ -1252,7 +1256,7 @@ html, body {
     urlLbl.className = 'drawer-label';
     urlLbl.innerHTML = p.is_custom
       ? `<span>Base URL</span><code>--model ${escapeHtml(p.id)}/&lt;model&gt;</code>`
-      : `<span>Base URL</span><code>${escapeHtml(p.url_env)}</code>`;
+      : `<span>${hub ? 'Hub URL' : 'Base URL'}</span><code>${escapeHtml(p.url_env)}</code>`;
 
     const urlIn = document.createElement('input');
     urlIn.type = 'text';
@@ -1270,6 +1274,14 @@ html, body {
 
     grid.append(keyField, urlField);
     drawer.appendChild(grid);
+    if (hub) {
+      const note = document.createElement('div');
+      note.className = 'probe-msg';
+      note.textContent = p.effective_base_url
+        ? 'Public downloads work without a token. To use a token with a different Hub URL, enter it again for that destination.'
+        : 'The Hub URL is invalid. Check HF_ENDPOINT and enter a valid HTTPS URL before testing a token.';
+      drawer.appendChild(note);
+    }
 
     // Footer bar: Get Key + optional OpenRouter OAuth on left; Remove, Test, Save on right.
     const footer = document.createElement('div');
@@ -1282,7 +1294,7 @@ html, body {
     openLink.href = p.console_url;
     openLink.target = '_blank';
     openLink.rel = 'noopener noreferrer';
-    openLink.innerHTML = p.is_custom ? 'Open console &#8599;' : 'Get API key &#8599;';
+    openLink.textContent = p.is_custom ? 'Open console ↗' : hub ? 'Get access token ↗' : 'Get API key ↗';
     leftActions.appendChild(openLink);
 
     if (p.supports_oauth) {
@@ -1298,7 +1310,7 @@ html, body {
     const rightActions = document.createElement('div');
     rightActions.className = 'drawer-footer-right';
 
-    if (p.is_custom || (p.source !== 'unset' && p.source !== 'env')) {
+    if (p.is_custom || p.saved_for_other_url || (p.source !== 'unset' && p.source !== 'env')) {
       const rmBtn = document.createElement('button');
       rmBtn.type = 'button';
       rmBtn.className = 'button button-danger';
@@ -1323,10 +1335,11 @@ html, body {
       const keyDirty = Boolean((state.drafts[p.id] || '').trim());
       const urlDirty = state.urlDrafts[p.id] !== undefined
         && state.urlDrafts[p.id].trim() !== p.effective_base_url;
+      const missingHubUrl = hub && keyDirty && !urlIn.value.trim();
       const dirty = keyDirty || urlDirty;
-      saveBtn.disabled = busy || !dirty;
+      saveBtn.disabled = busy || missingHubUrl || !dirty;
       saveBtn.className = 'button ' + (dirty ? 'button-primary' : 'button-save-idle');
-      testBtn.disabled = busy || (!isConfigured(p) && !keyDirty);
+      testBtn.disabled = busy || missingHubUrl || (!keyDirty && (!isConfigured(p) || (hub && urlDirty)));
     };
     syncButtons();
 
@@ -1574,6 +1587,10 @@ html, body {
       const payload = { verify: Boolean(raw) };
       if (raw) payload.value = raw;
       if (urlDraft !== undefined) payload.base_url = urlDraft;
+      const provider = state.providers.find(p => p.id === id);
+      if (raw && provider?.key_env === 'HF_TOKEN' && urlDraft === undefined) {
+        payload.base_url = provider.effective_base_url;
+      }
       const res = await api(`/api/credentials/${encodeURIComponent(id)}`, {
         method: 'PUT',
         body: JSON.stringify(payload)
@@ -1582,6 +1599,8 @@ html, body {
       delete state.urlDrafts[id];
       if (res.verify) {
         state.probes[id] = res.verify;
+      } else {
+        delete state.probes[id];
       }
       await refreshStatus();
       const ok = !res.verify || res.verify.status === 'valid' || res.verify.status === 'valid_rate_limited';
@@ -1622,7 +1641,12 @@ html, body {
     try {
       const payload = {};
       if (candidate) payload.value = candidate;
-      if (urlDraft !== undefined && urlDraft.trim()) payload.base_url = urlDraft.trim();
+      const provider = state.providers.find(p => p.id === id);
+      if (candidate && provider.key_env === 'HF_TOKEN') {
+        payload.base_url = urlDraft ?? provider.effective_base_url;
+      } else if (urlDraft?.trim() && urlDraft.trim() !== provider.effective_base_url) {
+        payload.base_url = urlDraft.trim();
+      }
       const res = await api(`/api/credentials/${encodeURIComponent(id)}/verify`, {
         method: 'POST',
         body: JSON.stringify(payload)

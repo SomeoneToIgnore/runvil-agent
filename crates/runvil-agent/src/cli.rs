@@ -386,7 +386,7 @@ pub(crate) struct AuthSetArgs {
     #[arg(
         value_name = "PROVIDER",
         value_parser = parse_non_empty_string,
-        help = "Provider id or env var name (for example `gemini`, `openrouter`, `brave`, or `GEMINI_API_KEY`)"
+        help = "Provider ID or environment variable name (for example `gemini`, `brave`, `hf`, or `HF_TOKEN`)"
     )]
     pub(crate) provider: String,
     #[arg(

@@ -154,8 +154,14 @@ Keys, roles and endpoints use the OS keyring or encrypted fallback `~/.runvil/cr
 | `auth set PROVIDER [--url URL] [--stdin] [--verify]` | Masked input or stdin. Verification tests the supplied or effective URL before saving changes. |
 | `auth add-endpoint ID --url URL [--name TITLE] [--dialect openai\|openai-responses\|anthropic\|gemini] [--stdin]` | Configure `--model ID/MODEL`. |
 | `auth remove PROVIDER` | Remove key and any custom endpoint. |
-| `auth test [PROVIDER] [--json]` | Probe model or search credentials. |
+| `auth test [PROVIDER] [--json]` | Probe model, search or Hub credentials. |
 | `auth login openrouter [--no-open]` | Save an OAuth PKCE key. Ctrl+C exits `4`. |
+
+### Hugging Face Hub
+
+Use `runvil auth --focus hf` to open Hugging Face Hub under **Search & Downloads**. Public assets can be downloaded anonymously. Save an optional read token with `runvil auth set hf` or use `HF_TOKEN`. The Hub supplies assets and does not appear in model discovery.
+
+To use a mirror, pass its HTTPS root with `--url` or set `HF_ENDPOINT`. Without `--url`, `auth set hf` saves the current Hub root, including any `HF_ENDPOINT` override, alongside the token. To configure a mirror and token entirely through the environment, set both variables. Changing only the URL leaves a saved token inactive at the new destination. You can still remove it or re-enter it for that Hub. `runvil auth test hf` checks `/api/whoami-v2` at the configured Hub.
 
 ## Plugins, Web Search, Journal, and Inspection
 

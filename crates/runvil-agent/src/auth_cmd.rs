@@ -187,11 +187,20 @@ fn run_status(args: &AuthStatusArgs) -> Result<Option<String>, (Diagnostic, Erro
     Ok(Some(out))
 }
 
-async fn run_set(args: AuthSetArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
+async fn run_set(mut args: AuthSetArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
     let store = CredentialStore::open_default();
     let (entry, _) = store
         .lookup_provider(&args.provider)
         .map_err(|err| (map_auth_error(err), args.error_format))?;
+    // A Hub token is bound to its saved root. If HF_ENDPOINT selects a
+    // mirror, save the same root that receives the verification request.
+    if entry.key_env == "HF_TOKEN" && args.url.is_none() {
+        args.url = Some(
+            store
+                .effective_base_url(&entry)
+                .map_err(|err| (map_auth_error(err), args.error_format))?,
+        );
+    }
     let from_stdin = args.stdin || !io::stdin().is_terminal();
     let prompt = format!(
         "Paste {} ({}) [input hidden]: ",

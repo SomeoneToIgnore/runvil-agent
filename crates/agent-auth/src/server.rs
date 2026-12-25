@@ -571,7 +571,7 @@ async fn handle_put_credential(id: &str, body: &[u8], state: &ServerState) -> Ht
     let Ok((entry, is_custom)) = state.store.lookup_provider(id) else {
         return json_error(404, "Not Found", "unknown provider");
     };
-    let Ok(parsed) = serde_json::from_slice::<SaveRequest>(body) else {
+    let Ok(mut parsed) = serde_json::from_slice::<SaveRequest>(body) else {
         return json_error(400, "Bad Request", "expected JSON object");
     };
     let trimmed_val = parsed
@@ -583,6 +583,12 @@ async fn handle_put_credential(id: &str, body: &[u8], state: &ServerState) -> Ht
         && let Err(err) = runvil_keys::validate_secret(secret)
     {
         return json_error(400, "Bad Request", &err.message);
+    }
+    if entry.key_env == "HF_TOKEN" && trimmed_val.is_some() && parsed.base_url.is_none() {
+        parsed.base_url = match state.store.effective_base_url(&entry) {
+            Ok(url) => Some(url),
+            Err(err) => return json_error(400, "Bad Request", &err.message),
+        };
     }
     if let Some(ref url_field) = parsed.base_url
         && let Err(err) = state.store.set_base_url(&entry.id, Some(url_field))
@@ -597,7 +603,8 @@ async fn handle_put_credential(id: &str, body: &[u8], state: &ServerState) -> Ht
         None if parsed.base_url.is_some() => state.store.storage_kind(),
         None => return json_error(400, "Bad Request", "provide an API key or Base URL to save"),
     };
-    let stored = if parsed.verify && trimmed_val.is_none() {
+    // A URL-only edit never authorizes sending a retained Hub token.
+    let stored = if parsed.verify && trimmed_val.is_none() && entry.key_env != "HF_TOKEN" {
         match state.store.resolve_entry(&entry) {
             Ok(value) => value.map(|(secret, _)| secret),
             Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
@@ -631,9 +638,11 @@ async fn saved_response(
     };
     // The submitted destination can differ from the environment override
     // shown in status. A test of the submitted key belongs to that destination.
-    let probe_url = submitted_url
-        .filter(|url| !url.trim().is_empty())
-        .unwrap_or(&status.effective_base_url);
+    let probe_url = match submitted_url {
+        Some(url) if !url.trim().is_empty() => url,
+        Some(_) if entry.key_env == "HF_TOKEN" => &entry.base_url,
+        _ => &status.effective_base_url,
+    };
     let verify = match key_for_probe {
         Some(key) => Some(
             verify_credential(entry, key, probe_url)
@@ -673,6 +682,13 @@ async fn handle_verify_credential(id: &str, body: &[u8], state: &ServerState) ->
     };
     let candidate = match parsed.value.filter(|v| !v.trim().is_empty()) {
         Some(val) => val,
+        None if entry.key_env == "HF_TOKEN" && parsed.base_url.is_some() => {
+            return json_error(
+                400,
+                "Bad Request",
+                "enter a token to test a different Hub URL",
+            );
+        }
         None => match state.store.resolve_entry(&entry) {
             Ok(Some((val, _src))) => val,
             Ok(None) => {
@@ -681,9 +697,10 @@ async fn handle_verify_credential(id: &str, body: &[u8], state: &ServerState) ->
             Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
         },
     };
-    let base_url = match parsed.base_url.filter(|url| !url.trim().is_empty()) {
-        Some(url) => url,
-        None => match state.store.effective_base_url(&entry) {
+    let base_url = match parsed.base_url {
+        Some(url) if !url.trim().is_empty() => url,
+        Some(_) if entry.key_env == "HF_TOKEN" => entry.base_url.clone(),
+        _ => match state.store.effective_base_url(&entry) {
             Ok(url) => url,
             Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
         },

@@ -67,6 +67,19 @@ Look for sibling paths next to Runvil packages. If you see a Git revision instea
 
 Build the debug Agent here and the library under `../runvil-plugin-mcp` with `cargo build --locked` in each checkout. Run `python ../runvil-plugin-mcp/tests/transports.py -v`. The local fixtures check both a linked and dynamically loaded client. Finish compiling the executable before starting this test on Windows.
 
+## Test the credentials console
+
+When Core's `crates-client/runvil-keys/providers.toml` changes, update the `runvil auth` UI and verification logic and test the local catalog. Build with the sibling Core checkout. The ordinary pinned build only sees providers in the pinned revision.
+
+With Chrome, Python 3.11+ and Playwright installed, run the following from the Agent root. On Windows set `$env:RUNVIL_CONSOLE_BIN` to the full path of `target/debug/runvil.exe` before running the test script.
+
+```sh
+cargo local-build -p runvil-agent
+RUNVIL_CONSOLE_BIN=target/debug/runvil python3 crates/agent-auth/tests/console.py -v
+```
+
+The catalog test compares every rendered provider row against `auth status --json`. It uses a temporary vault, a synthetic Hub token and a loopback HTTP server. Verify that the catalog test ran instead of being skipped.
+
 ## Verify the pinned build
 
 Before submitting a change, run these commands from the Agent root:

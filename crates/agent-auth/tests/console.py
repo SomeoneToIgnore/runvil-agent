@@ -1,9 +1,15 @@
-"""Offline console regression tests. Run with Python, Playwright and Chrome installed."""
+"""Offline Chrome tests. Set RUNVIL_CONSOLE_BIN to a local build for the catalog test."""
 
+import json
+import os
+import subprocess
+import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 
 class ConsoleTest(unittest.TestCase):
@@ -79,6 +85,96 @@ class ConsoleTest(unittest.TestCase):
                     return [display, alignItems];
                 }""")
                 self.assertEqual(layout, ["flex", "center"])
+
+
+@unittest.skipUnless(os.environ.get("RUNVIL_CONSOLE_BIN"), "requires a local Agent build")
+class CatalogTest(unittest.TestCase):
+    """Use the real compiled catalog, isolated vault and a loopback Hub."""
+
+    def test_catalog_and_hub_credentials(self):
+        binary = Path(os.environ["RUNVIL_CONSOLE_BIN"]).resolve(strict=True)
+        env = {k: v for k, v in os.environ.items()
+               if k.upper() in {"SYSTEMROOT", "PATH", "TMP", "TEMP", "WINDIR"}}
+        env["RUNVIL_CREDENTIALS_DIR"] = self.enterContext(tempfile.TemporaryDirectory())
+        catalog = json.loads(subprocess.check_output(
+            [binary, "auth", "status", "--json"], env=env, timeout=10))["providers"]
+        requests = []
+
+        class Hub(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append((self.path, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"name":"fixture","type":"user"}')
+
+        hub = self.enterContext(HTTPServer(("127.0.0.1", 0), Hub))
+        threading.Thread(target=hub.serve_forever, daemon=True).start()
+        self.addCleanup(hub.shutdown)
+        mirror = f"http://127.0.0.1:{hub.server_port}/hub"
+        server = subprocess.Popen([binary, "auth", "--no-open", "--focus", "hf"],
+                                  env=env, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(server.stderr.close)
+        self.addCleanup(server.wait, timeout=5)
+        self.addCleanup(server.terminate)
+        self.assertIn("listening at", server.stderr.readline())
+        url = server.stderr.readline().strip()
+        runtime = self.enterContext(sync_playwright())
+        browser = runtime.chromium.launch(channel="chrome")
+        self.addCleanup(browser.close)
+        page = browser.new_page()
+        page.set_default_timeout(5000)
+        page.goto(url)
+        row = page.locator("#row-huggingface")
+        expect(row.locator(".key-input")).to_be_focused()
+        self.assertCountEqual(page.locator(".prov-title").all_text_contents(),
+                              [p["display_name"] for p in catalog])
+        page.locator('[data-filter="tools"]').click()
+        expect(row).to_contain_text("HF_TOKEN")
+        expect(row).to_contain_text("HF_ENDPOINT")
+        expect(row.locator(".url-input")).to_have_value("https://huggingface.co")
+        expect(row.locator(".drawer-link")).to_have_attribute(
+            "href", "https://huggingface.co/settings/tokens")
+        token = "hf_synthetic_test_1234"
+        test = row.get_by_role("button", name="Test", exact=True)
+        save = row.get_by_role("button", name="Save", exact=True)
+        row.locator(".url-input").fill("")
+        row.locator(".key-input").fill(token)
+        expect(test).to_be_disabled()
+        expect(save).to_be_disabled()
+        row.locator(".url-input").fill(mirror)
+        save.click()
+        expect(row.locator(".chip-mono")).to_have_text("hf_…1234")
+        expect(row.locator(".key-input")).to_have_value("")
+        expect(row.locator(".probe-msg--ok")).to_be_visible()
+        with page.expect_response("**/huggingface/verify"):
+            test.click()
+        self.assertEqual(requests, [("/hub/api/whoami-v2", "Bearer " + token)] * 2)
+        row.locator(".url-input").fill(mirror + "/other")
+        expect(test).to_be_disabled()
+        save.click()
+        expect(row).to_contain_text("Saved for another URL")
+        expect(row.locator(".chip-mono")).to_have_text("-")
+        expect(row.locator(".probe-msg--ok")).to_have_count(0)
+        expect(test).to_be_disabled()
+        row.get_by_role("button", name="Remove", exact=True).click()
+        expect(row).not_to_contain_text("Saved for another URL")
+        expect(row.locator(".url-input")).to_have_value(mirror + "/other")
+        self.assertEqual(len(requests), 2)
+        page.locator("#doneTopBtn").click()
+        self.assertEqual(server.wait(timeout=5), 0)
+
+        # Verification and persistence must agree even when HF_ENDPOINT
+        # overrides a different saved URL for only the first invocation.
+        subprocess.run([binary, "auth", "set", "hf", "--stdin", "--verify"],
+                       env=dict(env, HF_ENDPOINT=mirror), check=True, timeout=10,
+                       input=token + "\n", text=True, capture_output=True)
+        subprocess.run([binary, "auth", "test", "hf"], env=env, check=True,
+                       timeout=10, capture_output=True)
+        self.assertEqual(requests, [("/hub/api/whoami-v2", "Bearer " + token)] * 4)
+        models = subprocess.check_output(
+            [binary, "models", "--provider", "hf", "--json"], env=env, timeout=10)
+        self.assertEqual(json.loads(models), [])
 
 
 if __name__ == "__main__":
