@@ -328,7 +328,7 @@ pub(crate) struct AuthAddEndpointArgs {
         long,
         default_value = "openai",
         value_parser = parse_non_empty_string,
-        help = "Wire dialect: `openai` (default), `anthropic`, or `gemini`"
+        help = "Wire dialect: `openai` (default), `openai-responses`, `anthropic`, or `gemini`"
     )]
     pub(crate) dialect: String,
     #[arg(long, help = "Read optional API key from stdin and store in keyring")]

@@ -9,7 +9,109 @@ use std::process::Stdio;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use crate::common::isolated_bin;
 use crate::common::{MockBraveServer, MockHttpServer, bin, http_ok_response, read_http_request};
+
+#[test]
+fn openai_discovery_lists_both_routes_and_custom_responses_survives_reload() {
+    let temp = TempDir::new().unwrap();
+    let creds = temp.path().join("creds");
+    let server = MockHttpServer::start(|mut stream| {
+        let Some((headers, bytes)) = read_http_request(&mut stream) else {
+            return;
+        };
+        if headers.starts_with("GET /v1/models") {
+            let _ = stream.write_all(&http_ok_response(
+                "application/json",
+                r#"{"data":[{"id":"gpt-5.4-mini"}]}"#,
+            ));
+            return;
+        }
+        let data: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["stream"], true);
+        let text = if headers.starts_with("POST /v1/responses") {
+            assert_eq!(data["store"], false);
+            assert_eq!(data["input"][0]["content"][0]["text"], "ping");
+            let route = if headers.contains("Bearer custom-for-test") {
+                "custom"
+            } else {
+                "native"
+            };
+            let response = json!({"type":"response.completed","response":{"status":"completed","error":null,
+                "output":[{"type":"message","role":"assistant","id":"msg","content":[{"type":"output_text","text":route}]}]}});
+            format!("data: {response}\n\n")
+        } else {
+            assert!(headers.starts_with("POST /v1/chat/completions"));
+            let response =
+                json!({"choices":[{"index":0,"delta":{"content":"chat"},"finish_reason":"stop"}]});
+            format!("data: {response}\n\ndata: [DONE]\n\n")
+        };
+        let _ = stream.write_all(&http_ok_response("text/event-stream", &text));
+    });
+    let root = format!("http://{}/v1", server.addr());
+    let mut config = isolated_bin(&creds)
+        .args([
+            "auth",
+            "add-endpoint",
+            "lab",
+            "--url",
+            &root,
+            "--dialect",
+            "openai-responses",
+            "--stdin",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    config
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"custom-for-test\n")
+        .unwrap();
+    assert!(config.wait().unwrap().success());
+    let command = || {
+        let mut cmd = isolated_bin(&creds);
+        cmd.env("OPENAI_BASE_URL", &root)
+            .env("OPENAI_API_KEY", "builtin-for-test");
+        cmd
+    };
+    let list = command()
+        .args(["models", "--provider", "openai", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let listing: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let models = listing[0]["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    let prompt = temp.path().join("ask.md");
+    fs::write(&prompt,"---\nname: ask\ndescription: Ask\nrunvil: 0\n---\n\n## Ask\n\n```lua\nreturn models.infer('ping')\n```\n").unwrap();
+    for (endpoint, expected) in [
+        ("openai", "chat"),
+        ("openai-responses", "native"),
+        ("lab", "custom"),
+    ] {
+        let slug = format!("{endpoint}/gpt-5.4-mini");
+        if endpoint != "lab" {
+            assert!(models.iter().any(|m| m["slug"] == slug));
+        }
+        let output = command()
+            .arg(&prompt)
+            .args(["--model", &slug, "--no-user-plugins", "--no-system-plugins"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
+    }
+}
 
 #[test]
 fn shared_store_errors_preserve_cli_diagnostics_and_redaction() {
@@ -479,7 +581,8 @@ fn models_reports_invalid_credentials_without_losing_other_providers() {
             .contains("control characters")
     );
     assert_eq!(rows[1]["provider_id"], "openai");
-    assert_eq!(rows[1]["models"][0]["slug"], "openai/available");
+    assert_eq!(rows[1]["models"][0]["slug"], "openai-responses/available");
+    assert_eq!(rows[1]["models"][1]["slug"], "openai/available");
     assert!(rows[1]["error"].is_null());
 }
 

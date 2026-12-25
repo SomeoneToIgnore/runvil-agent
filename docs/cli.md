@@ -89,6 +89,10 @@ For a fresh live run, supply `--model`, set `RUNVIL_MODEL`, or bind at least one
 
 For an OpenAI-compatible server, register the API root with `runvil auth add-endpoint local --url http://127.0.0.1:8080/v1 --dialect openai` and select `--model local/my-model`. Native Anthropic and Gemini endpoints use their own dialects.
 
+Use `runvil models --provider openai` to list both OpenAI selectors. Choose `--model openai/gpt-5.4-mini` for Chat Completions or `--model openai-responses/gpt-5.4-mini` for Responses. Both use the same credential and API root override. A listing identifies available models. Check that the selected model and server support the requested protocol.
+
+For a custom Responses service, register its API root with `--dialect openai-responses`. Choose a separate endpoint ID and supply that service's own credential. Runvil sends the selected conversation each round with provider storage disabled. Private Responses history stays bound to the original endpoint ID and API root.
+
 Loopback requests can omit keys. Set `UNSLOTH_BASE_URL` to the API root (e.g. `http://127.0.0.1:9999/v1`) for another port or keyless discovery.
 
 Built-in direct provider prefixes (from `providers.toml` in `runvil-keys`):
@@ -97,6 +101,7 @@ Built-in direct provider prefixes (from `providers.toml` in `runvil-keys`):
 |---|---|
 | `anthropic/<model>` | `ANTHROPIC_API_KEY` |
 | `openai/<model>` | `OPENAI_API_KEY` |
+| `openai-responses/<model>` | `OPENAI_API_KEY` |
 | `gemini/<model>` (alias `google/<model>`) | `GEMINI_API_KEY` |
 | `openrouter/<model>` | `OPENROUTER_API_KEY` |
 | `xai/<model>` | `XAI_API_KEY` |
@@ -140,7 +145,7 @@ Keys, roles and endpoints use the OS keyring or encrypted fallback `~/.runvil/cr
 | `auth [ui] [--focus PROVIDER] [--no-open]` | Local browser console. |
 | `auth status [--json]` | Backend, source and masked hints. |
 | `auth set PROVIDER [--url URL] [--stdin] [--verify]` | Masked input or stdin. Verification tests the supplied or effective URL before saving changes. |
-| `auth add-endpoint ID --url URL [--name TITLE] [--dialect openai\|anthropic\|gemini] [--stdin]` | Configure `--model ID/MODEL`. |
+| `auth add-endpoint ID --url URL [--name TITLE] [--dialect openai\|openai-responses\|anthropic\|gemini] [--stdin]` | Configure `--model ID/MODEL`. |
 | `auth remove PROVIDER` | Remove key and any custom endpoint. |
 | `auth test [PROVIDER] [--json]` | Probe model or search credentials. |
 | `auth login openrouter [--no-open]` | Save an OAuth PKCE key. Ctrl+C exits `4`. |

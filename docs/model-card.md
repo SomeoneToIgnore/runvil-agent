@@ -37,6 +37,8 @@ Use `runvil models` for IDs. Live runs need `--model endpoint/model`, `RUNVIL_MO
 
 Check `runvil doc engine/models` or `runvil://docs/engine/models` before requesting Lua `effort` or `thinking_budget`. Support depends on the deployment. `max_tokens` caps generation per call.
 
+Use `runvil models --provider openai` to see both routes. Select `openai-responses/gpt-5.4-mini` for Responses with reasoning and function tools or `openai/gpt-5.4-mini` for Chat Completions. Both share the OpenAI credential. A custom Responses endpoint uses `runvil auth add-endpoint ID --url URL --dialect openai-responses`.
+
 Record and inspect with the returned ID:
 
 ```sh

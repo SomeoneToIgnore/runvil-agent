@@ -273,6 +273,7 @@ fn run_remove(args: &AuthRemoveArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
 fn run_add_endpoint(args: &AuthAddEndpointArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
     let dialect = match args.dialect.trim().to_ascii_lowercase().as_str() {
         "openai" => CustomDialect::OpenAi,
+        "openai-responses" => CustomDialect::OpenAiResponses,
         "anthropic" => CustomDialect::Anthropic,
         "gemini" => CustomDialect::Gemini,
         other => {
@@ -281,8 +282,8 @@ fn run_add_endpoint(args: &AuthAddEndpointArgs) -> Result<(), (Diagnostic, Error
                     ExitKind::UsageOrCheck,
                     "auth.invalid_input",
                     format!("unsupported custom endpoint dialect `{other}`"),
-                    "Dialect must be openai, anthropic, or gemini.",
-                    "Pass `--dialect openai`, `--dialect anthropic`, or `--dialect gemini`.",
+                    "Dialect must be openai, openai-responses, anthropic, or gemini.",
+                    "Choose a wire dialect with `--dialect`. See `runvil auth add-endpoint --help`.",
                 ),
                 args.error_format,
             ));

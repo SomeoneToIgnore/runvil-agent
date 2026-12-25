@@ -14,6 +14,164 @@ use tempfile::TempDir;
 
 use crate::common::{MockHttpServer, bin, chat_reply, isolated_bin, read_http_request, usage};
 
+#[test]
+fn reasoning_only_responses_keep_the_finish_reason_in_lua() {
+    use serde_json::json;
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("empty.md"),
+        r#"---
+name: empty
+description: Check termination
+runvil: 0
+---
+
+## Ask
+
+```lua
+local function failure(f)
+  local ok, err = pcall(f)
+  assert(not ok)
+  return err.kind .. "|" .. tostring(err.finish_reason)
+end
+local one = failure(function() models.infer("a") end)
+messages:user("b")
+local two = failure(function() models.loop() end)
+return one .. "," .. two
+```
+"#,
+    )
+    .unwrap();
+    for (status, reason) in [("completed", "stop"), ("incomplete", "length")] {
+        let server = MockHttpServer::start(move |mut stream| {
+            if read_http_request(&mut stream).is_none() {
+                return;
+            }
+            let mut reply = json!({"status":status,"output":[{"type":"reasoning","id":"r","summary":[],"encrypted_content":"private-marker"}]});
+            if status == "incomplete" {
+                reply["incomplete_details"] = json!({"reason":"max_output_tokens"});
+            }
+            let event = json!({"type":format!("response.{status}"),"response":reply});
+            let sse = format!("data: {event}\n\n");
+            stream
+                .write_all(&crate::common::http_ok_response("text/event-stream", &sse))
+                .unwrap();
+        });
+        let result = isolated_bin(dir.path())
+            .current_dir(dir.path())
+            .args([
+                "run",
+                "empty.md",
+                "--model",
+                "openai-responses/gpt-5.4-mini",
+                "--no-default-plugins",
+            ])
+            .env("OPENAI_BASE_URL", format!("http://{}/v1", server.addr()))
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(
+            String::from_utf8(result.stdout).unwrap().trim(),
+            format!("empty_model_reply|{reason},empty_model_reply|{reason}")
+        );
+    }
+}
+
+#[test]
+fn responses_tool_batch_round_trips_private_items_and_replays_offline() {
+    use serde_json::json;
+    let dir = TempDir::new().unwrap();
+    let prompt = dir.path().join("tools.md");
+    fs::write(
+        &prompt,
+        r#"---
+name: tools
+description: Exercise a tool batch
+runvil: 0
+---
+
+## Ask
+
+```lua
+local count = 0
+local echo = tools.adhoc({
+  name = "echo", description = "Echo a value", parameters = { value = "string" }
+}, function(args)
+  count = count + 1
+  return args.value
+end)
+tools.offer(echo)
+messages:user("read both")
+models.loop()
+assert(count == 2)
+assert(#messages[2].tool_calls == 2)
+assert(messages[2].content == "working")
+messages:replace(2, 2, messages[2])
+messages:user("confirm")
+models.loop()
+assert(count == 2)
+return messages[#messages].content
+```
+"#,
+    )
+    .unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&requests);
+    let server = MockHttpServer::start(move |mut stream| {
+        let Some((headers, bytes)) = read_http_request(&mut stream) else {
+            return;
+        };
+        assert!(headers.starts_with("POST /v1/responses"));
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let step = calls.fetch_add(1, Ordering::SeqCst);
+        let output = if step == 0 {
+            json!([
+                {"type":"reasoning","id":"r","summary":[],"encrypted_content":"private-marker"},
+                {"type":"message","role":"assistant","id":"note","phase":"commentary","content":[{"type":"output_text","text":"working"}]},
+                {"type":"function_call","id":"f1","call_id":"a","name":"echo","arguments":"{\"value\":\"one\"}"},
+                {"type":"function_call","id":"f2","call_id":"b","name":"echo","arguments":"{\"value\":\"two\"}"}
+            ])
+        } else {
+            let input = body["input"].as_array().unwrap();
+            let start = input.iter().position(|part| part["id"] == "r").unwrap();
+            assert_eq!(input[start]["encrypted_content"], "private-marker");
+            assert_eq!(input[start + 1]["phase"], "commentary");
+            for (i, id, value) in [(4, "a", "one"), (5, "b", "two")] {
+                assert_eq!(input[start + i]["type"], "function_call_output");
+                assert_eq!(input[start + i]["call_id"], id);
+                assert!(input[start + i]["output"].to_string().contains(value));
+            }
+            json!([{"type":"message","role":"assistant","id":format!("answer-{step}"),
+                "content":[{"type":"output_text","text":"done"}]}])
+        };
+        let terminal = json!({"type":"response.completed","response":{"status":"completed","error":null,"output":output}});
+        let sse = format!("data: {terminal}\n\n");
+        stream
+            .write_all(&crate::common::http_ok_response("text/event-stream", &sse))
+            .unwrap();
+    });
+    let run = |args: &[&str]| {
+        let result = isolated_bin(dir.path())
+            .current_dir(dir.path())
+            .args(args)
+            .args(["--no-default-plugins", "--journal", "tools.db"])
+            .env("OPENAI_BASE_URL", format!("http://{}/v1", server.addr()))
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, b"done\n");
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("private-marker"));
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+    };
+    run(&[
+        "run",
+        "tools.md",
+        "--model",
+        "openai-responses/gpt-5.4-mini",
+    ]);
+    run(&["replay", "1", "--offline", "--no-keyring"]);
+}
+
 fn write_app(dir: &Path, version: &str) -> PathBuf {
     let entry = dir.join("app.md");
     fs::write(

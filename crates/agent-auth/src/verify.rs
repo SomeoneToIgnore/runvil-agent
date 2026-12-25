@@ -233,12 +233,9 @@ async fn fetch_provider_models(
         Err(err) => return ProviderModels::failed(entry, err.message),
     };
 
-    match client.fetch_models().await {
+    match client.fetch_route_models().await {
         Ok(infos) => {
-            let mut models: Vec<DiscoveredModel> = infos
-                .into_iter()
-                .map(|info| to_discovered(&entry.id, info))
-                .collect();
+            let mut models: Vec<DiscoveredModel> = infos.into_iter().map(to_discovered).collect();
             models.sort_by(|a, b| a.slug.cmp(&b.slug));
             ProviderModels {
                 provider_id: entry.id,
@@ -251,7 +248,8 @@ async fn fetch_provider_models(
     }
 }
 
-fn to_discovered(provider_id: &str, info: ModelInfo) -> DiscoveredModel {
+fn to_discovered(info: ModelInfo) -> DiscoveredModel {
+    let provider_id = info.id().server();
     let model_id = info.id().name().to_owned();
     let slug = format!("{provider_id}/{model_id}");
     let kind = info
