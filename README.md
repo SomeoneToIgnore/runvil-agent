@@ -101,9 +101,9 @@ runvil hello.md --model anthropic/claude-sonnet-4-6 --input "Ada"
 
 ## Choose a model and reasoning level
 
-`runvil models --provider anthropic` queries live model IDs. Use `--model` for the default and `--role strong=anthropic/claude-opus-4-6` for a specific job. Direct calls work independently of the optional Gateway. With a Gateway, check its catalog and supported controls.
+`runvil models --provider anthropic` queries live model IDs. For a live run, select `--model endpoint/model`, set `RUNVIL_MODEL`, or bind a role such as `--role strong=anthropic/claude-opus-4-6`. For an OpenAI-compatible server, register its API root with `runvil auth add-endpoint` and use its ID as the endpoint. The Web Plugin uses a separate Brave key for `web/search`. Use `--offline` for model-free runs.
 
-The Core pin `04021488` supports `models.use("strong", {max_tokens = 8192})` to switch models and cap generation. The following replacement for the Lua block above needs a build with [local Core changes](CONTRIBUTING.md#work-on-agent-with-local-dependencies) or a later pin whose `engine/models` documents these controls:
+Use `models.use("strong", {max_tokens = 8192})` to switch models and cap generation. For deployments that support reasoning levels, try this replacement for the Lua block above:
 
 ```lua
 local review = models.get("strong", { effort = "highest", max_tokens = 8192 })

@@ -14,7 +14,10 @@ use runvil_journal::{Journal, Launch};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::common::{MockGateway, MockHttpServer, bin, http_ok_response, read_http_request};
+use crate::common::{
+    MockBraveServer, MockHttpServer, MockOpenAi, bin, http_ok_response, isolated_bin,
+    read_http_request,
+};
 
 const PIPELINE_PROMPT: &str = "\
 ---
@@ -99,7 +102,7 @@ fn end_to_end_pipeline_stop_inspect_edit_and_prefix_replay_with_zero_llm_reexecu
     let dir = temp.path();
     let journal = dir.join("runs.db");
     let prompt = dir.join("pipeline.md");
-    let server = MockGateway::start();
+    let server = MockOpenAi::start();
 
     seed_pipeline_journal(dir, &journal, &prompt, &server);
     verify_prefix_replay(dir, &journal, &prompt, &server);
@@ -108,25 +111,18 @@ fn end_to_end_pipeline_stop_inspect_edit_and_prefix_replay_with_zero_llm_reexecu
 }
 
 #[test]
-fn recorded_gateway_roles_survive_offline_replay_and_reject_live_rerouting() {
+fn recorded_provider_roles_survive_offline_replay_and_reject_live_rerouting() {
     let temp = TempDir::new().unwrap();
-    let journal = temp.path().join("gateway.db");
+    let journal = temp.path().join("provider.db");
     let prompt = temp.path().join("pipeline.md");
     fs::write(&prompt, PIPELINE_PROMPT).unwrap();
-    let server = MockGateway::start();
-    let other = MockGateway::start();
-    let command = || {
-        let mut cmd = bin();
-        cmd.current_dir(temp.path())
-            .env("RUNVIL_CREDENTIALS_DIR", temp.path())
-            .env_remove("RUNVIL_MODEL")
-            .env_remove("RUNVIL_GATEWAY_API_KEY");
-        cmd
-    };
-    let parent = command()
+    let server = MockOpenAi::start();
+    let other = MockOpenAi::start();
+    let parent = server
+        .command(temp.path())
+        .current_dir(temp.path())
         .arg(&prompt)
-        .args(["--role", "default=mock-model", "--gateway-url"])
-        .arg(server.base_url())
+        .args(["--role", "default=openai/mock-model"])
         .arg("--no-default-plugins")
         .arg("--journal")
         .arg(&journal)
@@ -137,23 +133,30 @@ fn recorded_gateway_roles_survive_offline_replay_and_reject_live_rerouting() {
     server.stop();
     fs::rename(&prompt, temp.path().join("removed.md")).unwrap();
     let replay = || {
-        let mut cmd = command();
-        cmd.args(["replay", "1", "--journal"])
+        let mut cmd = other.command(temp.path());
+        cmd.current_dir(temp.path())
+            .args(["replay", "1", "--journal"])
             .arg(&journal)
-            .env("RUNVIL_GATEWAY_URL", other.base_url())
-            .env("RUNVIL_MODEL", "different-model")
+            .env("RUNVIL_MODEL", "openai/different-model")
             .env("RUNVIL_INCLUDE_DIRS", temp.path().join("missing"));
         cmd
     };
     let wrong = replay().args(["--until-before", "Step4"]).output().unwrap();
     assert!(!wrong.status.success());
+    assert!(
+        String::from_utf8_lossy(&wrong.stderr).contains("deployment changed"),
+        "{wrong:?}"
+    );
     assert_eq!(other.chat_count(), 0);
     fs::write(temp.path().join("credentials.vault.toml"), "[").unwrap();
-    let copied = replay().args(["--model", "mock-model"]).output().unwrap();
+    let copied = replay()
+        .args(["--offline", "--model", "openai/mock-model"])
+        .output()
+        .unwrap();
     assert!(copied.status.success(), "{copied:?}");
     assert_eq!(copied.stdout, parent.stdout);
     let conflict = replay()
-        .args(["--role", "default=different-model"])
+        .args(["--role", "default=openai/different-model"])
         .output()
         .unwrap();
     assert!(!conflict.status.success());
@@ -215,19 +218,11 @@ async fn direct_brave_replay_defers_credentials_and_pins_deployment_and_rate() {
     let origin = format!("http://{}", server.addr());
     let endpoint = format!("{origin}/{BRAVE_PATH}");
     let run = |args: &[&str], vault: &Path, url: &str, error: Option<&str>| {
-        let mut cmd = bin();
-        for entry in agent_auth::catalog() {
-            cmd.env_remove(&entry.key_env).env_remove(&entry.url_env);
-        }
-        let output = cmd
+        let output = isolated_bin(vault)
             .current_dir(dir)
-            .env("RUNVIL_CREDENTIALS_DIR", vault)
             .env("BRAVE_SEARCH_BASE_URL", url)
             .env("OPENAI_BASE_URL", format!("{origin}/unused/v1"))
             .env("RUNVIL_SEARCH_RPS", "2")
-            .env("NO_PROXY", "*")
-            .env_remove("RUNVIL_MODEL")
-            .env_remove("RUNVIL_INCLUDE_DIRS")
             .args(args)
             .args(["--no-user-plugins", "--no-system-plugins"])
             .args(["--error-format", "json"])
@@ -315,15 +310,13 @@ return var.first .. ':' .. var.answer .. ':' .. second .. ':' .. next\n\
 ```\n",
     )
     .unwrap();
-    let gateway = MockGateway::start();
+    let provider = MockOpenAi::start();
+    let brave = MockBraveServer::start();
     let command = |args: &[&str]| {
-        let mut cmd = bin();
+        let mut cmd = provider.command(temp.path());
         cmd.current_dir(temp.path())
-            .env("RUNVIL_CREDENTIALS_DIR", temp.path())
-            .env("RUNVIL_GATEWAY_URL", gateway.base_url())
-            .env_remove("RUNVIL_GATEWAY_API_KEY")
-            .env_remove("RUNVIL_INCLUDE_DIRS")
-            .env_remove("RUNVIL_MODEL")
+            .env("BRAVE_SEARCH_BASE_URL", brave.base_url())
+            .env("BRAVE_API_KEY", ORIGINAL_KEY)
             .args(args)
             .args(["--journal", "guard.db", "--workdir", "."]);
         cmd
@@ -331,15 +324,20 @@ return var.first .. ':' .. var.answer .. ':' .. second .. ':' .. next\n\
     let parent = command(&[
         "run",
         "guard.md",
+        "--model",
+        "openai/mock-model",
         "--role",
-        "fast=mock-model",
+        "fast=openai/mock-model",
+        "--search-rps",
+        "20",
         "--no-user-plugins",
         "--no-system-plugins",
     ])
     .output()
     .unwrap();
     assert!(parent.status.success(), "{parent:?}");
-    assert_eq!((gateway.search_count(), gateway.chat_count()), (2, 2));
+    assert_eq!(parent.stdout, b"first:llm-1:one:second:llm-2:two\n");
+    assert_eq!((brave.search_count(), provider.chat_count()), (2, 2));
     assert_eq!(fs::read_to_string(&marker).unwrap(), "initial");
     fs::write(&marker, "outside").unwrap();
     fs::rename(prompt, temp.path().join("moved.md")).unwrap();
@@ -347,7 +345,8 @@ return var.first .. ':' .. var.answer .. ':' .. second .. ':' .. next\n\
         .output()
         .unwrap();
     assert!(suffix.status.success(), "{suffix:?}");
-    assert_eq!((gateway.search_count(), gateway.chat_count()), (3, 3));
+    assert_eq!(suffix.stdout, b"first:llm-1:one:second:llm-3:two\n");
+    assert_eq!((brave.search_count(), provider.chat_count()), (3, 3));
     assert_eq!(fs::read_to_string(&marker).unwrap(), "outside");
     fs::write(temp.path().join("credentials.vault.toml"), "[").unwrap();
     for args in [&["replay", "2", "--offline"][..], &["replay", "2"]] {
@@ -359,20 +358,21 @@ return var.first .. ':' .. var.answer .. ':' .. second .. ':' .. next\n\
         .output()
         .unwrap();
     assert!(!denied.status.success());
-    assert_eq!((gateway.search_count(), gateway.chat_count()), (3, 3));
+    assert_eq!((brave.search_count(), provider.chat_count()), (3, 3));
     assert_eq!(fs::read_to_string(&marker).unwrap(), "outside");
-    gateway.stop();
+    provider.stop();
+    brave.stop();
 }
 
-fn seed_pipeline_journal(dir: &Path, journal: &Path, prompt: &Path, server: &MockGateway) {
+fn seed_pipeline_journal(dir: &Path, journal: &Path, prompt: &Path, server: &MockOpenAi) {
     let first_snap = dir.join("snap_one");
     fs::write(prompt, PIPELINE_PROMPT).unwrap();
 
     // Run through Step3 and pause before Step4, dumping store files.
-    let first_run = bin()
+    let first_run = server
+        .command(dir)
         .arg(prompt)
-        .arg("--gateway-url")
-        .arg(server.base_url())
+        .args(["--model", "openai/mock-model"])
         .arg("--journal")
         .arg(journal)
         .arg("--stop-after")
@@ -441,14 +441,15 @@ fn assert_cutoff_help(info: &Value) {
     }
 }
 
-fn verify_prefix_replay(dir: &Path, journal: &Path, prompt: &Path, server: &MockGateway) {
+fn verify_prefix_replay(dir: &Path, journal: &Path, prompt: &Path, server: &MockOpenAi) {
     let replay_snap = dir.join("snap_two");
     let edited_prompt = PIPELINE_PROMPT.replace("p3-old:", "p3-FIXED:");
     fs::write(prompt, edited_prompt).unwrap();
     server.reset_chat_count();
 
     // Replay run 1 through Step2 and execute edited Step3 plus Step4 live.
-    let replay_run = bin()
+    let replay_run = server
+        .command(dir)
         .arg("replay")
         .arg("1")
         .arg("--prompt")
@@ -457,8 +458,6 @@ fn verify_prefix_replay(dir: &Path, journal: &Path, prompt: &Path, server: &Mock
         .arg(journal)
         .arg("--until-after")
         .arg("Step2")
-        .arg("--gateway-url")
-        .arg(server.base_url())
         .arg("--dump-store")
         .arg(&replay_snap)
         .arg("--no-user-plugins")
@@ -468,7 +467,7 @@ fn verify_prefix_replay(dir: &Path, journal: &Path, prompt: &Path, server: &Mock
     let replay_stdout = String::from_utf8(replay_run.stdout).unwrap();
     let replay_stderr = String::from_utf8(replay_run.stderr).unwrap();
     assert_eq!(replay_run.status.code(), Some(0), "{replay_stderr}");
-    // Only Step3 (edited) and Step4 hit the live mock gateway (2 calls, not 4).
+    // Only Step3 (edited) and Step4 hit the live provider.
     assert_eq!(server.chat_count(), 2);
     assert_eq!(
         replay_stdout.trim(),
@@ -836,9 +835,7 @@ fn park_unfinished_run(journal: &Path, ok_prompt: &Path) {
                 "---\nname: park\ndescription: Park\nrunvil: 0\n---\n\n## Wait\n\n```lua\nreturn tasks.receive()\n```\n",
             ))
         });
-        let setup = session
-            .setup(Arc::new(OfflineBroker), Arc::new(TokioTimer))
-            .unwrap();
+        let setup = session.setup(Arc::new(OfflineBroker), Arc::new(TokioTimer));
         let host = Host::builder(finder).build();
         let parsed_prompt = host.parse("park.md").unwrap();
         let harness = Harness::new(host, parsed_prompt, setup);
@@ -977,27 +974,26 @@ fn inspect_usage_top_diff_effects_metrics_and_recorded_footer_end_to_end() {
     let dir = temp.path();
     let journal = dir.join("usage.db");
     let prompt = dir.join("fan_eval.md");
-    let server = MockGateway::start();
+    let server = MockOpenAi::start();
 
-    seed_usage_runs(&journal, &prompt, &server);
+    seed_usage_runs(dir, &journal, &prompt, &server);
     assert_inspect_diff_json(&journal);
 
     server.stop();
 }
 
-fn seed_usage_runs(journal: &Path, prompt: &Path, server: &MockGateway) {
+fn seed_usage_runs(dir: &Path, journal: &Path, prompt: &Path, server: &MockOpenAi) {
     fs::write(prompt, USAGE_FAN_PROMPT_V1).unwrap();
 
     // Run 1: 3 Worker arms + 1 Synthesis = 4 calls.
-    let first_run = bin()
+    let first_run = server
+        .command(dir)
         .arg(prompt)
-        .arg("--gateway-url")
-        .arg(server.base_url())
+        .args(["--model", "openai/mock-model"])
         .arg("--journal")
         .arg(journal)
         .arg("--no-user-plugins")
         .arg("--no-system-plugins")
-        .env_remove("RUNVIL_GATEWAY_API_KEY")
         .output()
         .unwrap();
     let first_err = String::from_utf8(first_run.stderr).unwrap();
@@ -1019,20 +1015,18 @@ fn seed_usage_runs(journal: &Path, prompt: &Path, server: &MockGateway) {
     fs::write(prompt, edited_prompt).unwrap();
     server.reset_chat_count();
 
-    let replay_run = bin()
+    let replay_run = server
+        .command(dir)
         .arg("replay")
         .arg("1")
         .arg("--prompt")
         .arg(prompt)
         .arg("--until-after")
         .arg("Gather")
-        .arg("--gateway-url")
-        .arg(server.base_url())
         .arg("--journal")
         .arg(journal)
         .arg("--no-user-plugins")
         .arg("--no-system-plugins")
-        .env_remove("RUNVIL_GATEWAY_API_KEY")
         .output()
         .unwrap();
     let replay_err = String::from_utf8(replay_run.stderr).unwrap();

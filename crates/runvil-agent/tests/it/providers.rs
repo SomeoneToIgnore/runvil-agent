@@ -1,16 +1,20 @@
-//! Integration tests for Gateway authentication, wall-clock run timeouts,
-//! direct-provider Brave `web_search`, and keyless loopback Gateway search.
+//! Integration tests for provider selection, wall-clock timeouts, and Brave
+//! search through both direct tool calls and a model-driven tool loop.
 
 use std::fs;
+use std::io::Read as _;
 use std::path::Path;
+use std::process::Output;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::common::{MockBraveServer, MockGateway, bin};
+use crate::common::{MockBraveServer, MockHttpServer, MockOpenAi, isolated_bin, read_http_request};
 
 #[test]
-fn gateway_auth_failure_exits_with_code_3_and_redacts_key() {
+fn live_runs_require_a_selection_and_remote_provider_key() {
     let temp = TempDir::new().unwrap();
     let dir = temp.path();
     let prompt = dir.join("p.md");
@@ -20,34 +24,42 @@ fn gateway_auth_failure_exits_with_code_3_and_redacts_key() {
     )
     .unwrap();
 
-    let missing_key = bin()
-        .arg(&prompt)
-        .arg("--gateway-url")
-        .arg("https://gateway.example.com/v1")
-        .arg("--no-keyring")
-        .arg("--error-format")
-        .arg("json")
-        .env_remove("RUNVIL_GATEWAY_API_KEY")
-        .output()
-        .unwrap();
-    assert_eq!(missing_key.status.code(), Some(3));
-    let diag =
-        serde_json::from_str::<Value>(&String::from_utf8(missing_key.stderr).unwrap()).unwrap();
-    assert_eq!(diag["code"], json!("gateway.auth_failed"));
-    assert!(!diag["prose"].as_str().unwrap().is_empty());
-
     let dummy_key = "super-secret-cli-key-123456";
-    let key_without_url = bin()
-        .arg(&prompt)
-        .arg("--gateway-key")
-        .arg(dummy_key)
-        .env_remove("RUNVIL_GATEWAY_URL")
-        .env_remove("RUNVIL_GATEWAY_API_KEY")
-        .output()
-        .unwrap();
-    assert_eq!(key_without_url.status.code(), Some(3));
-    let stderr = String::from_utf8(key_without_url.stderr).unwrap();
-    assert!(!stderr.contains(dummy_key), "{stderr}");
+    let run = |args: &[&str]| {
+        isolated_bin(dir)
+            .arg(&prompt)
+            .args([
+                "--no-keyring",
+                "--no-default-plugins",
+                "--error-format",
+                "json",
+            ])
+            .args(["--brave-key", dummy_key])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (args, code) in [
+        (&[][..], "provider.config"),
+        (
+            &["--model", "openai/mock-model"][..],
+            "provider.auth_failed",
+        ),
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!stderr.contains(dummy_key), "{stderr}");
+        let diag: Value = serde_json::from_str(&stderr).unwrap();
+        assert_eq!(diag["code"], code, "{diag}");
+        assert!(!diag["prose"].as_str().unwrap().is_empty());
+        if code == "provider.auth_failed" {
+            assert_eq!(diag["facts"]["name"], "OPENAI_API_KEY");
+        }
+    }
+    let offline = run(&["--offline"]);
+    assert!(offline.status.success(), "{offline:?}");
+    assert_eq!(offline.stdout, b"ok\n");
 }
 
 #[test]
@@ -62,7 +74,7 @@ fn timeout_cancels_run_flushes_trace_and_exits_with_code_4() {
     .unwrap();
     let trace_path = dir.join("timeout.jsonl");
 
-    let out = bin()
+    let out = isolated_bin(dir)
         .arg(&prompt)
         .arg("--offline")
         .arg("--timeout")
@@ -73,11 +85,54 @@ fn timeout_cancels_run_flushes_trace_and_exits_with_code_4() {
         .arg("json")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(4));
-    let diag = serde_json::from_str::<Value>(&String::from_utf8(out.stderr).unwrap()).unwrap();
+    assert_timeout(&out, &trace_path);
+}
+
+#[test]
+fn timeout_interrupts_an_in_flight_chat_request() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    let prompt = dir.join("waiting.md");
+    let trace = dir.join("timeout.jsonl");
+    fs::write(
+        &prompt,
+        "---\nname: waiting\ndescription: Wait for reply\nrunvil: 0\n---\n\n## Ask\n\n```lua\nreturn models.infer('wait')\n```\n",
+    ).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let server = MockHttpServer::start(move |mut stream| {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        if let Some((headers, _)) = read_http_request(&mut stream) {
+            tx.send(headers).unwrap();
+            // Leave the response pending until the client cancels the request.
+            let _ = stream.read(&mut [0]);
+        }
+    });
+    let out = isolated_bin(dir)
+        .arg(prompt)
+        .args([
+            "--model",
+            "openai/mock-model",
+            "--no-default-plugins",
+            "--no-keyring",
+        ])
+        .args(["--timeout", "2", "--error-format", "json", "--trace"])
+        .arg(&trace)
+        .env("OPENAI_BASE_URL", format!("http://{}/v1", server.addr()))
+        .output()
+        .unwrap();
+    assert_timeout(&out, &trace);
+    let headers = rx.try_recv().expect("chat request started before timeout");
+    assert!(headers.starts_with("POST /v1/chat/completions "));
+}
+
+fn assert_timeout(out: &Output, trace_path: &Path) {
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    let diag = serde_json::from_slice::<Value>(&out.stderr).unwrap();
     assert_eq!(diag["code"], json!("run.timeout"));
 
-    let trace_text = fs::read_to_string(&trace_path).unwrap();
+    let trace_text = fs::read_to_string(trace_path).unwrap();
     let records = trace_text
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -127,7 +182,7 @@ fn direct_provider_mode_runs_brave_web_search_redacts_key_and_validates_search_r
 
     let brave_server = MockBraveServer::start();
 
-    let out = bin()
+    let out = isolated_bin(dir)
         .arg(&prompt)
         .arg("--model")
         .arg("gemini/gemini-2.5-pro")
@@ -144,8 +199,6 @@ fn direct_provider_mode_runs_brave_web_search_redacts_key_and_validates_search_r
         .env("GEMINI_API_KEY", gemini_secret)
         .env("BRAVE_API_KEY", "BSA-env-fallback-should-be-overridden")
         .env("BRAVE_SEARCH_BASE_URL", brave_server.base_url())
-        .env_remove("RUNVIL_GATEWAY_URL")
-        .env_remove("RUNVIL_GATEWAY_API_KEY")
         .output()
         .unwrap();
 
@@ -166,13 +219,13 @@ fn direct_provider_mode_runs_brave_web_search_redacts_key_and_validates_search_r
     assert!(!trace_text.contains(brave_secret), "{trace_text}");
     assert!(!trace_text.contains(gemini_secret), "{trace_text}");
 
-    assert_missing_brave_key_and_invalid_search_rps(&prompt, gemini_secret);
+    assert_missing_brave_key_and_invalid_search_rps(dir, &prompt, gemini_secret);
     brave_server.stop();
 }
 
-fn assert_missing_brave_key_and_invalid_search_rps(prompt: &Path, gemini_secret: &str) {
+fn assert_missing_brave_key_and_invalid_search_rps(dir: &Path, prompt: &Path, gemini_secret: &str) {
     // Omitting Brave credentials in direct provider mode rejects web search calls.
-    let missing_brave = bin()
+    let missing_brave = isolated_bin(dir)
         .arg(prompt)
         .arg("--model")
         .arg("gemini/gemini-2.5-pro")
@@ -182,9 +235,6 @@ fn assert_missing_brave_key_and_invalid_search_rps(prompt: &Path, gemini_secret:
         .arg("--no-user-plugins")
         .arg("--no-system-plugins")
         .env("GEMINI_API_KEY", gemini_secret)
-        .env_remove("BRAVE_API_KEY")
-        .env_remove("RUNVIL_GATEWAY_URL")
-        .env_remove("RUNVIL_GATEWAY_API_KEY")
         .output()
         .unwrap();
     assert_eq!(missing_brave.status.code(), Some(1));
@@ -195,7 +245,7 @@ fn assert_missing_brave_key_and_invalid_search_rps(prompt: &Path, gemini_secret:
     );
 
     // Zero or non-numeric search rate limits exit with code 2.
-    let zero_flag_out = bin()
+    let zero_flag_out = isolated_bin(dir)
         .arg(prompt)
         .arg("--search-rps")
         .arg("0")
@@ -208,7 +258,7 @@ fn assert_missing_brave_key_and_invalid_search_rps(prompt: &Path, gemini_secret:
         serde_json::from_str::<Value>(&String::from_utf8(zero_flag_out.stderr).unwrap()).unwrap();
     assert_eq!(zero_flag_diag["code"], json!("cli.usage"));
 
-    let invalid_env_out = bin()
+    let invalid_env_out = isolated_bin(dir)
         .arg(prompt)
         .arg("--offline")
         .arg("--error-format")
@@ -223,7 +273,7 @@ fn assert_missing_brave_key_and_invalid_search_rps(prompt: &Path, gemini_secret:
 }
 
 #[test]
-fn keyless_loopback_gateway_supports_web_search_in_models_loop() {
+fn keyless_loopback_model_calls_brave_search_in_models_loop() {
     let temp = TempDir::new().unwrap();
     let dir = temp.path();
     let prompt = dir.join("loop_search.md");
@@ -231,7 +281,7 @@ fn keyless_loopback_gateway_supports_web_search_in_models_loop() {
         &prompt,
         "---\n\
          name: loop_search\n\
-         description: Keyless loopback Gateway web_search inside models.loop\n\
+         description: Direct model with Brave search inside models.loop\n\
          runvil: 0\n\
          uses: [web]\n\
          ---\n\n\
@@ -245,17 +295,22 @@ fn keyless_loopback_gateway_supports_web_search_in_models_loop() {
     )
     .unwrap();
 
-    let server = MockGateway::start();
-    let out = bin()
+    let server = MockOpenAi::start();
+    let brave = MockBraveServer::start();
+    let trace = dir.join("loop.jsonl");
+    let secret = "BSA-loop-search-secret";
+    let out = server
+        .command(dir)
         .arg(&prompt)
-        .arg("--gateway-url")
-        .arg(server.base_url())
+        .args(["--model", "openai/mock-model", "--no-keyring"])
+        .arg("--trace")
+        .arg(&trace)
         .arg("--search-rps")
         .arg("20")
         .arg("--no-user-plugins")
         .arg("--no-system-plugins")
-        .env_remove("RUNVIL_GATEWAY_API_KEY")
-        .env_remove("BRAVE_API_KEY")
+        .env("BRAVE_API_KEY", secret)
+        .env("BRAVE_SEARCH_BASE_URL", brave.base_url())
         .output()
         .unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
@@ -263,10 +318,23 @@ fn keyless_loopback_gateway_supports_web_search_in_models_loop() {
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert_eq!(
         stdout,
-        "summary:https://runvil.dev/docs:Loopback Gateway Result\n"
+        "summary:https://docs.example.com/guide?keep=1:Rust & Lua\n"
     );
     assert_eq!(server.chat_count(), 2);
-    assert_eq!(server.search_count(), 1);
+    assert_eq!(brave.search_count(), 1);
+    let (path, token) = brave.last_request();
+    assert!(path.contains("q=runvil"), "{path}");
+    assert_eq!(token, secret);
 
+    let trace = fs::read_to_string(trace).unwrap();
+    assert!(!trace.contains(secret));
+    assert!(!trace.contains("private-model-path"));
+    let start = trace
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| row["kind"] == "run_start")
+        .unwrap();
+    assert_eq!(start["payload"]["model_origin"], server.origin());
     server.stop();
+    brave.stop();
 }

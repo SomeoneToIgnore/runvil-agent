@@ -548,8 +548,6 @@ pub(crate) struct CommonRunArgs {
     pub(crate) no_keyring: bool,
     pub(crate) trace: Option<TraceTarget>,
     pub(crate) workdir: Option<PathBuf>,
-    pub(crate) gateway_url: Option<String>,
-    pub(crate) gateway_key: Option<String>,
     pub(crate) brave_key: Option<String>,
     pub(crate) search_rps: Option<f64>,
     pub(crate) model: Option<String>,
@@ -595,9 +593,6 @@ impl CommonRunArgs {
                 model: self.model,
                 role_models,
                 stored_role_models: std::collections::BTreeMap::new(),
-                gateway_url: self.gateway_url,
-                stored_gateway_url: None,
-                gateway_key: self.gateway_key,
                 brave_key: self.brave_key,
                 stored_brave_url: None,
                 search_rps: self.search_rps,
@@ -1175,7 +1170,10 @@ struct RawCommonRunArgs {
         help = "Disable ~/.runvil/plugins, system plugins dir, and built-in plugins"
     )]
     no_default_plugins: bool,
-    #[arg(long, help = "Run prompt with OfflineBroker (zero LLM calls)")]
+    #[arg(
+        long,
+        help = "Disable live inference and Brave search; allow recorded answers"
+    )]
     offline: bool,
     #[arg(
         long = "no-keyring",
@@ -1200,20 +1198,6 @@ struct RawCommonRunArgs {
     )]
     workdir: Option<PathBuf>,
     #[arg(
-        long = "gateway-url",
-        value_name = "URL",
-        value_parser = parse_non_empty_string,
-        help = "Runvil Gateway base URL (overrides RUNVIL_GATEWAY_URL)"
-    )]
-    gateway_url: Option<String>,
-    #[arg(
-        long = "gateway-key",
-        value_name = "KEY",
-        value_parser = parse_non_empty_string,
-        help = "Gateway bearer key (overrides RUNVIL_GATEWAY_API_KEY)"
-    )]
-    gateway_key: Option<String>,
-    #[arg(
         long = "brave-key",
         value_name = "KEY",
         value_parser = parse_non_empty_string,
@@ -1232,7 +1216,7 @@ struct RawCommonRunArgs {
         long,
         value_name = "NAME",
         value_parser = parse_non_empty_string,
-        help = "Model binding (overrides RUNVIL_MODEL); `<provider>/<model>` routes directly unless `--gateway-url` is set"
+        help = "Select <endpoint>/<model> for live inference (overrides RUNVIL_MODEL and the saved default)"
     )]
     model: Option<String>,
     #[arg(
@@ -1298,8 +1282,6 @@ impl RawCommonRunArgs {
             no_keyring: self.no_keyring,
             trace: self.trace,
             workdir: self.workdir,
-            gateway_url: self.gateway_url,
-            gateway_key: self.gateway_key,
             brave_key: self.brave_key,
             search_rps: self.search_rps,
             model: self.model,
@@ -1722,15 +1704,12 @@ mod tests {
             "trace.jsonl",
             "--workdir",
             "/tmp/work",
-            "--gateway-url=http://127.0.0.1:8189/v1",
-            "--gateway-key",
-            "secret",
             "--brave-key",
             "brave-secret",
             "--search-rps",
             "2.5",
             "--model",
-            "gpt-5",
+            "openai/gpt-5",
             "--timeout",
             "180",
             "--error-format",
@@ -1759,12 +1738,9 @@ mod tests {
                     },
                     model: ModelOptions {
                         offline: true,
-                        model: Some(String::from("gpt-5")),
+                        model: Some(String::from("openai/gpt-5")),
                         role_models: std::collections::BTreeMap::new(),
                         stored_role_models: std::collections::BTreeMap::new(),
-                        gateway_url: Some(String::from("http://127.0.0.1:8189/v1")),
-                        stored_gateway_url: None,
-                        gateway_key: Some(String::from("secret")),
                         brave_key: Some(String::from("brave-secret")),
                         stored_brave_url: None,
                         search_rps: Some(2.5),

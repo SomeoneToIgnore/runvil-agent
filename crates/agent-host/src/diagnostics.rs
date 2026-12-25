@@ -24,8 +24,8 @@ pub enum ExitKind {
     Runtime = 1,
     /// Usage, parse, schema, or `--check` failure (`2`).
     UsageOrCheck = 2,
-    /// Gateway or direct-provider configuration, auth, or transport failure (`3`).
-    Gateway = 3,
+    /// Provider configuration, authentication, or transport failure (`3`).
+    Provider = 3,
     /// Canceled by `--timeout`, `SIGINT`, `SIGTERM`, or explicit cancel (`4`).
     Canceled = 4,
     /// Plugin discovery or C-ABI load failure (`5`).

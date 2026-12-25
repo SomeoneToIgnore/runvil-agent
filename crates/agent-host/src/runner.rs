@@ -71,7 +71,7 @@ pub struct RunRequest {
     pub trace: Option<TraceTarget>,
     /// Plugin search and allowlist options.
     pub plugins: PluginOptions,
-    /// Model, Gateway, provider, and web-search options.
+    /// Model, provider, and web-search options.
     pub model: ModelOptions,
     /// SQLite journal, breakpoint, store-dump, and replay options.
     pub journal: JournalOptions,
@@ -97,7 +97,7 @@ impl RunRequest {
     /// Scrub job metadata and diagnostics with the same configured credentials.
     #[must_use]
     pub fn redactor(&self) -> Redactor {
-        let mut redactor = Redactor::from_env(None, None);
+        let mut redactor = Redactor::from_env(None);
         self.model.add_secrets(&mut redactor);
         redactor
     }
@@ -130,18 +130,11 @@ impl ModelOptions {
             self.stored_brave_url =
                 Some(store.effective_base_url(runvil_keys::find_provider("brave")?)?);
         }
-        self.stored_gateway_url = self.stored_gateway_url.take().or(resolved.gateway_url);
-        if [&self.gateway_url, &self.stored_gateway_url]
-            .into_iter()
-            .any(|url| url.as_ref().is_some_and(|url| !url.is_empty()))
-        {
-            self.gateway_key = self.gateway_key.take().or(resolved.gateway_key);
-        }
         Ok(())
     }
 
     fn add_secrets(&self, redactor: &mut Redactor) {
-        for key in [&self.gateway_key, &self.brave_key].into_iter().flatten() {
+        if let Some(key) = &self.brave_key {
             redactor.add_secret(key);
         }
         for key in self.endpoints.iter().filter_map(|ep| ep.key()) {
@@ -306,7 +299,7 @@ impl HostFailure {
         &self.0.kind
     }
 
-    /// Secret redactor populated with CLI, env, and discovered gateway keys.
+    /// Secret redactor populated with CLI, environment, and stored keys.
     #[must_use]
     pub fn redactor(&self) -> &Redactor {
         &self.0.redactor
@@ -454,7 +447,7 @@ impl SharedRuntime {
         plugins: &PluginOptions,
         topics: &[String],
     ) -> Result<String, HostFailure> {
-        let redactor = Redactor::from_env(None, None);
+        let redactor = Redactor::from_env(None);
         self.check_scope()
             .map_err(|error| parse_failure(error, redactor.clone(), String::new(), true))?;
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -612,7 +605,7 @@ async fn prepare_host_and_env(
         .progress
         .as_ref()
         .and_then(|progress| progress.redactor.clone())
-        .unwrap_or_else(|| Redactor::from_env(None, None));
+        .unwrap_or_else(|| Redactor::from_env(None));
     request.model.add_secrets(&mut redactor);
     let offline = request.model.offline;
     let initial_display = request
@@ -1377,7 +1370,7 @@ fn open_trace_recorder(
     env: &ExecEnv,
     prompt_name: &str,
     included_prompts: usize,
-    gateway_url: Option<String>,
+    model_origin: Option<String>,
 ) -> Result<Option<Arc<TraceRecorder>>, Error> {
     let Some(target) = env.request.trace.as_ref() else {
         return Ok(None);
@@ -1389,7 +1382,7 @@ fn open_trace_recorder(
         .collect::<Vec<_>>();
     let header = TraceRunHeader {
         prompt: env.assets.discovery.prompt_display.clone(),
-        gateway_url,
+        model_origin,
         offline: env.request.model.offline,
         plugins,
     };
@@ -1729,6 +1722,12 @@ mod tests {
 
     #[tokio::test]
     async fn help_check_retry_and_active_run_share_an_owner_but_not_credentials() {
+        if !routing_tests::isolated_test(
+            "runner::tests::help_check_retry_and_active_run_share_an_owner_but_not_credentials",
+            &[],
+        ) {
+            return;
+        }
         let temp = TempDir::new().unwrap();
         let prompt = temp.path().join("search.md");
         fs::write(
@@ -1739,7 +1738,13 @@ mod tests {
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut req = test_request(prompt);
-        req.model.gateway_url = Some(format!("http://{}/v1", listener.local_addr().unwrap()));
+        req.model.endpoints = runvil_keys::KeyStore::in_memory()
+            .resolve_for_run_with_env(false, |_| None)
+            .unwrap()
+            .endpoints;
+        req.model.model = Some("unsloth/unused".into());
+        req.model.stored_brave_url =
+            Some(format!("http://{}/res/v1", listener.local_addr().unwrap()));
         let app = SharedRuntime::new();
         let scope = app.open_host_scope();
         let other = app.open_host_scope();
@@ -1751,18 +1756,10 @@ mod tests {
         scope.execute(req.clone()).await.unwrap();
         req.check = false;
 
-        let gateway = async {
-            use tokio::io::{
-                AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
-            };
+        let brave = async {
+            use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
-            for (key, search) in [
-                ("bad", false),
-                ("first", false),
-                ("first", true),
-                ("second", false),
-                ("second", true),
-            ] {
+            for key in ["bad", "first", "second"] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut reader = BufReader::new(stream);
                 let mut headers = String::new();
@@ -1770,31 +1767,19 @@ mod tests {
                     assert_ne!(reader.read_line(&mut headers).await.unwrap(), 0);
                 }
                 let headers = headers.to_ascii_lowercase();
-                assert!(headers.contains(&format!("authorization: bearer {key}\r\n")));
-                assert_eq!(headers.starts_with("post /v1/tools/web_search "), search);
-                if let Some(size) = headers
-                    .lines()
-                    .find_map(|line| line.strip_prefix("content-length: "))
-                {
-                    reader
-                        .read_exact(&mut vec![0; size.parse().unwrap()])
-                        .await
-                        .unwrap();
-                }
+                assert!(headers.contains(&format!("x-subscription-token: {key}\r\n")));
+                assert!(!headers.contains("authorization:"));
+                assert!(headers.starts_with("get /res/v1/web/search?"));
+                assert!(headers.contains("q=local"));
                 let (status, body) = if key == "bad" {
                     ("401 Unauthorized", json!({"error": {"message": "retry"}}))
-                } else if search {
+                } else {
                     if key == "second" {
                         scope.close_host_scope();
                     }
                     (
                         "200 OK",
-                        json!({"query":"local", "results":[{"url":"https://example.org", "title":key}]}),
-                    )
-                } else {
-                    (
-                        "200 OK",
-                        json!({"object":"list", "data":[{"id":"mock-model","object":"model","kind":"chat","description":"Mock","context":32768,"thinking":"never"}]}),
+                        json!({"web":{"results":[{"url":"https://example.org", "title":key,"description":"ok"}]}}),
                     )
                 };
                 let response = format!(
@@ -1809,10 +1794,10 @@ mod tests {
             }
         };
         let exercise = async {
-            req.model.gateway_key = Some(String::from("bad"));
+            req.model.brave_key = Some(String::from("bad"));
             assert!(scope.execute(req.clone()).await.is_err());
             for key in ["first", "second"] {
-                req.model.gateway_key = Some(key.to_owned());
+                req.model.brave_key = Some(key.to_owned());
                 let RunOutcome::Completed {
                     output: Some(text), ..
                 } = scope.execute(req.clone()).await.unwrap()
@@ -1826,7 +1811,7 @@ mod tests {
             other.execute(req).await.unwrap();
         };
         tokio::time::timeout(Duration::from_secs(15), async {
-            tokio::join!(gateway, Box::pin(exercise));
+            tokio::join!(brave, Box::pin(exercise));
         })
         .await
         .unwrap();
@@ -1903,7 +1888,7 @@ mod tests {
         req.output = Some(out_path.clone());
         req.trace = Some(TraceTarget::File(trace_path.clone()));
         req.workdir = Some(workdir);
-        req.model.gateway_key = Some(String::from("super-secret-key-xyz"));
+        req.model.brave_key = Some(String::from("super-secret-key-xyz"));
         let outcome = execute(req).await.unwrap();
         assert!(matches!(
             outcome,
@@ -2159,7 +2144,7 @@ mod tests {
             .insert("default".into(), "google/other".into());
         assert!(execute(req.clone()).await.is_err());
         req.model.role_models.clear();
-        req.model.gateway_url = Some("http://localhost:9090/v1".into());
+        req.model.model = Some("openai/selected".into());
         assert!(execute(req).await.is_err());
     }
 
@@ -2191,8 +2176,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn refuses_ambiguous_runpod_deployments_even_for_stored_roles() {
+    #[test]
+    fn refuses_ambiguous_runpod_deployments_even_for_stored_roles() {
         let options = ModelOptions {
             endpoints: runvil_keys::KeyStore::in_memory()
                 .resolve_for_run_with_env(false, |k| {
@@ -2206,14 +2191,13 @@ mod tests {
         assert!(
             broker::resolve_broker(
                 &options,
-                Some("runpod/a/model".into()),
+                Some("runpod/a/model"),
                 None,
                 &mut Redactor::default(),
                 &SharedRuntime::new(),
                 None,
                 None,
             )
-            .await
             .is_err()
         );
     }
@@ -2291,7 +2275,7 @@ mod tests {
 
     #[test]
     fn resolves_brave_web_search_and_redacts_cli_and_env_secrets() {
-        let env_red = Redactor::from_env_with(None, Some("cli-brave-tok-1"), |k| match k {
+        let env_red = Redactor::from_env_with(Some("cli-brave-tok-1"), |k| match k {
             "BRAVE_API_KEY" => Some(String::from("env-brave-tok-2")),
             _ => None,
         });
@@ -2317,7 +2301,6 @@ mod tests {
         let resource = broker::direct_search(&options, Some(3.0), &mut redactor)
             .unwrap()
             .expect("expected brave resource");
-        assert!(resource.is_brave());
         assert_eq!(
             redactor.redact_str("leaked override-brave-key-99!"),
             "leaked [REDACTED]!"

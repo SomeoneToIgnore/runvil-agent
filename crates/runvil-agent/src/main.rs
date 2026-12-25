@@ -34,7 +34,7 @@ fn main() -> ExitCode {
         Ok(outcome) => outcome,
         Err(error) => {
             let error_format = error.error_format;
-            let redactor = Redactor::from_env(None, None);
+            let redactor = Redactor::from_env(None);
             let diag = diagnostics::from_cli_error(error);
             eprintln!("{}", diagnostics::render(&diag, error_format, &redactor));
             if error_format == ErrorFormat::Text {
@@ -74,7 +74,7 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
     match outcome {
         ParseOutcome::Help(_) => ExitCode::SUCCESS,
         ParseOutcome::Mcp(args) => {
-            let redactor = Redactor::from_env(None, None);
+            let redactor = Redactor::from_env(None);
             match mcp_cmd::execute_mcp(*args).await {
                 Ok(Some(text)) => emit_stdout(&text, ErrorFormat::Text),
                 Ok(None) => ExitCode::SUCCESS,
@@ -82,7 +82,7 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
             }
         }
         ParseOutcome::Serve(args) => {
-            let redactor = Redactor::from_env(None, None);
+            let redactor = Redactor::from_env(None);
             match mcp_cmd::execute_serve(*args).await {
                 Ok(Some(text)) => emit_stdout(&text, ErrorFormat::Text),
                 Ok(None) => ExitCode::SUCCESS,
@@ -90,7 +90,7 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
             }
         }
         ParseOutcome::Service(args) => {
-            let redactor = Redactor::from_env(None, None);
+            let redactor = Redactor::from_env(None);
             match mcp_cmd::execute_service(*args).await {
                 Ok(Some(text)) => emit_stdout(&text, ErrorFormat::Text),
                 Ok(None) => ExitCode::SUCCESS,
@@ -127,7 +127,7 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
             }
         }
         ParseOutcome::Auth(args) => {
-            let redactor = Redactor::from_env(None, None);
+            let redactor = Redactor::from_env(None);
             match auth_cmd::execute_auth(*args).await {
                 Ok(Some(text)) => emit_stdout(&text, ErrorFormat::Text),
                 Ok(None) => ExitCode::SUCCESS,
@@ -135,7 +135,7 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
             }
         }
         ParseOutcome::Models(args) => {
-            let redactor = Redactor::from_env(None, None);
+            let redactor = Redactor::from_env(None);
             match auth_cmd::execute_models(*args).await {
                 Ok(Some(text)) => emit_stdout(&text, ErrorFormat::Text),
                 Ok(None) => ExitCode::SUCCESS,
@@ -143,14 +143,14 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
             }
         }
         ParseOutcome::Runs(args) => {
-            let redactor = Redactor::from_env(None, None);
+            let redactor = Redactor::from_env(None);
             match inspect::run_list(&args, &redactor).await {
                 Ok(text) => emit_stdout(&text, args.error_format),
                 Err(diag) => render_error(&diag, args.error_format, &redactor),
             }
         }
         ParseOutcome::Inspect(args) => {
-            let redactor = Redactor::from_env(None, None);
+            let redactor = Redactor::from_env(None);
             match inspect::run_inspect(&args, &redactor).await {
                 Ok(text) => emit_stdout(&text, args.error_format),
                 Err(diag) => render_error(&diag, args.error_format, &redactor),

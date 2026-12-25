@@ -245,9 +245,9 @@ fn run_schema() -> Value {
             "input": { "description": "Optional inline text string or JSON object matching the prompt's args: schema." },
             "workdir": { "type": "string", "description": "Optional directory mounted as / for tool calls and base for relative paths." },
             "include_dirs": { "type": "array", "items": { "type": "string" }, "description": "Additional prompt search directories." },
-            "model": { "type": "string", "description": "Default model override (<provider>/<model> or gateway id)." },
-            "roles": { "type": "object", "description": "Per-role overrides mapping default/strong/fast/small/creative to model slugs." },
-            "offline": { "type": "boolean", "description": "Run with OfflineBroker (zero model calls)." },
+            "model": { "type": "string", "description": "Select endpoint/model, for example openai/gpt-5. Live runs require a model or role binding from arguments or configuration." },
+            "roles": { "type": "object", "description": "Map default/strong/fast/small/creative to endpoint/model. A role can be supplied without a model override." },
+            "offline": { "type": "boolean", "description": "Disable live inference and Brave search." },
             "no_keyring": { "type": "boolean", "description": "Skip OS keyring credential and role lookups for this run." },
             "timeout": { "type": "integer", "description": "Optional hard wall-clock timeout in seconds (omit for multi-hour runs)." },
             "wait_seconds": { "type": "integer", "description": "Inline wait budget in seconds before returning background job_id (default 25, 0..=120)." },
@@ -268,7 +268,7 @@ fn replay_schema() -> Value {
             "run_id": { "type": "integer", "description": "Recorded parent run id from the journal." },
             "prompt": { "type": "string", "description": "Explicit edited prompt path. Omit to use the archived sources." },
             "workdir": { "type": "string", "description": "Repeat to mount this directory at / for tools and resolve relative paths." },
-            "offline": { "type": "boolean", "description": "Disable model calls for this run (default false)." },
+            "offline": { "type": "boolean", "description": "Replay recorded answers and disable live inference and Brave search." },
             "no_keyring": { "type": "boolean", "description": "Skip stored credentials for new live work." },
             "input": { "description": "Optional JSON object or text input override." },
             "journal": { "type": "string", "description": "SQLite journal path." },
@@ -294,7 +294,7 @@ fn step_schema() -> Value {
             "run_id": { "type": "integer", "description": "Recorded parent run id to step from." },
             "prompt": { "type": "string", "description": "Explicit edited prompt path. Omit to use the archived sources." },
             "workdir": { "type": "string", "description": "Repeat to mount this directory at / for tools and resolve relative paths." },
-            "offline": { "type": "boolean", "description": "Disable model calls for this run (default false)." },
+            "offline": { "type": "boolean", "description": "Replay recorded answers and disable live inference and Brave search." },
             "no_keyring": { "type": "boolean", "description": "Skip stored credentials for new live work." },
             "effect": { "type": "boolean", "description": "When true, step one effect answer instead of one section." },
             "journal": { "type": "string", "description": "SQLite journal path." },
@@ -315,7 +315,7 @@ fn continue_schema() -> Value {
             "run_id": { "type": "integer", "description": "Paused parent run id to continue." },
             "prompt": { "type": "string", "description": "Explicit edited prompt path. Omit to use the archived sources." },
             "workdir": { "type": "string", "description": "Repeat to mount this directory at / for tools and resolve relative paths." },
-            "offline": { "type": "boolean", "description": "Disable model calls for this run (default false)." },
+            "offline": { "type": "boolean", "description": "Replay recorded answers and disable live inference and Brave search." },
             "no_keyring": { "type": "boolean", "description": "Skip stored credentials for new live work." },
             "journal": { "type": "string", "description": "SQLite journal path." },
             "stop_before": { "type": "string", "description": "Pause before the named section." },
@@ -546,7 +546,7 @@ async fn handle_inspect(
 
     let workdir = optional_path(args, "workdir");
     let journal = journal_argument(args, workdir.as_deref());
-    let redactor = Redactor::from_env(None, None);
+    let redactor = Redactor::from_env(None);
 
     if let Some(raw_run_id) = optional_i64(args, "run_id") {
         if raw_run_id <= 0 {

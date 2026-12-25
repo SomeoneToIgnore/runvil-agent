@@ -32,7 +32,7 @@ runvil inspect 1 --journal runs.db --details --from-seq 10 --limit 5
 
 - Omit the prompt to reuse archived sources and input. Replay requires a complete setup and prefix, even for inspectable older journals.
 - Pass `--prompt report.md` or a positional file to replace the entire graph, including in-place edits.
-- A nonempty prefix pins the catalog, roles and route. To switch models use `--until-record 0`. This preserves seed, logical start and parent but repeats **all** work, including writes.
+- A nonempty prefix pins the catalog, roles and route. The same model name on another endpoint counts as a different model. If the recorded route is incompatible, or to switch models, pass `--until-record 0` with a fresh selection. This preserves seed, logical start and parent but repeats **all** work, including writes.
 
 Resupply trusted Plugins for setup and preludes. Replay skips discovery, inference, renders and tool calls, restoring successful memory filesystem writes. After skipping an external Plugin call or render, Agent blocks live calls and renders across that Plugin's Packs because private state may differ. Bundled Plugins support continuation.
 
@@ -74,8 +74,8 @@ For failures, use `facts.run_id` and `facts.journal` from JSON diagnostics. `run
 | `--include-dir`, `--prompts-dir` | Repeatable paths between prompt directory and `RUNVIL_INCLUDE_DIRS`. |
 | `--workdir <DIR>` | Mount as `/` instead of isolated memory. Lua `store` stays separate. |
 | `--check` | `run` only. Offline validation of prompts, Plugins and supplied input before execution or journaling. Every linked prompt including the entry needs `runvil: 0`. |
-| `--offline` | Block live inference. Fresh runs get an empty catalog. |
-| `--model <NAME>` | Override `RUNVIL_MODEL` and stored `default` with `provider/model` or Gateway ID. |
+| `--offline` | Disable live inference and Brave search. Fresh runs get an empty catalog. |
+| `--model <NAME>` | Override `RUNVIL_MODEL` and stored `default` with `endpoint/model`. |
 | `--role <ROLE=MODEL>` | Repeatable, e.g. `--role strong=anthropic/claude-opus-4-6`. |
 | `--no-keyring` | Use flags and environment only. |
 | `--timeout <SECONDS>` | Request cancellation. Cleanup can take longer. |
@@ -85,7 +85,9 @@ For failures, use `facts.run_id` and `facts.journal` from JSON diagnostics. `run
 
 Run `runvil models --provider gemini` for live IDs. Bind `--model gemini/gemini-2.5-flash` directly. Roles can mix providers and share pacing per host and key. In `openrouter/google/model`, `openrouter` selects the endpoint and `google/model` names the model.
 
-The Gateway is optional. After `--offline`, explicit `--gateway-url` or `RUNVIL_GATEWAY_URL` wins (key: `--gateway-key` or `RUNVIL_GATEWAY_API_KEY`). A saved Gateway beats saved direct roles. Local Gateway discovery via `~/.runvil/run/gateway.json` comes last.
+For a fresh live run, supply `--model`, set `RUNVIL_MODEL`, or bind at least one role on the command line or in the credential store. An explicit `--role default=...` takes precedence over `--model`. A key alone leaves the model unspecified and returns `provider.config` (exit 3). Use `--offline` for model-free prompts.
+
+For an OpenAI-compatible server, register the API root with `runvil auth add-endpoint local --url http://127.0.0.1:8080/v1 --dialect openai` and select `--model local/my-model`. Native Anthropic and Gemini endpoints use their own dialects.
 
 Loopback requests can omit keys. Set `UNSLOTH_BASE_URL` to the API root (e.g. `http://127.0.0.1:9999/v1`) for another port or keyless discovery.
 
@@ -115,7 +117,7 @@ Built-in direct provider prefixes (from `providers.toml` in `runvil-keys`):
 
 ### Reasoning and token limits
 
-Check `runvil doc engine/models` for your binary. Core `04021488` supports `models.use("strong", {max_tokens = 8192})`. The following Lua options require newer Core help advertising `effort` and `thinking_budget`. Direct inference uses the selected deployment's profile. Gateway support depends on its own catalog and implementation.
+Check `runvil doc engine/models` for your binary. `models.use("strong", {max_tokens = 8192})` switches models and caps generation. Support for `effort` and `thinking_budget` depends on the selected deployment's profile.
 
 ```lua
 local review = models.get("strong", {effort = "highest", max_tokens = 8192})
@@ -154,7 +156,7 @@ Keys, roles and endpoints use the OS keyring or encrypted fallback `~/.runvil/cr
 | `--stop-before SECTION`, `--stop-after SECTION`, `--step-section`, `--step-effect` | One live breakpoint, optionally restricted by `--task ID`. |
 | `--until-before SECTION`, `--until-after SECTION`, `--until-record N` | Replay to a section (`--until-task ID`, `--occurrence N` starting at 1) or reuse the first N records. |
 | `--dump-store DIR` | Export unredacted `store/<chain>/` and `vfs/` files. Also on `inspect`. |
-| `--trace [PATH]` | Redacted JSONL to file or stderr (omitted or `-`). |
+| `--trace [PATH]` | Redacted JSONL to file or stderr (omitted or `-`). `model_origin` shows only the scheme, host and port of the first model route. |
 
 ### Inspection options
 
@@ -194,7 +196,7 @@ Choose one `.cursor/mcp.json` configuration:
 ### Author and debug with MCP
 
 1. Call `runvil_doc` for the index, then pass `{"topics":["engine/models"]}` or read `runvil://docs/engine/models`. Try `runvil://docs/model-card`, `runvil_models` and `runvil_check`.
-2. Set `journal` on `runvil_run` to record. Required journals default to `RUNVIL_JOURNAL`, then workdir, prompt parent or daemon run directory. `:memory:` lasts one execution. Separate concurrent writers.
+2. For `runvil_run`, pass `model` as `endpoint/model`, supply `roles`, use the daemon's configured bindings or set `offline: true`. Set `journal` to record. Required journals default to `RUNVIL_JOURNAL`, then workdir, prompt parent or daemon run directory. `:memory:` lasts one execution. Separate concurrent writers.
 3. `wait_seconds: 0` returns immediately (default 25, max 120). Jobs survive disconnects. Poll `runvil_inspect` by `job_id`, even after `runvil_cancel`. Check `warnings` before shutdown.
 4. Inspect by `journal` and `run_id`. Set `at` to `pause_seq` and choose `view`: `summary`, `usage`, `events`, `effects`, `manifest`, `sources`, `rounds` or `details`. Select with `source`, `tail`, `read_store` or `read_vfs`.
 5. `runvil_replay` takes edits via `prompt` and cutoffs `until_before`, `until_after` or `until_seq` (0 repeats everything). `runvil_step` and `runvil_continue` fork at pause or end. Repeat `workdir` for disk access.
@@ -203,5 +205,5 @@ Resources include `runvil://docs/index`, `runvil://docs/{topic}` and `runvil://m
 
 ## Environment Variables & Exit Codes
 
-- `RUNVIL_MODEL`, `RUNVIL_GATEWAY_URL`, `RUNVIL_GATEWAY_API_KEY`, `BRAVE_API_KEY`, `RUNVIL_SEARCH_RPS`, `BRAVE_SEARCH_BASE_URL`, `<PROVIDER>_BASE_URL`, `RUNVIL_CREDENTIALS_DIR`, `RUNVIL_JOURNAL`, `RUNVIL_INCLUDE_DIRS`, `RUNVIL_SERVE_PORT`, `RUNVIL_RUN_DIR`.
-- Exit codes: `0` success/paused, `1` runtime error, `2` CLI usage/parse/`--check` failure, `3` Gateway or provider auth/config/transport failure, `4` timeout or signal cancel, `5` plugin load failure.
+- `RUNVIL_MODEL`, `BRAVE_API_KEY`, `RUNVIL_SEARCH_RPS`, `BRAVE_SEARCH_BASE_URL`, `<PROVIDER>_BASE_URL`, `RUNVIL_CREDENTIALS_DIR`, `RUNVIL_JOURNAL`, `RUNVIL_INCLUDE_DIRS`, `RUNVIL_SERVE_PORT`, `RUNVIL_RUN_DIR`.
+- Exit codes: `0` success/paused, `1` runtime error, `2` CLI usage/parse/`--check` failure, `3` provider auth/config/transport failure, `4` timeout or signal cancel, `5` plugin load failure.

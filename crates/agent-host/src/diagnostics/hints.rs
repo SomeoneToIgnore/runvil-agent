@@ -124,7 +124,7 @@ fn classify_host_or_provider_reason(
 ) -> Option<(ExitKind, String, String)> {
     match reason {
         "credential_store" => Some((
-            ExitKind::Gateway,
+            ExitKind::Provider,
             String::from("auth.store_error"),
             String::from(
                 "Run `runvil auth status` to inspect the credential store or disable keyring access.",
@@ -136,78 +136,43 @@ fn classify_host_or_provider_reason(
             String::from("Supply the recorded endpoint and roles or fork at record zero."),
         )),
         "provider_auth" => Some((
-            ExitKind::Gateway,
+            ExitKind::Provider,
             String::from("provider.auth_failed"),
             format!(
-                "Run `runvil auth` (or `runvil auth set {name}`) to store a key in your OS keyring, set `{name}` in the environment to call `{path}` directly, or pass `--gateway-url` / `RUNVIL_GATEWAY_URL` to route through a Runvil Gateway."
+                "Run `runvil auth` to save a key or set `{name}` in the environment to call `{path}`."
             ),
         )),
         "provider_rejected_key" => Some((
-            ExitKind::Gateway,
+            ExitKind::Provider,
             String::from("provider.auth_failed"),
             format!(
                 "The upstream provider for `{path}` rejected `{name}` (HTTP 401/403). Run `runvil auth` (or `runvil auth set {name} --verify`) to replace the expired or invalid key."
             ),
         )),
         "provider_empty_key" => Some((
-            ExitKind::Gateway,
+            ExitKind::Provider,
             String::from("provider.auth_failed"),
             format!("Set `{name}` to a non-empty API key or run `runvil auth set {name}`."),
         )),
         "provider_config" => Some((
-            ExitKind::Gateway,
+            ExitKind::Provider,
             String::from("provider.config"),
             String::from(
-                "Pass a valid `<provider>/<model>` slug such as `anthropic/claude-sonnet-4-5`, or pass `--gateway-url` to route through a Runvil Gateway.",
+                "Use `--model <endpoint>/<model>` or `--role default=<endpoint>/<model>`. List available IDs with `runvil models`, or use `--offline` for model-free prompts.",
             ),
         )),
         "brave_auth" => Some((
-            ExitKind::Gateway,
+            ExitKind::Provider,
             String::from("provider.auth_failed"),
             String::from(
                 "Pass a non-empty Brave Search API key after `--brave-key`, set `BRAVE_API_KEY`, or run `runvil auth set brave`.",
             ),
         )),
         "brave_base_url" => Some((
-            ExitKind::Gateway,
+            ExitKind::Provider,
             String::from("provider.config"),
             format!(
                 "Set `BRAVE_SEARCH_BASE_URL` to a valid http(s) URL such as `{name}`, or unset `BRAVE_SEARCH_BASE_URL`."
-            ),
-        )),
-        "gateway_url" => Some((
-            ExitKind::Gateway,
-            String::from("gateway.config"),
-            String::from(
-                "Set `--gateway-url` or `RUNVIL_GATEWAY_URL` to a valid http(s) Gateway API root URL such as `http://127.0.0.1:8189/v1`.",
-            ),
-        )),
-        "gateway_empty_key" => Some((
-            ExitKind::Gateway,
-            String::from("gateway.auth_failed"),
-            String::from(
-                "Set `RUNVIL_GATEWAY_API_KEY` or `--gateway-key` to a non-empty bearer token.",
-            ),
-        )),
-        "gateway_missing_key" => Some((
-            ExitKind::Gateway,
-            String::from("gateway.auth_failed"),
-            String::from(
-                "Set `RUNVIL_GATEWAY_API_KEY` in the environment (preferred) or pass `--gateway-key <KEY>`.",
-            ),
-        )),
-        "gateway_key_without_url" => Some((
-            ExitKind::Gateway,
-            String::from("gateway.config"),
-            String::from(
-                "Pass `--gateway-url <URL>` or set `RUNVIL_GATEWAY_URL`, or omit `--gateway-key` to use local `gateway.json` discovery.",
-            ),
-        )),
-        "gateway_discovery_file" | "gateway_discovery_task" => Some((
-            ExitKind::Gateway,
-            String::from("gateway.discovery_failed"),
-            String::from(
-                "Pass `--model <provider>/<model>` with its API key env var, start Runvil Gateway so `<home>/.runvil/run/gateway.json` is live, set `RUNVIL_GATEWAY_URL` / `--gateway-url`, or pass `--offline` for model-free prompts.",
             ),
         )),
         _ => classify_io_or_stage_reason(error, reason, path, name, stage),
@@ -393,7 +358,7 @@ fn base_exit_kind(error: &Error, stage: Stage, offline: bool) -> ExitKind {
         {
             ExitKind::UsageOrCheck
         }
-        ErrorCode::Unavailable | ErrorCode::Transport if !offline => ExitKind::Gateway,
+        ErrorCode::Unavailable | ErrorCode::Transport if !offline => ExitKind::Provider,
         _ if stage == Stage::Plugin => ExitKind::Plugin,
         _ => ExitKind::Runtime,
     }
@@ -416,8 +381,8 @@ fn base_code(error: &Error, stage: Stage, offline: bool, missing_include: bool) 
         ErrorCode::RequirementsUnmet if stage == Stage::Parse => {
             String::from("prompt.requirements_unmet")
         }
-        ErrorCode::Unavailable if !offline => String::from("gateway.unavailable"),
-        ErrorCode::Transport if !offline => String::from("gateway.transport"),
+        ErrorCode::Unavailable if !offline => String::from("provider.unavailable"),
+        ErrorCode::Transport if !offline => String::from("provider.transport"),
         other => String::from(other.tag()),
     }
 }
@@ -492,7 +457,7 @@ fn build_runtime_fix_hint(error: &Error, offline: bool) -> String {
             let reason = error.facts.get(&ErrorFact::Reason).and_then(Value::as_str);
             if reason == Some("model_absent") {
                 String::from(
-                    "Pass a model ID served by your Gateway via `--model <NAME>`, or omit `--model` to use the Gateway's default model.",
+                    "Use `runvil models` to find an available model and pass `--model <endpoint>/<model>` or bind the required role with `--role`.",
                 )
             } else {
                 String::from(
@@ -505,17 +470,17 @@ fn build_runtime_fix_hint(error: &Error, offline: bool) -> String {
         ),
         ErrorCode::PluginLoadFailed => plugin_load_fix_hint(error),
         ErrorCode::ModelRequired if offline => String::from(
-            "This prompt invokes a model; remove `--offline` and configure a Gateway via `--gateway-url`, `RUNVIL_GATEWAY_URL`, or local `gateway.json`.",
+            "This prompt invokes a model. Replace `--offline` with `--model <endpoint>/<model>`.",
         ),
         ErrorCode::ModelRequired => String::from(
-            "Configure at least one model in Runvil Gateway or select one explicitly with `--model <NAME>`.",
+            "Select a model with `--model <endpoint>/<model>` or save a binding with `runvil models role default <endpoint>/<model>`.",
         ),
         ErrorCode::Unavailable => String::from(
-            "Verify Runvil Gateway is running and credentials (`--gateway-key` / `RUNVIL_GATEWAY_API_KEY`) are valid, or pass `--offline` for model-free prompts.",
+            "Verify the configured endpoint and credentials with `runvil auth test <provider>`, or pass `--offline` for model-free prompts.",
         ),
-        ErrorCode::Transport => String::from(
-            "Verify Runvil Gateway is reachable at `--gateway-url` / `RUNVIL_GATEWAY_URL` (or local `gateway.json`) and retry.",
-        ),
+        ErrorCode::Transport => {
+            String::from("Check the provider's base URL and network connectivity, then retry.")
+        }
         ErrorCode::RateLimited | ErrorCode::Overloaded | ErrorCode::ServerError => {
             String::from("Wait briefly and retry the run, or switch models with `--model <NAME>`.")
         }

@@ -48,7 +48,7 @@ impl SharedRuntime {
     async fn fresh(
         &self,
         options: &mut ModelOptions,
-        raw_model: Option<String>,
+        raw_model: Option<&str>,
         search_rps: Option<f64>,
         redactor: &mut Redactor,
         cancel: Option<&RunCancel>,
@@ -59,7 +59,6 @@ impl SharedRuntime {
         let shared = !options.offline
             && options.model.is_none()
             && options.role_models.is_empty()
-            && options.gateway_url.is_none()
             && !self
                 .credentials
                 .as_ref()
@@ -74,7 +73,6 @@ impl SharedRuntime {
             broker::resolve_broker(
                 options, raw_model, search_rps, redactor, self, default, cancel,
             )
-            .await
         };
         let Some(cancel) = cancel else {
             return resolve.await;
@@ -170,7 +168,7 @@ impl Routing {
         let resolved = runtime
             .fresh(
                 &mut env.request.model,
-                env.assets.raw_model.take(),
+                env.assets.raw_model.as_deref(),
                 search_rps,
                 &mut env.redactor,
                 env.hooks.cancel.as_ref(),
@@ -228,23 +226,10 @@ impl Routing {
                 setup.selected_model = selected_model;
                 Ok(setup)
             }
-            Self::Fresh { resolved, .. } => {
-                let mut setup = if let Some(session) = session {
-                    let mut setup = session.setup(Arc::clone(&resolved.broker), timer)?;
-                    // Launch.model is a display slug. Restore the exact direct ID.
-                    if matches!(resolved.routes, Routes::Direct { .. }) {
-                        setup.selected_model = resolved.broker.model_selection().selected_model;
-                    }
-                    setup
-                } else {
-                    RunSetup::new(recorder(), resolved.broker, timer).args(args_json)
-                };
-                if !matches!(resolved.routes, Routes::Direct { .. }) {
-                    setup.selected_model = resolved.selected_model;
-                    setup.role_models = resolved.role_models;
-                }
-                Ok(setup)
-            }
+            Self::Fresh { resolved, .. } => Ok(match session {
+                Some(session) => session.setup(resolved.broker, timer),
+                None => RunSetup::new(recorder(), resolved.broker, timer).args(args_json),
+            }),
         }
     }
 }
@@ -258,7 +243,6 @@ pub(super) struct Services {
     routes: Routes,
     search_rps: Option<f64>,
     credentials: OnceCell<Result<ModelOptions, Error>>,
-    gateway: OnceCell<Result<BrokerResolution, Error>>,
     models: BTreeMap<ModelId, BrokerSlot>,
     search: OnceCell<Result<WebSearchResource, Error>>,
     continuation: Continuation,
@@ -281,7 +265,6 @@ impl Services {
             routes,
             search_rps,
             credentials: OnceCell::new(),
-            gateway: OnceCell::new(),
             models: models
                 .1
                 .models()
@@ -319,33 +302,12 @@ impl Services {
             .map_err(Clone::clone)
     }
 
-    async fn gateway(&self, endpoint: &EndpointId) -> Result<&BrokerResolution, Error> {
-        self.gateway
-            .get_or_init(|| async {
-                let options = self.credentials().await?;
-                let mut redactor = self.redactor.clone();
-                let resolved =
-                    broker::gateway_broker(options, self.search_rps, &mut redactor).await?;
-                let Routes::Gateway { endpoint: active } = &resolved.routes else {
-                    return Err(conflict("expected a Gateway"));
-                };
-                if active != endpoint {
-                    return Err(conflict("current Gateway is not the recorded deployment"));
-                }
-                Ok(resolved)
-            })
-            .await
-            .as_ref()
-            .map_err(Clone::clone)
-    }
-
     async fn model(&self, id: &ModelId) -> Result<Arc<dyn InferenceBroker>, Error> {
         if self.options.offline {
             return Err(Error::unavailable());
         }
         match &self.routes {
             Routes::Offline => Err(Error::unavailable()),
-            Routes::Gateway { endpoint } => Ok(self.gateway(endpoint).await?.broker.clone()),
             Routes::Direct { targets, .. } => {
                 let target = targets
                     .iter()
@@ -367,7 +329,6 @@ impl Services {
         }
         let resource = match &self.routes {
             Routes::Offline | Routes::Direct { brave: None, .. } => None,
-            Routes::Gateway { endpoint } => self.gateway(endpoint).await?.web_search.clone(),
             Routes::Direct {
                 brave: Some(endpoint),
                 ..
@@ -496,7 +457,7 @@ mod tests {
         Ok(runtime
             .fresh(
                 &mut request,
-                raw,
+                raw.as_deref(),
                 None,
                 &mut Redactor::default(),
                 None,
@@ -792,9 +753,19 @@ mod tests {
 
     #[tokio::test]
     async fn only_authorized_live_requests_open_the_vault_and_update_existing_observers() {
+        if !super::super::routing_tests::isolated_test(
+            "runner::live::tests::only_authorized_live_requests_open_the_vault_and_update_existing_observers",
+            &[],
+        ) {
+            return;
+        }
         let dir = TempDir::new().unwrap();
         let store = KeyStore::open_vault_only(dir.path().into());
         let secret = "late-bound-canary";
+        let search_key = "saved-brave-canary";
+        let search_root = "http://localhost:9987/private-search";
+        store.set("brave", search_key).unwrap();
+        store.set_base_url("brave", Some(search_root)).unwrap();
         store
             .upsert_custom_endpoint(
                 "local-test",
@@ -811,38 +782,39 @@ mod tests {
             redactor.clone(),
             TraceRunHeader {
                 prompt: "test.md".into(),
-                gateway_url: None,
+                model_origin: None,
                 offline: false,
                 plugins: vec![],
             },
         )
         .unwrap();
-        let url = "http://localhost:9987/v1";
         let services = Services::new(
             SharedRuntime::new().with_run_credentials(false, Some(dir.path().into())),
-            ModelOptions {
-                gateway_url: Some(url.into()),
-                ..Default::default()
-            },
+            ModelOptions::default(),
             redactor.clone(),
-            Routes::Gateway {
-                endpoint: EndpointId::new(url).unwrap(),
+            Routes::Direct {
+                targets: vec![],
+                brave: Some(EndpointId::new(search_root).unwrap()),
             },
             None,
             &(BTreeMap::new(), ModelCatalog::empty()),
             Continuation::default(),
         );
-        let foreign = ModelId::gateway("not-in-catalog").unwrap();
+        let foreign = ModelId::new("local-test", "not-in-catalog").unwrap();
         let local = ToolId::parse("std/read").unwrap();
         let web = ToolId::parse("web/search").unwrap();
         assert!(services.resolve_broker(&foreign).await.is_err());
         services.prepare_tool(&local).await.unwrap();
         assert!(!services.credentials.initialized());
         assert_eq!(redactor.redact_str(secret), secret);
+        assert_eq!(redactor.redact_str(search_key), search_key);
         let (a, b) = tokio::join!(services.prepare_tool(&web), services.prepare_tool(&web));
         a.unwrap();
         b.unwrap();
         assert!(services.credentials.initialized());
+        assert_eq!(redactor.redact_str(search_key), "[REDACTED]");
+        let search = services.search.get().unwrap().as_ref().unwrap();
+        assert_eq!(serde_json::to_value(search).unwrap()["api_key"], search_key);
         assert_eq!(
             redactor.redact_json(&json!({"msg": secret}))["msg"],
             "[REDACTED]"

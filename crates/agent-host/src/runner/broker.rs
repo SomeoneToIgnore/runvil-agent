@@ -1,4 +1,4 @@
-//! Agent model selection, direct broker snapshots, Gateway and Brave Search.
+//! Agent model selection, direct broker snapshots and Brave Search.
 
 use std::collections::{BTreeMap, HashSet};
 use std::env;
@@ -12,9 +12,7 @@ use harness_client::{DEFAULT_BRAVE_BASE_URL, RateLimit, WebSearchResource};
 use runvil::harness::{InferenceBroker, OfflineBroker};
 use runvil::model::{ModelId, ModelRole};
 use runvil::{Error, ErrorCode, ErrorFact};
-use runvil_client::{
-    Broker, BrokerConfig, BrokerPool, Endpoint, Gateway, GatewayEndpoint, SecretString, with_fact,
-};
+use runvil_client::{Broker, BrokerConfig, BrokerPool, Endpoint, SecretString, with_fact};
 use runvil_journal::JournalError;
 
 use super::live::CredentialPolicy;
@@ -129,18 +127,12 @@ const MODEL_MAX_RESPONSE_BYTES: NonZeroU64 = {
 pub struct ModelOptions {
     /// Run with [`OfflineBroker`] (zero model calls).
     pub offline: bool,
-    /// Explicit `--model` override (`<provider>/<model>` or gateway model id).
+    /// Explicit `--model` override (`<endpoint>/<model>`).
     pub model: Option<String>,
-    /// Explicit `--role` CLI overrides (`role_name -> <provider>/<model>` or gateway model).
+    /// Explicit `--role` CLI overrides (`role_name -> <endpoint>/<model>`).
     pub role_models: BTreeMap<String, String>,
     /// Stored role bindings from the credential store (`role_name -> <provider>/<model>`).
     pub stored_role_models: BTreeMap<String, String>,
-    /// Explicit `--gateway-url` override.
-    pub gateway_url: Option<String>,
-    /// Stored custom gateway URL override from the credential store.
-    pub stored_gateway_url: Option<String>,
-    /// Explicit `--gateway-key` bearer token override.
-    pub gateway_key: Option<String>,
     /// Explicit `--brave-key` override for direct Brave Search.
     pub brave_key: Option<String>,
     /// Effective Brave API root for this run, including an environment override.
@@ -179,152 +171,56 @@ pub(super) struct BrokerResolution {
     pub(super) broker: Arc<dyn InferenceBroker>,
     pub(super) routes: Routes,
     pub(super) web_search: Option<WebSearchResource>,
-    pub(super) selected_model: Option<ModelId>,
-    pub(super) role_models: BTreeMap<ModelRole, ModelId>,
 }
 
-pub(super) async fn resolve_broker(
+pub(super) fn resolve_broker(
     options: &ModelOptions,
-    raw_model: Option<String>,
+    raw_model: Option<&str>,
     search_rps: Option<f64>,
     redactor: &mut Redactor,
     runtime: &SharedRuntime,
-    mut default: Option<tokio::sync::MutexGuard<'_, Option<Arc<Broker>>>>,
+    default: Option<tokio::sync::MutexGuard<'_, Option<Arc<Broker>>>>,
     cancel: Option<&RunCancel>,
 ) -> Result<BrokerResolution, Error> {
-    let explicit_gateway_url = options
-        .gateway_url
-        .as_deref()
-        .is_some_and(|value| !value.is_empty())
-        || non_empty_env("RUNVIL_GATEWAY_URL").is_some();
-    let stored_gateway_configured = options
-        .stored_gateway_url
-        .as_deref()
-        .is_some_and(|value| !value.is_empty());
-    let explicit_direct_cli = raw_model
-        .as_deref()
-        .is_some_and(|s| is_direct_slug(s, options))
-        || options
-            .role_models
-            .values()
-            .any(|s| is_direct_slug(s, options));
-    let force_gateway = explicit_gateway_url || (stored_gateway_configured && !explicit_direct_cli);
-
     let cli_roles = parse_role_entries(&options.role_models)?;
-    let stored_roles = parse_role_entries(&options.stored_role_models)?;
-
     if options.offline {
-        let selected_model = raw_model.map(ModelId::gateway).transpose()?;
-        let mut gw_roles = BTreeMap::new();
-        for (role, raw) in &stored_roles {
-            if let Ok(id) = ModelId::gateway(raw) {
-                gw_roles.insert(*role, id);
-            }
-        }
-        for (role, raw) in cli_roles {
-            gw_roles.insert(role, ModelId::gateway(raw)?);
-        }
         return Ok(BrokerResolution {
-            broker: Arc::new(OfflineBroker) as Arc<dyn InferenceBroker>,
+            broker: Arc::new(OfflineBroker),
             routes: Routes::Offline,
             web_search: None,
-            selected_model,
-            role_models: gw_roles,
         });
     }
 
-    if !force_gateway
-        && let Some(config) =
-            direct_config(options, raw_model.as_deref(), &cli_roles, &stored_roles)?
-    {
-        let current = default.as_deref().and_then(Option::as_ref);
-        let broker = runtime.pool.prepare(config, current)?;
-        let mut targets = Vec::new();
-        for (slug, id, endpoint) in broker.routes() {
-            if let Some(key) = endpoint.key() {
-                redactor.add_secret(key.expose_secret());
-            }
-            targets.push(Target::new(slug, id, endpoint)?);
+    let stored_roles = parse_role_entries(&options.stored_role_models)?;
+    let config = direct_config(options, raw_model, &cli_roles, &stored_roles)?;
+    let current = default.as_deref().and_then(Option::as_ref);
+    let broker = runtime.pool.prepare(config, current)?;
+    let mut targets = Vec::new();
+    for (slug, id, endpoint) in broker.routes() {
+        if let Some(key) = endpoint.key() {
+            redactor.add_secret(key.expose_secret());
         }
-        let web_search = direct_search(options, search_rps, redactor)?;
-        let brave = web_search
-            .as_ref()
-            .map(|_| EndpointId::brave(options))
-            .transpose()?;
-        // The caller locked before reading credentials. Publish only after
-        // every part of this run's direct configuration has succeeded.
-        if let Some(slot) = default.as_deref_mut() {
-            let next = Arc::clone(&broker);
-            if let Some(cancel) = cancel {
-                // Drop the old broker after releasing the cancellation lock.
-                cancel.while_active(|| slot.replace(next))?;
-            } else {
-                *slot = Some(next);
-            }
-        }
-        return Ok(BrokerResolution {
-            broker,
-            routes: Routes::Direct { targets, brave },
-            web_search,
-            selected_model: None,
-            role_models: BTreeMap::new(),
-        });
+        targets.push(Target::new(slug, id, endpoint)?);
     }
-    drop(default);
-
-    let selected_model = raw_model.map(ModelId::gateway).transpose()?;
-    let mut gw_roles = BTreeMap::new();
-    for (role, raw) in stored_roles {
-        if (force_gateway || !is_direct_slug(&raw, options))
-            && let Ok(id) = ModelId::gateway(raw)
-        {
-            gw_roles.insert(role, id);
+    let web_search = direct_search(options, search_rps, redactor)?;
+    let brave = web_search
+        .as_ref()
+        .map(|_| EndpointId::brave(options))
+        .transpose()?;
+    // Publish only after every part of this run's configuration succeeded.
+    if let Some(mut slot) = default {
+        let next = Arc::clone(&broker);
+        if let Some(cancel) = cancel {
+            // Drop the old broker after releasing the cancellation lock.
+            cancel.while_active(|| slot.replace(next))?;
+        } else {
+            *slot = Some(next);
         }
     }
-    for (role, raw) in cli_roles {
-        gw_roles.insert(role, ModelId::gateway(raw)?);
-    }
-    let mut gateway = gateway_broker(options, search_rps, redactor).await?;
-    gateway.selected_model = selected_model;
-    gateway.role_models = gw_roles;
-    Ok(gateway)
-}
-
-pub(super) async fn gateway_broker(
-    options: &ModelOptions,
-    search_rps: Option<f64>,
-    redactor: &mut Redactor,
-) -> Result<BrokerResolution, Error> {
-    let effective_gw_url = options
-        .gateway_url
-        .as_deref()
-        .filter(|v| !v.is_empty())
-        .or_else(|| {
-            options
-                .stored_gateway_url
-                .as_deref()
-                .filter(|v| !v.is_empty())
-        });
-    let gateway = resolve_gateway(effective_gw_url, options.gateway_key.as_deref()).await?;
-    if let Some(key) = gateway.key() {
-        redactor.add_secret(key.expose_secret());
-    }
-    let search_resource = apply_max_rps(
-        WebSearchResource::gateway(gateway.endpoint(), gateway.key().cloned()),
-        search_rps,
-    )?;
-    let url = gateway.endpoint().url().to_owned();
-    let client = gateway
-        .client()
-        .with_request_limits(MODEL_RECEIVE_TIMEOUT, MODEL_MAX_RESPONSE_BYTES);
     Ok(BrokerResolution {
-        broker: Arc::new(client),
-        routes: Routes::Gateway {
-            endpoint: EndpointId::new(&url)?,
-        },
-        web_search: Some(search_resource),
-        selected_model: None,
-        role_models: BTreeMap::new(),
+        broker,
+        routes: Routes::Direct { targets, brave },
+        web_search,
     })
 }
 
@@ -360,17 +256,10 @@ fn direct_config(
     raw_model: Option<&str>,
     cli_roles: &[(ModelRole, String)],
     stored_roles: &[(ModelRole, String)],
-) -> Result<Option<BrokerConfig>, Error> {
-    let primary_is_direct = raw_model.is_some_and(|s| is_direct_slug(s, options));
-    let cli_role_is_direct = cli_roles.iter().any(|(_, s)| is_direct_slug(s, options));
-    let stored_role_is_direct = stored_roles.iter().any(|(_, s)| is_direct_slug(s, options));
-    if !primary_is_direct && !cli_role_is_direct && !stored_role_is_direct {
-        return Ok(None);
-    }
-
-    let stored = stored_roles.iter().filter(|(role, slug)| {
-        !cli_roles.iter().any(|(r, _)| r == role) && is_direct_slug(slug, options)
-    });
+) -> Result<BrokerConfig, Error> {
+    let stored = stored_roles
+        .iter()
+        .filter(|(role, _)| !cli_roles.iter().any(|(r, _)| r == role));
     let selectors = raw_model.into_iter().chain(
         cli_roles
             .iter()
@@ -406,10 +295,13 @@ fn direct_config(
         check_endpoint_url(options, slug)?;
         config = config.with_role(*role, slug);
     }
-    if !has_selection && let Some(err) = fallback {
-        return Err(err);
+    if !has_selection {
+        return Err(fallback.unwrap_or_else(|| Error::setup(
+            "provider_config",
+            "Select a live model with `--model <endpoint>/<model>`, RUNVIL_MODEL or a role binding, or pass `--offline` for a model-free run.",
+        )));
     }
-    Ok(has_selection.then_some(config))
+    Ok(config)
 }
 
 pub(super) fn direct_parts(slug: &str) -> Option<(&str, &str)> {
@@ -426,17 +318,6 @@ fn canonical_server(id: &str) -> &str {
                 .any(|alias| alias.eq_ignore_ascii_case(id))
         })
         .map_or(id, |entry| entry.id.as_str())
-}
-
-fn is_direct_slug(slug: &str, options: &ModelOptions) -> bool {
-    direct_parts(slug).is_some_and(|(id, _)| {
-        options
-            .endpoints
-            .iter()
-            .any(|ep| canonical_server(ep.id()).eq_ignore_ascii_case(id))
-            || invalid_url(options, id)
-            || harness_client::provider_by_name(id).is_some()
-    })
 }
 
 fn limited_config(endpoints: Vec<Endpoint>) -> BrokerConfig {
@@ -614,57 +495,6 @@ fn apply_max_rps(
         .map_err(|err| with_fact(err, ErrorFact::Reason, "cli_search_rps"))
 }
 
-async fn resolve_gateway(cli_url: Option<&str>, cli_key: Option<&str>) -> Result<Gateway, Error> {
-    let url = cli_url
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .or_else(|| non_empty_env("RUNVIL_GATEWAY_URL"));
-    let explicit_cli_key = cli_key.is_some();
-    let key = cli_key
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .or_else(|| non_empty_env("RUNVIL_GATEWAY_API_KEY"));
-
-    if let Some(url) = url {
-        let endpoint = GatewayEndpoint::new(&url)
-            .map_err(|err| with_fact(err, ErrorFact::Reason, "gateway_url"))?;
-        return match key {
-            Some(raw_key) => {
-                let secret = SecretString::new(raw_key)
-                    .map_err(|err| with_fact(err, ErrorFact::Reason, "gateway_empty_key"))?;
-                Ok(Gateway::new(endpoint).with_key(secret))
-            }
-            None if endpoint.is_loopback() => Ok(Gateway::new(endpoint)),
-            None => Err(Error::setup(
-                "gateway_missing_key",
-                "non-loopback Gateway URL requires an API key, but neither `--gateway-key` nor `RUNVIL_GATEWAY_API_KEY` is set",
-            )
-            .with_prose("The model backend requires credentials for non-local connections.")),
-        };
-    }
-
-    if explicit_cli_key {
-        return Err(Error::setup(
-            "gateway_key_without_url",
-            "`--gateway-key` is set, but neither `--gateway-url` nor `RUNVIL_GATEWAY_URL` is set",
-        )
-        .with_prose("A gateway key was supplied without a gateway URL."));
-    }
-
-    let join_res = tokio::task::spawn_blocking(Gateway::find).await;
-    match join_res {
-        Ok(Ok(gateway)) => Ok(gateway),
-        Ok(Err(err)) => Err(with_fact(err, ErrorFact::Reason, "gateway_discovery_file")),
-        Err(join_err) => {
-            let err = Error::specific(
-                ErrorCode::Unavailable,
-                format!("gateway discovery task failed: {join_err}"),
-            );
-            Err(with_fact(err, ErrorFact::Reason, "gateway_discovery_task"))
-        }
-    }
-}
-
 pub(super) fn non_empty_env(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
 }
@@ -735,14 +565,13 @@ mod tests {
         let mut redactor = Redactor::default();
         let fresh = resolve_broker(
             &options,
-            Some("OPENAI/team/model".into()),
+            Some("OPENAI/team/model"),
             None,
             &mut redactor,
             &runtime,
             None,
             None,
         )
-        .await
         .unwrap();
         assert_eq!(redactor.redact_str("secret-echo"), "[REDACTED]");
         let Routes::Direct { targets, .. } = &fresh.routes else {
@@ -807,7 +636,6 @@ mod tests {
             Some(runtime.default_broker.lock().await),
             None,
         )
-        .await
         .err()
         .unwrap();
         assert_eq!(error.facts[&ErrorFact::Reason], "brave_auth");
@@ -822,7 +650,6 @@ mod tests {
             Some(runtime.default_broker.lock().await),
             None,
         )
-        .await
         .unwrap();
         let roles = resolved.broker.model_selection().role_models;
         assert_eq!(roles.len(), 1);

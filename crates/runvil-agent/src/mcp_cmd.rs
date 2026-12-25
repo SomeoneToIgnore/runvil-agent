@@ -225,7 +225,7 @@ fn map_mcp_error(error: &McpError) -> Diagnostic {
         ),
         McpError::Service(err) => map_service_error(err),
         McpError::Http(err) => Diagnostic::new(
-            ExitKind::Gateway,
+            ExitKind::Provider,
             "mcp.transport",
             err.to_string(),
             "Failed to communicate with the local Runvil MCP daemon.",

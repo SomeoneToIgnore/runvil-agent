@@ -213,10 +213,10 @@ async fn run_set(args: AuthSetArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
         if !outcome.is_valid() {
             return Err((
                 Diagnostic::new(
-                    ExitKind::Gateway,
+                    ExitKind::Provider,
                     "provider.auth_failed",
                     verify_message(&outcome),
-                    "The model backend did not accept the credentials.",
+                    "The provider credentials could not be verified.",
                     format!(
                         "Generate a fresh key at {} and retry `runvil auth set {}`.",
                         entry.console_url, entry.id
@@ -341,13 +341,13 @@ async fn run_test(args: AuthTestArgs) -> Result<Option<String>, (Diagnostic, Err
             if args.provider.is_some() {
                 return Err((
                     Diagnostic::new(
-                        ExitKind::Gateway,
+                        ExitKind::Provider,
                         "provider.auth_failed",
                         format!(
                             "{} (`{}`) is not configured",
                             entry.display_name, entry.key_env
                         ),
-                        "The model backend credentials are not configured.",
+                        "The provider credentials are not configured.",
                         format!(
                             "Run `runvil login {}` or `runvil auth set {}` first.",
                             entry.id, entry.id
@@ -400,10 +400,10 @@ async fn run_test(args: AuthTestArgs) -> Result<Option<String>, (Diagnostic, Err
         eprint!("{rendered}");
         return Err((
             Diagnostic::new(
-                ExitKind::Gateway,
+                ExitKind::Provider,
                 "provider.auth_failed",
                 "one or more configured API keys failed verification",
-                "The model backend did not accept the credentials.",
+                "The provider credentials could not be verified.",
                 "Run `runvil auth` to replace rejected credentials.",
             ),
             args.error_format,
@@ -503,7 +503,7 @@ fn map_auth_error(error: Error) -> Diagnostic {
             "Correct the reported setting and retry.",
         ),
         _ => Diagnostic::new(
-            ExitKind::Gateway,
+            ExitKind::Provider,
             "auth.store_error",
             error.message,
             "Credential storage or OAuth exchange failed.",

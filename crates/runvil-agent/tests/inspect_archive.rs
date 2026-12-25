@@ -10,10 +10,6 @@ use std::time::Duration;
 
 use agent_host::{InspectKind, InspectQuery, Redactor, inspect_run_json, list_runs_json};
 use runvil::harness::{Record, RecordKind, RunId};
-use runvil_client::{
-    Block, BlockKind, CallMetrics, InferenceResponse, Message, Role, StopReason, Usage,
-    gateway_protocol,
-};
 use runvil_journal::{Journal, StoredRecord};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -25,16 +21,12 @@ use tempfile::TempDir;
 )]
 mod common;
 
+const BINDING_DESCRIPTION: &str = "Direct OpenAI model `mock-model`";
+
 fn cli(dir: &Path, args: &[&str]) -> Command {
-    let mut command = common::bin();
+    let mut command = common::isolated_bin(&dir.join("credentials"));
     command
         .current_dir(dir)
-        .env_remove("RUNVIL_INCLUDE_DIRS")
-        .env_remove("RUNVIL_MODEL")
-        .env_remove("RUNVIL_GATEWAY_URL")
-        .env_remove("RUNVIL_GATEWAY_API_KEY")
-        .env_remove("BRAVE_API_KEY")
-        .env("RUNVIL_CREDENTIALS_DIR", dir.join("credentials"))
         .args(args)
         .args(["--journal", "archive.db"]);
     command
@@ -47,48 +39,31 @@ fn inspect(dir: &Path, args: &[&str]) -> Value {
 }
 
 // Hold the second response while another CLI process reads the live WAL.
-fn two_round_gateway() -> (common::MockHttpServer, Receiver<()>, Sender<()>) {
+fn two_round_provider() -> (common::MockHttpServer, Receiver<()>, Sender<()>) {
     let (waiting, ready) = mpsc::channel();
     let (release, resume) = mpsc::channel();
     let calls = AtomicUsize::new(0);
-    let gateway = common::MockHttpServer::start(move |mut stream| {
+    let provider = common::MockHttpServer::start(move |mut stream| {
         let Some((header, body)) = common::read_http_request(&mut stream) else {
             return;
         };
-        let response = if header.starts_with("GET /v1/models") {
-            let models = json!({
-                "object": "list",
-                "data": [{"id": "mock-model", "object": "model", "kind": "chat",
-                          "description": "typed-binding-only", "context": 32768, "thinking": "never"}]
-            });
-            common::http_ok_response("application/json", &models.to_string())
-        } else {
-            assert!(header.starts_with("POST /v1/infer "));
-            let request = gateway_protocol::decode_request(&body)
-                .unwrap_or_else(|err| panic!("invalid Gateway request: {err}"));
-            assert_eq!(request.model().name(), "mock-model");
-            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
-                let _ = waiting.send(());
-                let _ = resume.recv_timeout(Duration::from_secs(20));
-            }
-            let blocks = vec![
-                Block::new(BlockKind::Reasoning {
-                    text: Some("private-reasoning".into()),
-                }),
-                Block::text("private-reply"),
-            ];
-            let reply = InferenceResponse::new(
-                "mock-model",
-                vec![Message::new(Role::Assistant, blocks)],
-                StopReason::Stop,
-            )
-            .unwrap_or_else(|err| panic!("invalid Gateway reply: {err}"))
-            .with_metrics(CallMetrics::new().with_usage(Some(Usage::new(120, 30, 150))));
-            common::gateway_reply(&reply)
-        };
+        assert!(header.starts_with("POST /v1/chat/completions "));
+        let request: Value = serde_json::from_slice(&body)
+            .unwrap_or_else(|err| panic!("invalid Chat Completions request: {err}"));
+        assert_eq!(request["model"], "mock-model");
+        assert_eq!(request["stream"], true);
+        if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            assert_eq!(request["max_completion_tokens"], 64);
+            let _ = waiting.send(());
+            let _ = resume.recv_timeout(Duration::from_secs(20));
+        }
+        let response = common::chat_reply(
+            &json!({"reasoning_content": "private-reasoning", "content": "private-reply"}),
+            &common::usage(120, 30),
+        );
         let _ = stream.write_all(&response);
     });
-    (gateway, ready, release)
+    (provider, ready, release)
 }
 
 #[tokio::test]
@@ -101,20 +76,21 @@ async fn cli_rounds_preserve_aliases_and_avoid_sidecar_leaks_live_and_standalone
                   models.use('strong', {max_tokens=64})\nmessages:user('second-private-message')\n\
                   models.loop()\nreturn 'ok'\n```\n";
     fs::write(original.path().join("chat.md"), prompt).unwrap();
-    let (gateway, ready, release) = two_round_gateway();
+    let (provider, ready, release) = two_round_provider();
     let run = cli(
         original.path(),
         &[
             "chat.md",
-            "--gateway-url",
-            &format!("http://{}/v1", gateway.addr()),
+            "--model",
+            "openai/mock-model",
             "--role",
-            "strong=mock-model",
+            "strong=openai/mock-model",
             "--no-user-plugins",
             "--no-system-plugins",
             "--no-keyring",
         ],
     )
+    .env("OPENAI_BASE_URL", format!("http://{}/v1", provider.addr()))
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .spawn()
@@ -134,8 +110,8 @@ async fn cli_rounds_preserve_aliases_and_avoid_sidecar_leaks_live_and_standalone
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    gateway.stop();
-    let (summary, snapshot) = live.expect("second request reached the gateway");
+    provider.stop();
+    let (summary, snapshot) = live.expect("second request reached the provider");
     assert_eq!(summary["run"]["status"], "running");
     assert_eq!(snapshot["manifest"]["ready"], true);
     assert_eq!(snapshot["sources"]["chat.md"], prompt);
@@ -177,7 +153,7 @@ async fn cli_rounds_preserve_aliases_and_avoid_sidecar_leaks_live_and_standalone
             .await
             .unwrap()
             .to_string();
-        assert!(!compact.contains("typed-binding-only"));
+        assert!(!compact.contains(BINDING_DESCRIPTION));
         assert!(!compact.contains("private-reasoning"));
     }
     query.kind = InspectKind::Rounds;
@@ -189,7 +165,7 @@ async fn cli_rounds_preserve_aliases_and_avoid_sidecar_leaks_live_and_standalone
 
 fn check_summary(view: &str) {
     for marker in [
-        "typed-binding-only",
+        BINDING_DESCRIPTION,
         "private-message",
         "private-reasoning",
         "private-reply",
@@ -205,17 +181,18 @@ fn check_rounds(dir: &Path, rounds: &Value) {
     assert_eq!(second["alias"], "strong");
     let request = &second["request"];
     assert_eq!(request["binding"]["alias"], "strong");
+    assert_eq!(request["binding"]["id"]["server"], "openai");
     assert_eq!(request["binding"]["id"]["name"], "mock-model");
     assert_eq!(request["binding"]["options"]["max_tokens"], 64);
     assert_eq!(
         request["binding"]["render_info"]["description"],
-        "typed-binding-only"
+        BINDING_DESCRIPTION
     );
     assert!(request["tools"][0]["input_schema"].is_object());
     assert!(request["frozen_tools"]["static_set"].is_array());
     assert!(!rounds.to_string().contains("private-message"));
     let compact = inspect(dir, &["--effects"]);
-    assert!(!compact.to_string().contains("typed-binding-only"));
+    assert!(!compact.to_string().contains(BINDING_DESCRIPTION));
     assert!(!compact.to_string().contains("private-reasoning"));
     let both = inspect(dir, &["--events", "--details"]);
     assert!(both["details"].to_string().contains("private-reasoning"));
@@ -257,7 +234,7 @@ fn check_rounds(dir: &Path, rounds: &Value) {
         );
     }
     let human = stdout(dir, &["inspect", "1", "--rounds", "--tail", "1"]);
-    assert!(human.contains("strong") && human.contains("typed-binding-only"));
+    assert!(human.contains("strong") && human.contains(BINDING_DESCRIPTION));
     assert!(!human.contains("private-message"));
 }
 

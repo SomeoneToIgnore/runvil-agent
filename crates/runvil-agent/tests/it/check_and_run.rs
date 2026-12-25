@@ -355,7 +355,7 @@ fn supports_stdin_json_atomic_output_and_redacted_trace() {
 
     let trace_path = dir.join("trace.jsonl");
     let output_path = dir.join("report.md");
-    let dummy_secret = "sk-live-secret-token-999988887777";
+    let dummy_secret = "private-provider-token-999988887777";
 
     let mut child = bin()
         .arg(&prompt)
@@ -366,7 +366,7 @@ fn supports_stdin_json_atomic_output_and_redacted_trace() {
         .arg("--trace")
         .arg(&trace_path)
         .arg("--offline")
-        .env("RUNVIL_GATEWAY_API_KEY", dummy_secret)
+        .env("OPENAI_API_KEY", dummy_secret)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -378,7 +378,7 @@ fn supports_stdin_json_atomic_output_and_redacted_trace() {
         .as_mut()
         .unwrap()
         .write_all(
-            format!(r#"{{"company":"Alphabet Inc.","note":"Bearer {dummy_secret}"}}"#).as_bytes(),
+            format!(r#"{{"company":"Alphabet Inc.","note":"key {dummy_secret}, Bearer sk-live-secret-token-999988887777"}}"#).as_bytes(),
         )
         .unwrap();
 
@@ -391,11 +391,14 @@ fn supports_stdin_json_atomic_output_and_redacted_trace() {
 
     let trace_text = fs::read_to_string(&trace_path).unwrap();
     assert!(!trace_text.contains(dummy_secret), "{trace_text}");
+    assert!(!trace_text.contains("sk-live-secret-token"), "{trace_text}");
     let records = trace_text
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .collect::<Vec<_>>();
-    assert!(records.iter().any(|r| r["kind"] == json!("run_start")));
+    let start = records.iter().find(|r| r["kind"] == "run_start").unwrap();
+    assert_eq!(start["payload"]["offline"], true);
+    assert_eq!(start["payload"].get("model_origin"), Some(&Value::Null));
     assert!(records.iter().any(|r| r["kind"] == json!("lua_step")));
     assert_eq!(records.last().unwrap()["kind"], json!("run_end"));
     assert_eq!(

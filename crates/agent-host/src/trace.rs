@@ -32,7 +32,7 @@ pub enum TraceTarget {
 #[derive(Debug)]
 pub(crate) struct TraceRunHeader {
     pub(crate) prompt: String,
-    pub(crate) gateway_url: Option<String>,
+    pub(crate) model_origin: Option<String>,
     pub(crate) offline: bool,
     pub(crate) plugins: Vec<String>,
 }
@@ -221,7 +221,7 @@ impl TraceRecorder {
     fn run_start_payload(&self) -> Value {
         json!({
             "prompt": self.header.prompt,
-            "gateway_url": self.header.gateway_url,
+            "model_origin": self.header.model_origin,
             "offline": self.header.offline,
             "plugins": self.header.plugins,
         })
@@ -523,7 +523,7 @@ mod tests {
                 redactor,
                 TraceRunHeader {
                     prompt: String::from("demo.md"),
-                    gateway_url: None,
+                    model_origin: None,
                     offline: true,
                     plugins: vec![String::from("std@0.1.0")],
                 },

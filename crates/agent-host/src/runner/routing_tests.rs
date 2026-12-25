@@ -8,11 +8,15 @@ use tempfile::TempDir;
 use super::*;
 
 fn isolated(name: &str, vars: &[(&str, &str)]) -> bool {
+    isolated_test(&format!("runner::routing_tests::{name}"), vars)
+}
+
+pub(super) fn isolated_test(name: &str, vars: &[(&str, &str)]) -> bool {
     if std::env::var("RUNVIL_TEST_ROUTING").as_deref() == Ok(name) {
         return true;
     }
     let child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &format!("runner::routing_tests::{name}")])
+        .args(["--exact", name])
         .env_clear()
         .envs(
             [
@@ -38,48 +42,124 @@ fn isolated(name: &str, vars: &[(&str, &str)]) -> bool {
     false
 }
 
-const GATEWAY_URL: (&str, &str) = ("RUNVIL_GATEWAY_URL", "https://gateway.invalid/v1");
-
-#[tokio::test]
-async fn environment_gateway_url_uses_configured_key() {
+#[test]
+fn environment_endpoint_uses_configured_key() {
     if isolated(
-        "environment_gateway_url_uses_configured_key",
-        &[GATEWAY_URL],
+        "environment_endpoint_uses_configured_key",
+        &[("OPENAI_BASE_URL", "https://test.invalid/v1")],
     ) {
-        check_gateway_key("stored-test-key").await;
+        check_provider_key("stored-test-key");
     }
 }
 
-#[tokio::test]
-async fn environment_gateway_key_overrides_configured_key() {
+#[test]
+fn environment_provider_key_overrides_configured_key() {
     if isolated(
-        "environment_gateway_key_overrides_configured_key",
-        &[GATEWAY_URL, ("RUNVIL_GATEWAY_API_KEY", "env-test-key")],
+        "environment_provider_key_overrides_configured_key",
+        &[
+            ("OPENAI_BASE_URL", "https://test.invalid/v1"),
+            ("OPENAI_API_KEY", "env-test-key"),
+        ],
     ) {
-        check_gateway_key("env-test-key").await;
+        check_provider_key("env-test-key");
     }
 }
 
-async fn check_gateway_key(default_key: &str) {
+fn check_provider_key(expected: &str) {
     let store = runvil_keys::KeyStore::in_memory();
-    store.set("gateway", "stored-test-key").unwrap();
-    for (explicit, expected) in [
-        (None, default_key),
-        (Some("explicit-test-key"), "explicit-test-key"),
-    ] {
+    store.set("openai", "stored-test-key").unwrap();
+    for no_keyring in [false, true] {
         let mut request = RunRequest::default();
-        request.model.gateway_key = explicit.map(str::to_owned);
-        request.resolve_credentials(&store, false).unwrap();
+        request.resolve_credentials(&store, no_keyring).unwrap();
         // A fresh redactor only learns the key the broker actually selected.
         let mut redactor = Redactor::default();
-        broker::gateway_broker(&request.model, None, &mut redactor)
-            .await
-            .unwrap();
+        let result = broker::resolve_broker(
+            &request.model,
+            Some("openai/test"),
+            None,
+            &mut redactor,
+            &SharedRuntime::new(),
+            None,
+            None,
+        );
+        if no_keyring && expected == "stored-test-key" {
+            assert_eq!(
+                result.err().unwrap().facts[&ErrorFact::Reason],
+                "provider_auth"
+            );
+            continue;
+        }
+        let resolved = result.unwrap();
+        assert_eq!(
+            resolved.routes.trace_origin().as_deref(),
+            Some("https://test.invalid")
+        );
         assert_eq!(redactor.redact_str(expected), "[REDACTED]");
     }
-    let mut request = RunRequest::default();
-    request.resolve_credentials(&store, true).unwrap();
-    assert!(request.model.gateway_key.is_none());
+}
+
+#[test]
+fn fresh_runs_require_a_direct_selection_only_when_live() {
+    let mut options = ModelOptions {
+        endpoints: runvil_keys::KeyStore::in_memory()
+            .resolve_for_run_with_env(false, |_| None)
+            .unwrap()
+            .endpoints,
+        ..Default::default()
+    };
+    let resolve = |options: &ModelOptions, model| {
+        broker::resolve_broker(
+            options,
+            model,
+            None,
+            &mut Redactor::default(),
+            &SharedRuntime::new(),
+            None,
+            None,
+        )
+    };
+    for raw in [None, Some("bare-model"), Some("unknown/model")] {
+        let error = resolve(&options, raw).err().unwrap();
+        assert_eq!(
+            error.facts[&ErrorFact::Reason],
+            "provider_config",
+            "{error:?}"
+        );
+    }
+    options
+        .role_models
+        .insert("fast".into(), "unsloth/quick".into());
+    let role_only = resolve(&options, None).unwrap();
+    let selection = role_only.broker.model_selection();
+    let fast = &selection.role_models[&runvil::model::ModelRole::Fast];
+    assert_eq!((fast.server(), fast.name()), ("unsloth", "quick"));
+
+    options.offline = true;
+    options.brave_key = Some("ignored-key".into());
+    options.stored_brave_url = Some("invalid".into());
+    let offline = resolve(&options, Some("openai/needs-a-key")).unwrap();
+    assert!(matches!(offline.routes, metadata::Routes::Offline));
+    assert!(offline.web_search.is_none());
+    assert!(offline.broker.model_selection().role_models.is_empty());
+}
+
+#[test]
+fn incompatible_archived_routes_are_never_reinterpreted_as_direct() {
+    let models = (BTreeMap::new(), runvil::model::ModelCatalog::empty());
+    for kind in ["gateway", "unknown", "direct"] {
+        let agent = serde_json::json!({
+            "version": 1,
+            "routes": {
+                "kind": kind,
+                "targets": [],
+                "endpoint": {"origin":"https://old.invalid", "route_id":"saved"}
+            }
+        });
+        let error = metadata::Routes::restore(&agent, &models, &ModelOptions::default())
+            .err()
+            .unwrap();
+        assert_eq!(error.facts[&ErrorFact::Reason], "replay_route");
+    }
 }
 
 #[test]

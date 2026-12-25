@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tempfile::TempDir;
 
-use crate::common::{MockHttpServer, bin, http_ok_response, read_http_request};
+use crate::common::{MockHttpServer, bin, chat_reply, isolated_bin, read_http_request, usage};
 
 fn write_app(dir: &Path, version: &str) -> PathBuf {
     let entry = dir.join("app.md");
@@ -87,20 +87,14 @@ fn standalone_journal_replays_deleted_graph_and_preserves_edited_fork() {
     let credentials = TempDir::new().unwrap();
     let connections = Arc::new(AtomicUsize::new(0));
     let hits = Arc::clone(&connections);
-    let gateway = MockHttpServer::start(move |_| {
+    let provider = MockHttpServer::start(move |_| {
         hits.fetch_add(1, Ordering::SeqCst);
     });
     let cli = |dir: &Path, args: &[&str]| {
-        let mut cmd = bin();
+        let mut cmd = isolated_bin(credentials.path());
         cmd.current_dir(dir)
-            .env("RUNVIL_CREDENTIALS_DIR", credentials.path())
-            .env(
-                "RUNVIL_GATEWAY_URL",
-                format!("http://{}/v1", gateway.addr()),
-            )
-            .env_remove("RUNVIL_GATEWAY_API_KEY")
-            .env_remove("RUNVIL_INCLUDE_DIRS")
-            .env_remove("RUNVIL_MODEL")
+            .env("OPENAI_BASE_URL", format!("http://{}/v1", provider.addr()))
+            .env("RUNVIL_MODEL", "openai/mock-model")
             .args(args)
             .args(["--journal", "runs.db"]);
         cmd
@@ -214,12 +208,8 @@ fn direct_server(requests: Arc<Mutex<Vec<(String, Value)>>>) -> MockHttpServer {
             log.push((headers, serde_json::from_slice(&body).unwrap_or_default()));
             log.len()
         };
-        let chunk = serde_json::json!({
-            "choices": [{"index": 0, "delta": {"content": format!("answer-{round}")}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13}
-        });
-        let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-        let _ = stream.write_all(&http_ok_response("text/event-stream", &sse));
+        let delta = serde_json::json!({"content": format!("answer-{round}")});
+        let _ = stream.write_all(&chat_reply(&delta, &usage(10, 3)));
     })
 }
 
@@ -314,17 +304,9 @@ async fn assert_fast_key_required(cmd: &mut tokio::process::Command, prompt: &Pa
 }
 
 fn direct_cli(dir: &Path, endpoint: &str, args: &[&str]) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::from(bin());
-    for entry in agent_auth::catalog() {
-        cmd.env_remove(&entry.key_env).env_remove(&entry.url_env);
-    }
+    let mut cmd = tokio::process::Command::from(isolated_bin(dir));
     cmd.current_dir(dir)
-        .env("RUNVIL_CREDENTIALS_DIR", dir)
         .env("RUNPOD_BASE_URL", endpoint)
-        .env("NO_PROXY", "*")
-        .env_remove("RUNVIL_MODEL")
-        .env_remove("RUNVIL_INCLUDE_DIRS")
-        .env_remove("RUNVIL_SEARCH_RPS")
         .args(args)
         .args(["--no-default-plugins", "--journal", "direct.db"]);
     cmd

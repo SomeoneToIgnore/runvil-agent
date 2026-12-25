@@ -33,7 +33,9 @@ runvil hello.md --input Ada --offline
 
 This prints `Hello, Ada!`. `var` survives section changes. Every linked prompt needs `runvil: 0`.
 
-Use `runvil models` for IDs and `--model endpoint/model` for direct calls. Gateway is optional. Check `runvil doc engine/models` or `runvil://docs/engine/models` before requesting Lua `effort` or `thinking_budget`. Support depends on Core and the deployment. `max_tokens` caps generation per call.
+Use `runvil models` for IDs. Live runs need `--model endpoint/model`, `RUNVIL_MODEL` or a role binding such as `--role fast=gemini/gemini-2.5-flash`. For `web/search`, set `BRAVE_API_KEY` or use `runvil auth set brave`. `--offline` disables live inference and Brave search.
+
+Check `runvil doc engine/models` or `runvil://docs/engine/models` before requesting Lua `effort` or `thinking_budget`. Support depends on the deployment. `max_tokens` caps generation per call.
 
 Record and inspect with the returned ID:
 

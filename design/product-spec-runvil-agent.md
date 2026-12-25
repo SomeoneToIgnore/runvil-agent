@@ -1,4 +1,4 @@
-<!-- source: 2026-12-18 Runvil Agent planning huddle and runvil-harness crate APIs (runvil 0.3.0, harness-gateway-client) -->
+<!-- source: 2026-12-18 Runvil Agent planning huddle and runvil-harness crate APIs -->
 
 # Product Specification: `runvil-agent`
 
@@ -10,9 +10,9 @@
 
 ## Executive Summary
 
-`runvil-agent` is a standalone Rust command-line **Host** for the Runvil Engine and Harness (`runvil` and `harness-gateway-client`). With `runvil-workshop` placed on hold, `runvil-agent` serves two concrete roles: it is the primary command-line driver for developing, debugging, and refactoring `runvil-engine` and `runvil-harness`, and it is the production subprocess runner that Django invokes to execute Runvil prompts for website features such as `Agora`, `Paperweight`, `The Herald`, and `diligence`.
+`runvil-agent` is a standalone Rust command-line **Host** for the Runvil Engine and Harness. Developers use it to test and debug prompts. Applications such as Django can invoke the same binary to run prompts in production.
 
-Every invocation runs a single Runvil `.md` prompt file to completion and exits cleanly. The prompt file is always required on the command line, input enters either as a short inline string or as structured JSON (from a file or `stdin`), and final markdown output writes to `stdout` or a target file. Three capabilities make `runvil-agent` directly usable by both engineers and coding agents: a fast offline `--check` syntax and compile mode that validates prompts without contacting the Gateway, actionable diagnostics that tell callers both what failed and how to fix it, and a secret-redacted `--trace` log recording every Engine event and effect.
+Fresh runs take a Runvil `.md` file and optional inline text or JSON from a file or `stdin`. Final markdown goes to `stdout` or a target file. `--check` validates prompts offline, diagnostics explain failures and suggest fixes, and `--trace` records redacted Engine events and effects. Replay can reuse archived sources.
 
 ## 1. Product Purpose, Users, and Scope Boundaries
 
@@ -20,14 +20,14 @@ Every invocation runs a single Runvil `.md` prompt file to completion and exits 
 
 ### 1.1 Primary User Workflows
 
-1. **Engine and Harness development:** Developers run real prompts locally against Runvil Gateway, capture `--trace` logs of Engine events and effects, reproduce failures deterministically, and harden `runvil-engine` and `runvil-harness`.
+1. **Engine and Harness development:** Developers run prompts against configured endpoints, capture `--trace` logs, reproduce failures from journals and harden `runvil-engine` and `runvil-harness`.
 2. **Agent-driven prompt authoring:** A coding agent (such as Cursor or Claude Code) translates prose-orchestrated workflows like `diligence` into Lua-orchestrated Runvil prompts, running `runvil-agent --check` and full runs in a tight edit-compile-fix loop until the prompt compiles and passes.
 3. **Production web execution (Django):** Django web workers spawn `runvil-agent` as a subprocess with a locked-down plugin allowlist, pipe structured JSON input in, enforce a wall-clock timeout, capture markdown from `stdout`, and render or store the output for site features.
 
 ### 1.2 Explicit Scope Boundaries
 
-- **Single-shot CLI process:** One invocation executes one prompt run (or one `--check` pass) and exits with a deterministic status code. Interactive TUI chat loops and desktop application features stay in `runvil-workshop`.
-- **Gateway-backed inference:** All LLM completions, model listings, and web-search requests route through Runvil Gateway via `harness-gateway-client`. `runvil-agent` delegates all model hosting and provider credentials to the Gateway.
+- **Single-shot CLI process:** One run invocation executes one prompt run (or one `--check` pass) and exits with a deterministic status code.
+- **Direct inference:** Core routes completions to native Anthropic, Gemini or OpenAI-compatible endpoints. `runvil models` lists models on request. The Web Plugin uses an independent Brave credential.
 - **Text and JSON inputs only:** Inputs arrive as UTF-8 CLI text, local JSON files (which may reference or encode attachments such as base64 images), or `stdin` JSON. Audio capture and voice transcription stay outside this binary.
 
 ## 2. Architecture and `runvil-harness` Integration
@@ -37,13 +37,13 @@ Every invocation runs a single Runvil `.md` prompt file to completion and exits 
 | `runvil-agent` Responsibility | `runvil-harness` / Client Component | Notes |
 |---|---|---|
 | Prompt discovery and multi-file includes | `runvil::Host::builder(PromptSet)` | Loads the entry prompt plus every file and directory passed via `--include-dir` so `prompts:` references resolve |
-| Plugin loading and capability reporting | `HostBuilder::with_*`, `PluginReport`, `HostResources` | Loads C-ABI library plugins from `--plugins-dir` or `--plugin`, registers `plugin_mcp::install` when enabled, and binds Gateway resources via `provide_gateway_resources` |
-| Offline syntax and compile check (`--check`) | `Host::parse(name)` | Parses the entry prompt and every reachable prompt in its `prompts:` list, returning `runvil::Error` with `SourceLoc` without touching the Gateway or starting a run |
-| Live inference and timers | `harness_gateway_client::GatewayBroker`, `TokioTimer` | Connects to Runvil Gateway using `GatewayEndpoint` and `SecretString`; falls back to `OfflineBroker` for `--check` or `--offline` |
+| Plugin loading and capability reporting | `HostBuilder::with_*`, `PluginReport`, `HostResources` | Loads C-ABI library plugins from `--plugins-dir` or `--plugin` and binds the Brave resource via `provide_web_search` |
+| Offline syntax and compile check (`--check`) | `Host::parse(name)` | Parses the entry prompt and every reachable prompt in its `prompts:` list, returning `runvil::Error` with `SourceLoc` before starting a run |
+| Live inference and timers | `InferenceBroker`, `TokioTimer` | `RunSetup` takes endpoint and model identities and roles from the broker. Fresh `--offline` runs use `OfflineBroker`. |
 | Execution and lifecycle control | `Harness::new`, `RunSetup`, `RunControl`, `RunLimits` | Wires arguments, workspace filesystem root, model override, turn/tool caps, and `SIGINT`/`SIGTERM` cancellation |
 | Structured event and effect tracing | Custom `runvil::harness::RunRecorder` | Streams every effect, tool result, model round, stop note, and final outcome into redacted JSONL |
 
-*Table 1: Mapping of `runvil-agent` features onto `runvil-harness` and `harness-gateway-client` primitives.*
+*Table 1: Mapping of Agent features onto Core primitives.*
 
 Keeping `runvil-agent` strictly on the public `runvil` facade ensures the CLI exercises the exact contract external Hosts rely on, exposing ergonomics or diagnostic gaps in `runvil-engine` and `runvil-harness` immediately.
 
@@ -54,23 +54,24 @@ Keeping `runvil-agent` strictly on the public `runvil` facade ensures the CLI ex
 The entry prompt file is always a required positional argument (or `--prompt <PATH>` alias if preferred, though a required positional path keeps shell commands concise and readable):
 
 ```text
-runvil-agent <PROMPT_FILE> [OPTIONS]
+runvil <PROMPT_FILE> [OPTIONS]
 ```
 
 Typical examples across all three workflows:
 
 ```bash
-# 1. Fast offline syntax and Lua compile check (zero Gateway calls)
-runvil-agent prompts/diligence.md --include-dir ./prompts --plugins-dir ./plugins --check
+# 1. Fast offline syntax and Lua compile check
+runvil prompts/diligence.md --include-dir ./prompts --plugins-dir ./plugins --check
 
 # 2. Quick developer run with short inline input, writing markdown to stdout
-runvil-agent prompts/diligence.md --input "Alphabet Inc." --trace trace.jsonl
+runvil prompts/diligence.md --model openai/gpt-5 --input "Alphabet Inc." --trace trace.jsonl
 
 # 3. Structured JSON input from file, markdown written to file
-runvil-agent prompts/diligence.md --input-file company.json -o report.md --plugins-dir ./plugins
+runvil prompts/diligence.md --model openai/gpt-5 --input-file company.json -o report.md --plugins-dir ./plugins
 
 # 4. Headless Django subprocess invocation with stdin JSON and strict timeout
-runvil-agent /srv/prompts/paperweight.md \
+runvil /srv/prompts/paperweight.md \
+  --model openai/gpt-5 \
   --include-dir /srv/prompts \
   --plugin /srv/plugins/runvil_plugin_std.so \
   --plugin /srv/plugins/runvil_plugin_web.so \
@@ -81,7 +82,7 @@ runvil-agent /srv/prompts/paperweight.md \
 
 ### 3.2 CLI Flags Reference
 
-Table 2 specifies the complete initial CLI option surface.
+Table 2 covers the main run options. See the [CLI reference](../docs/cli.md) for all commands.
 
 | Flag / Argument | Type / Default | Behavior |
 |---|---|---|
@@ -92,13 +93,13 @@ Table 2 specifies the complete initial CLI option surface.
 | `--include-dir <DIR>` | Repeatable path | Adds a directory to `PromptSet` so `prompts:` declarations can include other `.md` prompts (the entry prompt's parent directory is searched first by default) |
 | `--plugins-dir <DIR>` | Repeatable path | Loads all Runvil C-ABI library plugins found in `<DIR>` |
 | `--plugin <PATH>` | Repeatable path | Loads one specific C-ABI plugin binary (preferred for locked-down Django production allowlists) |
-| `--check` | Boolean flag | Runs offline parse, include resolution, plugin declaration check, and Lua compile check, then exits without invoking the Gateway |
+| `--check` | Boolean flag | Runs offline parse, include resolution, plugin declaration check, and Lua compile check, then exits |
 | `--offline` | Boolean flag | Runs the prompt with `OfflineBroker` (useful for pure-Lua prompts and unit tests that make zero LLM calls) |
 | `--trace [PATH]` | Optional path (default `stderr` when flag set without path) | Records every Engine event, effect, answer, and stop note in redacted JSONL |
 | `--workdir <DIR>` | Optional path | Directory exposed as the run's filesystem sandbox when a prompt uses file tools (defaults to isolated memory filesystem when omitted) |
-| `--gateway-url <URL>` | Optional URL (`RUNVIL_GATEWAY_URL`) | Runvil Gateway base URL; falls back to local `gateway.json` discovery when unset |
-| `--gateway-key <KEY>` | Optional string (`RUNVIL_GATEWAY_API_KEY`) | Gateway bearer token (prefer environment variable over CLI arg so process listings stay clean) |
-| `--model <NAME>` | Optional string | Overrides the default model binding passed in `RunSetup` |
+| `--model <NAME>` | Optional `endpoint/model` | Overrides `RUNVIL_MODEL` and the saved default |
+| `--role <ROLE=MODEL>` | Repeatable binding | Sets a role directly. A live run needs a model or role binding. |
+| `--brave-key <KEY>` | Optional string | Overrides `BRAVE_API_KEY` and the saved Brave key |
 | `--timeout <SECONDS>` | Optional integer | Hard wall-clock deadline; cancels the run via `RunControl` on expiry |
 | `--error-format <FMT>` | `text` (default) or `json` | Formats diagnostics as human/agent-readable plain text or structured JSON on `stderr` |
 
@@ -118,7 +119,7 @@ Table 3 defines the process exit codes so callers (shell scripts, coding agents,
 | `0` | Success (prompt completed or `--check` passed cleanly) | Consume markdown from `stdout` or `-o` path |
 | `1` | Runtime execution failure (Lua error, tool error, model failure, limit exceeded) | Inspect `stderr` diagnostic and `--trace` file |
 | `2` | CLI usage error, missing file, malformed input JSON, or `--check` compile/syntax failure | Fix command arguments, input JSON, or prompt syntax using diagnostic fix hints |
-| `3` | Gateway connection, discovery, or authentication failure | Verify Gateway availability, URL, and API key |
+| `3` | Provider configuration, transport, or authentication failure | Check the model selection, endpoint URL and key |
 | `4` | Run canceled by `--timeout`, `SIGINT`, or `SIGTERM` | Retry with larger timeout or inspect partial trace |
 | `5` | Plugin load or manifest incompatibility failure | Verify plugin path, ABI commit alignment, or allowlist |
 
@@ -131,7 +132,7 @@ Table 3 defines the process exit codes so callers (shell scripts, coding agents,
 Runvil prompts consume structured JSON arguments through `RunSetup::args(...)`. Requiring operators to escape JSON objects by hand on a shell line creates constant friction, so `runvil-agent` provides two clean input paths:
 
 1. **Inline text (`--input "<TEXT>"`):** Designed for quick invocations like `--input "Alphabet Inc."`. If `<TEXT>` is already a valid JSON object (`{...}`), pass it directly. Otherwise, serialize it cleanly into the prompt's expected argument object: when the parsed prompt declares a single input parameter in its front matter, map the string to that parameter; otherwise, wrap it as `{"text": "<TEXT>"}` (matching `runvil`'s `run-prompt` convention, which reads `args.text`) (Confidence: high - keeps quick CLI usage ergonomic while preserving full JSON compatibility with Runvil prompts).
-2. **File or `stdin` JSON (`--input-file <PATH>` or `--input-file -`):** Reads UTF-8 JSON for multi-field payloads, nested objects, long documents, and binary/image payloads (such as base64-encoded images). `runvil-agent` validates JSON syntax and root structure before contacting the Gateway, failing fast with exit code `2` and line/column details on malformed JSON.
+2. **File or `stdin` JSON (`--input-file <PATH>` or `--input-file -`):** Reads UTF-8 JSON for multi-field payloads, nested objects, long documents, and binary/image payloads (such as base64-encoded images). `runvil-agent` validates JSON syntax and root structure before inference, failing fast with exit code `2` and line/column details on malformed JSON.
 
 When neither `--input` nor `--input-file` is passed, `runvil-agent` supplies `{}` so prompts with zero required arguments run cleanly. Passing both `--input` and `--input-file` returns exit code `2` immediately.
 
@@ -151,7 +152,7 @@ If two include directories define the same prompt name, earlier CLI entries win 
 
 - **Directory loading (`--plugins-dir <DIR>`):** Convenient for local development; scans `<DIR>` for platform shared libraries (`.dll`, `.so`, `.dylib`) and registers every valid Runvil plugin.
 - **Explicit plugin allowlist (`--plugin <PATH>`):** Recommended for Django production workers so each endpoint exposes only the exact Packs its prompt requires (for example `runvil-plugin-std` and `runvil-plugin-web`, excluding shell plugins like `runvil-plugin-bashkit`) (Confidence: high - explicit allowlisting limits blast radius on web-triggered prompts).
-- **Gateway resource injection:** Whenever a Gateway connection is active, `runvil-agent` calls `harness_gateway_client::provide_gateway_resources` so C-ABI plugins that support web search receive the `runvil/web-search` host resource without ever storing search-vendor credentials locally.
+- **Search resource:** `harness_client::provide_web_search` supplies the version 1 `runvil/web-search` resource for direct Brave search. Replay resolves it only when a live search needs it.
 - **Fail-fast reporting:** Any plugin that fails to load (ABI mismatch, missing dependency, invalid export) stops execution immediately with exit code `5` and prints the exact path and `PluginReport` failure reason to `stderr`.
 
 ## 5. Syntax Check Mode (`--check`) and Agent-Drivable Diagnostics
@@ -207,7 +208,7 @@ When `--error-format json` is passed, `runvil-agent` emits the exact same fields
 
 ## 6. Debug Trace (`--trace`) and Secret Redaction
 
-Debugging Lua orchestration, sub-agent tool loops, and Gateway interactions requires seeing the exact sequence of Engine steps without digging through ad-hoc print statements.
+Debugging Lua orchestration, sub-agent tool loops, and provider interactions requires seeing the exact sequence of Engine steps without digging through ad-hoc print statements.
 
 ### 6.1 Streaming JSONL Trace Format
 
@@ -225,9 +226,9 @@ Each trace record includes:
 
 Secrets must never leak into trace files, error messages, or terminal logs:
 
-- **Automatic secret scrubbing:** Before any trace record or diagnostic string is written, `runvil-agent` passes serialized strings through a redactor initialized with the Gateway bearer key (`RUNVIL_GATEWAY_API_KEY` / `--gateway-key`), any `Authorization` header values, and common credential patterns (bearer tokens, `sk-*` / API key patterns), replacing matches with `[REDACTED]`.
-- **No secret echoing in `run_start`:** Trace headers record the Gateway base URL and plugin paths, never raw credentials or full process environment dumps.
-- **Safe `HostResources` handling:** Matches `harness-gateway-client`'s invariant: the Gateway key stays wrapped in `SecretString` and is exposed only at the single `provide_gateway_resources` boundary.
+- **Automatic secret scrubbing:** A shared redactor masks configured provider and Brave keys, authorization headers and common credential patterns in traces and diagnostics. Observers also see keys resolved at live continuation.
+- **Trace headers:** `model_origin` records only the scheme, host and port. The journal distinguishes private API roots with a deployment fingerprint.
+- **Trusted Plugins:** Plugins receiving the search resource can read the Brave key. Load trusted Plugins only.
 
 ## 7. Production Deployment (Django) and Security Model
 
@@ -260,7 +261,7 @@ To avoid the failure mode of `runvil.org`'s oversized 4 MB documentation, the Ru
 ### 8.2 Phased Implementation Milestones
 
 1. **Milestone 1 - Core CLI Skeleton & `--check` Mode:** Create the `runvil-agent` repository (matching `rust-rulebook.md` conventions), wire `Host::builder(PromptSet)`, `--include-dir`, `--input` / `--input-file`, `-o` / `stdout`, `--offline`, `--check`, and exit codes `0`-`5` with unit and CLI integration tests.
-2. **Milestone 2 - Gateway Execution, Plugins, and Redacted `--trace`:** Integrate `harness-gateway-client` (`GatewayBroker`, `TokioTimer`, `provide_gateway_resources`), `--plugins-dir` and `--plugin` loading with `PluginReport` checks, streaming JSONL `RunRecorder` with secret redaction, `--timeout`, and graceful `SIGINT`/`SIGTERM` cancellation.
+2. **Milestone 2 - Direct execution, Plugins, and redacted `--trace`:** Integrate `InferenceBroker`, `TokioTimer`, `provide_web_search`, `--plugins-dir` and `--plugin` loading with `PluginReport` checks, streaming JSONL `RunRecorder` with secret redaction, `--timeout`, and graceful `SIGINT`/`SIGTERM` cancellation.
 3. **Milestone 3 - Agent-Drivable Diagnostics & `diligence` End-to-End Validation:** Add curated `fix:` guidance across all `runvil::ErrorCode` and CLI failure paths, implement `--error-format json`, pair with the compact Runvil Rulebook, and validate end-to-end by having a coding agent translate and run a real multi-step prompt (`diligence`) through `runvil-agent` into markdown output.
 4. **Milestone 4 - Django Production Hardening:** Verify `stdin` JSON piping, explicit `--plugin` allowlists, memory-filesystem isolation, timeout/signal cleanup, and trace collection under concurrent Django worker runs for `Agora`, `Paperweight`, and `The Herald`.
 

@@ -2,7 +2,13 @@
 
 - **Audience:** Engineering colleagues and program leadership across `runvil-harness`, `runvil-gateway`, `runvil-workshop`, and `runvil-agent`
 - **Scope:** Extension architecture (VS Code vs. declarative MCP plugins), headless agent authentication, standalone cloud inference for `runvil-agent`, Jinja template boundaries, and standalone live speech-to-text extraction with pinned asset management
-- **Status:** Architecture analysis and execution proposal
+- **Status:** Historical proposal. For current behavior, see [Model routing](../docs/cli.md#model-routing-role-bindings-and-runvil-models).
+
+## Shipped Agent architecture
+
+The CLI and MCP share one Host implementation. Core's `InferenceBroker` supplies full endpoint and model identities and role bindings to the Harness. The direct clients handle native Anthropic, Gemini and OpenAI Chat Completions, including custom compatible servers. Model discovery runs on request. Live runs require a selection. The Web Plugin sends search requests directly to Brave with a separate credential.
+
+Agent records an origin and deployment fingerprint for each route. Replay validates the archived routing scheme and model identities before continuing. The first live operation resolves current credentials and checks the relevant deployment before sending. A new selection starts at record zero. The alternatives below document the original design discussion.
 
 ## 1. Executive Summary and Ranked Decisions
 
@@ -186,7 +192,7 @@ The target split keeps every dependency acyclic and prevents code duplication:
 - **Shared provider and HTTP layer (outside `runvil-harness`):** Move the pure dialect translators (`gateway-providers`) into `cppalliance/gateway-client` (or a standalone crate both depend on) and teach `gateway-client` to call Anthropic, Gemini, OpenAI-compatible endpoints, and Runvil Gateway directly.
 - **`runvil-gateway` reuses the exact same translator crate:** Gateway's backend forwards cloud requests through the same translation code without ever depending on `runvil-harness` or duplicating dialect logic.
 - **`runvil-harness` stays lean and deterministic:** Keep only the thin `InferenceBroker` adapter in `runvil-harness` (either extending `crates/harness-gateway-client` or adding a sibling crate beside it). Every completion still flows through the validating constructors in `gateway-types` and maps cleanly into `runvil::Error`. Deterministic replay (`run-journal`, `OfflineBroker`) and the Engine remain untouched.
-- **`runvil-agent` runs standalone by default:** When a direct provider key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`) is configured, `runvil-agent` uses the direct broker with zero background daemon. When `RUNVIL_GATEWAY_URL` or local `gateway.json` discovery is configured, it uses `GatewayBroker` against the Gateway's `/v1` API.
+- **`runvil-agent` runs standalone by default:** The shipped Host uses the direct broker with an explicit model or role and the selected provider's credentials. An OpenAI-compatible `/v1` server can be registered as a custom endpoint.
 
 ### Clearing Up a Common Misconception: What Jinja Templates Actually Do
 

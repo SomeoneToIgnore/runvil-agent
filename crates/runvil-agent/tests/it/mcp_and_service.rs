@@ -4,12 +4,13 @@
 
 use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::path::Path;
 use std::process::Stdio;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::common::bin;
+use crate::common::{MockOpenAi, bin, isolated_bin};
 
 #[test]
 fn version_flags_report_the_agent_build() {
@@ -40,7 +41,9 @@ fn read_json_line(reader: &mut BufReader<std::process::ChildStdout>) -> Value {
 #[test]
 fn model_help_matches_cli_mcp_tool_and_resources() {
     let temp = TempDir::new().unwrap();
-    let mut bridge = bin()
+    let provider = MockOpenAi::start();
+    let mut bridge = provider
+        .command(temp.path())
         .args(["mcp", "--port", "0", "--no-keyring", "--idle-timeout", "20"])
         .env("RUNVIL_RUN_DIR", temp.path())
         .stdin(Stdio::piped())
@@ -101,6 +104,8 @@ fn model_help_matches_cli_mcp_tool_and_resources() {
             "{topic}"
         );
     }
+    assert_live_model_selection(temp.path(), &mut request);
+    assert_eq!(provider.chat_count(), 1);
     drop(stdin);
     assert!(bridge.wait().unwrap().success());
     let stopped = bin()
@@ -109,6 +114,28 @@ fn model_help_matches_cli_mcp_tool_and_resources() {
         .output()
         .unwrap();
     assert!(stopped.status.success());
+}
+
+fn assert_live_model_selection(dir: &Path, request: &mut impl FnMut(&str, Value) -> Value) {
+    let prompt = dir.join("live.md");
+    fs::write(
+        &prompt,
+        "---\nname: live\ndescription: Ask a model\nrunvil: 0\n---\n\n## Ask\n\n```lua\nreturn models.infer('hello')\n```\n",
+    ).unwrap();
+    let mut args = json!({"prompt":prompt, "wait_seconds":10});
+    let missing = request("tools/call", json!({"name":"runvil_run", "arguments":args}));
+    assert_eq!(missing["result"]["isError"], true, "{missing}");
+    assert_eq!(
+        missing["result"]["structuredContent"]["diagnostic"]["code"], "provider.config",
+        "{missing}"
+    );
+
+    args["model"] = json!("openai/mock-model");
+    let live = request("tools/call", json!({"name":"runvil_run", "arguments":args}));
+    assert_eq!(
+        live["result"]["structuredContent"]["output"], "llm-1:hello",
+        "{live}"
+    );
 }
 
 #[test]
@@ -130,13 +157,13 @@ fn check_implicit_recording(from_env: bool) {
         workdir.join("hello.md"),
         "---\nname: hello\ndescription: Hello\nrunvil: 0\n---\n\n## Greet\n\n```lua\nreturn 'hello'\n```\n",
     ).unwrap();
-    let mut command = bin();
+    let mut command = isolated_bin(temp.path());
     command
         .current_dir(temp.path())
         .args(["mcp", "--port", "0", "--no-keyring", "--idle-timeout", "20"])
         .env("RUNVIL_RUN_DIR", &run_dir)
         .env_remove("RUNVIL_JOURNAL")
-        .env("RUNVIL_GATEWAY_API_KEY", "private-test-marker")
+        .env("OPENAI_API_KEY", "private-test-marker")
         .env("RUNPOD_API_KEY", "extra-test-marker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());

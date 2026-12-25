@@ -213,8 +213,6 @@ fn stored_credentials_power_direct_run_redact_trace_and_honor_no_keyring() {
         .env("BRAVE_SEARCH_BASE_URL", brave_server.base_url())
         .env_remove("GEMINI_API_KEY")
         .env_remove("BRAVE_API_KEY")
-        .env_remove("RUNVIL_GATEWAY_URL")
-        .env_remove("RUNVIL_GATEWAY_API_KEY")
         .output()
         .unwrap();
     assert_eq!(
@@ -224,6 +222,7 @@ fn stored_credentials_power_direct_run_redact_trace_and_honor_no_keyring() {
         String::from_utf8_lossy(&run_ok.stderr)
     );
     assert_eq!(String::from_utf8(run_ok.stdout).unwrap(), "Rust & Lua\n");
+    assert_eq!(brave_server.last_request().1, stored_brave);
 
     let trace = fs::read_to_string(&trace_path).unwrap();
     assert!(
@@ -244,7 +243,8 @@ fn stored_credentials_power_direct_run_redact_trace_and_honor_no_keyring() {
         .arg("json")
         .env("RUNVIL_CREDENTIALS_DIR", &creds_dir)
         .env_remove("GEMINI_API_KEY")
-        .env_remove("RUNVIL_GATEWAY_URL")
+        .env_remove("GEMINI_BASE_URL")
+        .env_remove("BRAVE_API_KEY")
         .output()
         .unwrap();
     assert_eq!(no_kr.status.code(), Some(3));
@@ -290,7 +290,6 @@ fn direct_provider_401_via_url_env_reports_provider_auth_failed_with_key_env() {
             format!("http://{}/v1beta", reject_server.addr()),
         )
         .env_remove("GEMINI_API_KEY")
-        .env_remove("RUNVIL_GATEWAY_URL")
         .output()
         .unwrap();
     assert_eq!(rejected.status.code(), Some(3));
@@ -375,7 +374,6 @@ fn multiple_custom_endpoints_and_unsloth_route_live_completions_from_store() {
             .arg("--no-user-plugins")
             .arg("--no-system-plugins")
             .env("RUNVIL_CREDENTIALS_DIR", &creds_dir)
-            .env_remove("RUNVIL_GATEWAY_URL")
             .output()
             .unwrap();
         assert_eq!(
@@ -410,6 +408,31 @@ fn add_test_endpoint(creds_dir: &std::path::Path, id: &str, url: &str, key: &str
 }
 
 #[test]
+fn brave_verification_uses_the_search_api_and_redacts_the_key() {
+    let dir = TempDir::new().unwrap();
+    let server = MockBraveServer::start();
+    let key = "BSAOnlyForVerification1234";
+    let output = bin()
+        .args(["auth", "test", "brave", "--json"])
+        .env("RUNVIL_CREDENTIALS_DIR", dir.path())
+        .env("BRAVE_API_KEY", key)
+        .env("BRAVE_SEARCH_BASE_URL", server.base_url())
+        .output()
+        .unwrap();
+    let (path, token) = server.last_request();
+    server.stop();
+    assert!(output.status.success());
+    assert!(path.starts_with("/res/v1/web/search?"));
+    assert_eq!(token, key);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains(key));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(key));
+    let rows: Vec<Value> = serde_json::from_str(&text).unwrap();
+    assert_eq!(rows[0]["id"], "brave");
+    assert_eq!(rows[0]["outcome"]["status"], "valid");
+}
+
+#[test]
 fn models_reports_invalid_credentials_without_losing_other_providers() {
     let dir = TempDir::new().unwrap();
     let server = MockHttpServer::start(|mut stream| {
@@ -431,8 +454,10 @@ fn models_reports_invalid_credentials_without_losing_other_providers() {
         .env("RUNVIL_CREDENTIALS_DIR", dir.path())
         .env("OPENAI_BASE_URL", &url)
         .env("OPENAI_API_KEY", "test-only")
-        .env("RUNVIL_GATEWAY_URL", &url)
-        .env("RUNVIL_GATEWAY_API_KEY", "invalid\nprivate-marker")
+        .env("ANTHROPIC_BASE_URL", &url)
+        .env("ANTHROPIC_API_KEY", "invalid\nprivate-marker")
+        .env("BRAVE_SEARCH_BASE_URL", &url)
+        .env("BRAVE_API_KEY", "search-only")
         .output()
         .unwrap();
     server.stop();
@@ -445,7 +470,7 @@ fn models_reports_invalid_credentials_without_losing_other_providers() {
     assert!(!text.contains("private-marker"));
     let rows: Vec<Value> = serde_json::from_str(&text).unwrap();
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0]["provider_id"], "gateway");
+    assert_eq!(rows[0]["provider_id"], "anthropic");
     assert_eq!(rows[0]["models"], json!([]));
     assert!(
         rows[0]["error"]
@@ -557,7 +582,6 @@ fn multi_provider_roles_and_models_available_run_in_one_prompt() {
         .arg("--no-user-plugins")
         .arg("--no-system-plugins")
         .env("RUNVIL_CREDENTIALS_DIR", &creds_dir)
-        .env_remove("RUNVIL_GATEWAY_URL")
         .env_remove("RUNVIL_MODEL")
         .output()
         .unwrap();

@@ -1,14 +1,11 @@
 //! Live HTTP credential verification and parallel `/models` discovery built
-//! on [`runvil_client::DirectClient::fetch_models`] and
-//! [`runvil_client::GatewayClient::fetch_models`].
+//! on [`runvil_client::DirectClient::fetch_models`].
 
 use std::num::NonZeroU64;
 use std::time::Duration;
 
 use reqwest::Client;
-use runvil_client::{
-    BaseUrl, DirectClient, Endpoint, ErrorCode, GatewayClient, ModelInfo, SecretString,
-};
+use runvil_client::{BaseUrl, DirectClient, Endpoint, ErrorCode, ModelInfo, SecretString};
 use runvil_keys::{ProbeKind, ProviderEntry, ProviderKind, validate_http_base, validate_secret};
 use serde::Serialize;
 
@@ -78,7 +75,7 @@ pub struct DiscoveredModel {
 /// Result of enumerating `/models` for one configured provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProviderModels {
-    /// Canonical provider id (`"anthropic"`, `"unsloth"`, `"gateway"`).
+    /// Canonical provider id (`"anthropic"`, `"unsloth"`).
     pub provider_id: String,
     /// Human-readable provider display name.
     pub display_name: String,
@@ -100,7 +97,7 @@ impl ProviderModels {
 }
 
 /// Probes `entry` at the caller's resolved URL using [`DirectClient::fetch_models`],
-/// [`GatewayClient::fetch_models`], OpenRouter `/auth/key`, or Brave Search.
+/// OpenRouter `/auth/key`, or Brave Search.
 ///
 /// # Errors
 /// Returns an error for an invalid key, URL or client configuration.
@@ -115,14 +112,6 @@ pub async fn verify_credential(
     match entry.probe {
         ProbeKind::OpenrouterKey | ProbeKind::BraveSearch => {
             probe_special_http(entry, &base, secret).await
-        }
-        ProbeKind::GatewayModels => {
-            let client = GatewayClient::new(BaseUrl::new(&base)?, SecretString::new(secret)?)
-                .with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES);
-            Ok(outcome_from_models_result(
-                &entry.display_name,
-                client.fetch_models().await,
-            ))
         }
         ProbeKind::OpenaiModels | ProbeKind::AnthropicModels | ProbeKind::GeminiModels => {
             let key = SecretString::new(secret)?;
@@ -145,9 +134,9 @@ fn direct_probe(
         .with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES))
 }
 
-/// Queries `/models` in parallel across configured model/gateway providers
-/// (filtered optionally to `provider_filter`). Keyless discovery uses the
-/// loopback Gateway or an explicitly configured loopback model endpoint.
+/// Queries `/models` in parallel across configured model providers, optionally
+/// limited to `provider_filter`. Keyless discovery requires an explicitly
+/// configured loopback model endpoint.
 ///
 /// # Errors
 /// Returns an error for an unknown explicit filter, a failed status listing
@@ -167,7 +156,7 @@ pub async fn discover_models(
             let Ok((entry, is_custom)) = store.lookup_provider(&status.key_env) else {
                 continue;
             };
-            if matches!(entry.kind, ProviderKind::Model | ProviderKind::Gateway) {
+            if entry.kind == ProviderKind::Model {
                 list.push((entry, is_custom));
             }
         }
@@ -220,8 +209,7 @@ fn discovery_inputs(
     }
     // Saved overrides differ from the catalog default. An explicit environment
     // override can also select the exact same URL as the default.
-    let explicit = entry.kind == ProviderKind::Gateway
-        || is_custom
+    let explicit = is_custom
         || url != entry.base_url
         || std::env::var(&entry.url_env).is_ok_and(|value| value == url);
     Ok(explicit.then_some((base, None)))
@@ -232,30 +220,20 @@ async fn fetch_provider_models(
     base_url: BaseUrl,
     secret_opt: Option<SecretString>,
 ) -> ProviderModels {
-    let result = match entry.kind {
-        ProviderKind::Gateway => {
-            let client = match secret_opt {
-                Some(sec) => GatewayClient::new(base_url, sec),
-                None => GatewayClient::keyless(base_url),
-            }
-            .with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES);
-            client.fetch_models().await
-        }
-        ProviderKind::Model => match direct_probe(&entry, base_url, secret_opt) {
-            Ok(client) => client.fetch_models().await,
-            Err(err) => Err(err),
-        },
-        ProviderKind::Search => {
-            return ProviderModels {
-                provider_id: entry.id,
-                display_name: entry.display_name,
-                models: Vec::new(),
-                error: None,
-            };
-        }
+    if entry.kind == ProviderKind::Search {
+        return ProviderModels {
+            provider_id: entry.id,
+            display_name: entry.display_name,
+            models: Vec::new(),
+            error: None,
+        };
+    }
+    let client = match direct_probe(&entry, base_url, secret_opt) {
+        Ok(client) => client,
+        Err(err) => return ProviderModels::failed(entry, err.message),
     };
 
-    match result {
+    match client.fetch_models().await {
         Ok(infos) => {
             let mut models: Vec<DiscoveredModel> = infos
                 .into_iter()
@@ -275,11 +253,7 @@ async fn fetch_provider_models(
 
 fn to_discovered(provider_id: &str, info: ModelInfo) -> DiscoveredModel {
     let model_id = info.id().name().to_owned();
-    let slug = if provider_id == "gateway" {
-        model_id.clone()
-    } else {
-        format!("{provider_id}/{model_id}")
-    };
+    let slug = format!("{provider_id}/{model_id}");
     let kind = info
         .kind
         .map_or_else(|| String::from("chat"), |k| k.as_str().to_owned());
@@ -393,17 +367,6 @@ mod tests {
     use crate::{CredentialStore, find_provider};
 
     #[test]
-    fn default_loopback_gateway_still_supports_keyless_discovery() {
-        let store = CredentialStore::in_memory();
-        let mut entry = find_provider("gateway").unwrap().clone();
-        entry.key_env = "RUNVIL_TEST_DISCOVERY_GATEWAY_KEY".into();
-        entry.url_env = "RUNVIL_TEST_DISCOVERY_GATEWAY_URL".into();
-        let (base, key) = discovery_inputs(&store, &entry, false).unwrap().unwrap();
-        assert!(base.is_loopback());
-        assert!(key.is_none());
-    }
-
-    #[test]
     fn keyless_discovery_requires_an_explicit_loopback_url() {
         let store = CredentialStore::in_memory();
         let entry = find_provider("unsloth").unwrap();
@@ -432,7 +395,9 @@ mod tests {
         store
             .set_base_url(&entry.id, Some("http://[::1]:12345/v1"))
             .unwrap();
-        assert!(discovery_inputs(&store, entry, false).unwrap().is_some());
+        let (base, key) = discovery_inputs(&store, entry, false).unwrap().unwrap();
+        assert!(base.is_loopback());
+        assert!(key.is_none());
 
         store
             .set_base_url(&entry.id, Some("https://localhost.example.test/v1"))

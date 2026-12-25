@@ -7,7 +7,7 @@ use harness_client::{DEFAULT_BRAVE_BASE_URL, Dialect};
 use runvil::Error;
 use runvil::harness::RunModels;
 use runvil::model::ModelId;
-use runvil_client::{Endpoint, GatewayEndpoint};
+use runvil_client::{BaseUrl, Endpoint};
 use runvil_journal::StopCondition;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -43,7 +43,7 @@ impl EndpointId {
             .stored_brave_url
             .as_deref()
             .unwrap_or(DEFAULT_BRAVE_BASE_URL);
-        let url = GatewayEndpoint::new(base)?;
+        let url = BaseUrl::new(base)?;
         Self::new(url.url())
     }
 }
@@ -103,9 +103,6 @@ impl Target {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum Routes {
     Offline,
-    Gateway {
-        endpoint: EndpointId,
-    },
     Direct {
         targets: Vec<Target>,
         brave: Option<EndpointId>,
@@ -125,7 +122,6 @@ impl Routes {
     /// and an archived identity is never trusted as a connection string.
     pub(super) fn trace_origin(&self) -> Option<String> {
         let endpoint = match self {
-            Self::Gateway { endpoint } => endpoint,
             Self::Direct { targets, .. } => &targets.first()?.endpoint,
             Self::Offline => return None,
         };
@@ -144,25 +140,9 @@ impl Routes {
         let routes: Self = serde_json::from_value(agent["routes"].clone())
             .map_err(|_| conflict("invalid saved routes"))?;
         match &routes {
-            Self::Gateway { endpoint } => {
-                if let Some(url) = &options.gateway_url
-                    && EndpointId::new(GatewayEndpoint::new(url)?.url())? != *endpoint
-                {
-                    return Err(conflict("Gateway endpoint changed"));
-                }
-                if catalog
-                    .models()
-                    .iter()
-                    .any(|m| m.id().server() != ModelId::GATEWAY)
-                {
-                    return Err(conflict("invalid Gateway catalog"));
-                }
-            }
-            _ if options.gateway_url.is_some() || options.gateway_key.is_some() => {
-                return Err(conflict("Gateway override on a non-Gateway route"));
-            }
             Self::Direct { targets, .. } => {
-                if targets.len() != catalog.models().len()
+                if targets.is_empty()
+                    || targets.len() != catalog.models().len()
                     || catalog.models().iter().any(|info| {
                         targets
                             .iter()
@@ -207,7 +187,6 @@ impl Routes {
 
     fn accepts(&self, id: &ModelId, raw: &str) -> bool {
         match self {
-            Self::Gateway { .. } => id.server() == ModelId::GATEWAY && id.name() == raw,
             Self::Direct { targets, .. } => {
                 broker::direct_parts(raw).is_some_and(|(server, model)| {
                     server.eq_ignore_ascii_case(id.server())
@@ -239,7 +218,7 @@ fn breakpoint(stop: &StopCondition) -> Value {
 pub(super) fn snapshot(env: &ExecEnv, routes: &Routes, search_rps: Option<f64>) -> Value {
     let req = &env.request;
     let pinned = env.jstate.pinned.is_some();
-    let activated = !matches!(routes, Routes::Offline | Routes::Direct { brave: None, .. });
+    let activated = matches!(routes, Routes::Direct { brave: Some(_), .. });
     let input = match &req.input {
         Some(InputSource::Inline(_)) => "inline",
         Some(InputSource::File(_)) => "file",
@@ -283,7 +262,6 @@ pub(super) fn snapshot(env: &ExecEnv, routes: &Routes, search_rps: Option<f64>) 
             "model": provenance["model"],
             "roles": provenance["roles"],
             "stored_roles": provenance["stored_roles"],
-            "gateway_override": req.model.gateway_url.is_some(),
             "include_dirs": req.include_dirs.len(),
         },
         "policy": {

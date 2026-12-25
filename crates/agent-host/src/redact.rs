@@ -37,6 +37,7 @@ const SENSITIVE_KEYS: &[&str] = &[
     "api-key",
     "apikey",
     "gateway_key",
+    "provider_key",
     "brave_key",
     "x-api-key",
     "x-subscription-token",
@@ -76,29 +77,23 @@ impl Redactor {
         }
     }
 
-    /// Builds a redactor seeded from CLI overrides plus standard Gateway,
-    /// Brave Search, and direct-provider API key environment variables.
+    /// Seeds the redactor with the CLI search key and catalog credentials.
     #[must_use]
-    pub fn from_env(gateway_key: Option<&str>, brave_key: Option<&str>) -> Self {
-        Self::from_env_with(gateway_key, brave_key, |name| {
+    pub fn from_env(brave_key: Option<&str>) -> Self {
+        Self::from_env_with(brave_key, |name| {
             env::var(name).ok().filter(|val| !val.is_empty())
         })
     }
 
     pub(crate) fn from_env_with(
-        gateway_key: Option<&str>,
         brave_key: Option<&str>,
         read_env: impl Fn(&str) -> Option<String>,
     ) -> Self {
         let mut secrets = Vec::new();
-        if let Some(key) = gateway_key {
-            secrets.push(key.to_owned());
-        }
         if let Some(key) = brave_key {
             secrets.push(key.to_owned());
         }
-        // Offline diagnostics also need the Gateway, Brave, Unsloth and
-        // RunPod variables, independently of which routes a run selected.
+        // Offline diagnostics also need the keys for unselected routes.
         for entry in runvil_keys::catalog() {
             if let Some(provider_key) = read_env(&entry.key_env) {
                 secrets.push(provider_key);
@@ -318,13 +313,13 @@ mod tests {
 
     #[test]
     fn redacts_exact_secrets_bearer_headers_and_api_key_prefixes() {
-        let redactor = Redactor::new([String::from("my-super-secret-gateway-token")]);
+        let redactor = Redactor::new([String::from("my-super-secret-provider-token")]);
         assert!(matches!(
             redactor.redact_str("normal text sk-short stays"),
             Cow::Borrowed("normal text sk-short stays")
         ));
         assert_eq!(
-            redactor.redact_str("failed with key my-super-secret-gateway-token"),
+            redactor.redact_str("failed with key my-super-secret-provider-token"),
             "failed with key [REDACTED]"
         );
         assert_eq!(
@@ -385,6 +380,7 @@ mod tests {
             "headers": {"Authorization": ["opaque-value"], "API-Key": {"raw": "opaque-value"}},
             "brave_key": "opaque-value",
             "gateway_key": "opaque-value",
+            "provider_key": "opaque-value",
             "text": "rpa_unconfigured12345678",
         });
         let text = observer.redact_json(&raw).to_string();
