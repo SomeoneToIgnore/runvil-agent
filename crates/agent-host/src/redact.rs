@@ -77,6 +77,19 @@ impl Redactor {
         }
     }
 
+    /// Returns an independent copy whose future additions do not affect observers.
+    #[must_use]
+    pub fn detached(&self) -> Self {
+        let copy = self
+            .secrets
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Self {
+            secrets: Arc::new(RwLock::new(copy)),
+        }
+    }
+
     /// Seeds the redactor with the CLI search key and catalog credentials.
     #[must_use]
     pub fn from_env(brave_key: Option<&str>) -> Self {

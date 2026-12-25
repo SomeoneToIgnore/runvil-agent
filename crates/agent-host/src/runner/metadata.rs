@@ -4,9 +4,9 @@
 use std::fmt::Write as _;
 
 use harness_client::{DEFAULT_BRAVE_BASE_URL, Dialect};
-use runvil::Error;
 use runvil::harness::RunModels;
 use runvil::model::ModelId;
+use runvil::{Error, ErrorCode, ErrorFact};
 use runvil_client::{BaseUrl, Endpoint};
 use runvil_journal::StopCondition;
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,8 @@ use url::Url;
 
 use super::broker::{self, ModelOptions};
 use super::{ExecEnv, InputSource, TraceTarget};
+use crate::progress::InferenceFailure;
+use crate::trace::credential_env;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EndpointId {
@@ -114,23 +116,27 @@ fn parse_http_origin(raw: &str) -> Option<String> {
     if !matches!(url.scheme(), "https" | "http") {
         return None;
     }
+    // RunPod subdomain hosts embed private deployment IDs.
     let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
     if host.ends_with(".api.runpod.ai") || host.ends_with(".proxy.runpod.net") {
         return None;
     }
-    Some(url.origin().ascii_serialization())
+    let origin = url.origin().ascii_serialization();
+    (origin.len() <= 300).then_some(origin)
 }
 
 fn safe_provider(raw: &str) -> Option<String> {
     (!raw.is_empty()
+        && raw.len() <= 64
         && raw
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
-    .then(|| raw.to_owned())
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && crate::redact::Redactor::default().redact_str(raw) == raw)
+        .then(|| raw.to_owned())
 }
 
 fn safe_model(raw: &str) -> Option<String> {
-    if raw.is_empty() {
+    if raw.is_empty() || raw.len() > 256 {
         return None;
     }
     let segments = raw.split('/').collect::<Vec<_>>();
@@ -138,13 +144,151 @@ fn safe_model(raw: &str) -> Option<String> {
         seg.is_empty()
             || matches!(*seg, "." | "..")
             || (seg.eq_ignore_ascii_case("runpod") && idx + 2 < segments.len())
-            || !seg
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+            || seg
+                .rsplit_once('@')
+                .is_some_and(|(lhs, _)| lhs.contains(':'))
+            || !seg.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'+' | b'@')
+            })
     }) {
         return None;
     }
+    if crate::redact::Redactor::default().redact_str(raw) != raw {
+        return None;
+    }
     Some(raw.to_owned())
+}
+
+/// Returns a safe `<provider>/<model>` or `<provider>` label without secrets, paths, or deployments.
+#[must_use]
+pub fn sanitize_selector(raw: &str) -> Option<String> {
+    match sanitize_selector_parts(raw) {
+        (Some(provider), Some(model)) => Some(format!("{provider}/{model}")),
+        (Some(provider), None) => Some(provider),
+        (None, _) => None,
+    }
+}
+
+pub(super) fn private_base_path(base_url: &str) -> Option<String> {
+    let url = Url::parse(base_url).ok()?;
+    let mut path = url.path().trim_end_matches('/');
+    for suffix in ["/openai/v1", "/v1beta", "/v1", "/v2"] {
+        if let Some(prefix) = path.strip_suffix(suffix) {
+            path = prefix;
+            break;
+        }
+    }
+    (path.len() > 1).then(|| path.to_owned())
+}
+
+/// Adds unsafe selectors and private URL suffixes from `error` to `redactor`.
+pub fn redact_error_secrets(error: &Error, redactor: &mut crate::redact::Redactor) {
+    let reason = error.facts.get(&ErrorFact::Reason).and_then(Value::as_str);
+    if matches!(
+        reason,
+        Some("provider_auth" | "provider_rejected_key" | "provider_empty_key" | "provider_config")
+    ) && let Some(path) = error.facts.get(&ErrorFact::Path).and_then(Value::as_str)
+        && sanitize_selector(path).as_deref() != Some(path)
+        && path.contains('/')
+    {
+        redactor.add_secret(path);
+    }
+    let mut rest = error.message.as_str();
+    while let Some(pos) = {
+        let lower = rest.to_ascii_lowercase();
+        match (lower.find("https://"), lower.find("http://")) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    } {
+        let after = &rest[pos..];
+        let end = after.find(char::is_whitespace).unwrap_or(after.len());
+        let token = after[..end].trim_end_matches([')', ']', '>', '"', '\'', '`', '.', ',', ';']);
+        if let Some(origin) = parse_http_origin(token) {
+            match token.strip_prefix(&origin) {
+                Some(suffix) if suffix.len() > 1 => redactor.add_secret(suffix),
+                Some(_) => {}
+                None => redactor.add_secret(token),
+            }
+        } else if token.contains("://") {
+            redactor.add_secret(token);
+        }
+        rest = &after[end..];
+    }
+}
+
+fn sanitize_selector_parts(selector: &str) -> (Option<String>, Option<String>) {
+    let Some((raw_provider, raw_model)) = broker::direct_parts(selector) else {
+        return (None, None);
+    };
+    let Some(provider) = safe_provider(raw_provider) else {
+        return (None, None);
+    };
+    let model = if provider.eq_ignore_ascii_case("runpod") && raw_model.contains('/') {
+        None
+    } else {
+        safe_model(raw_model)
+    };
+    (Some(provider), model)
+}
+
+pub(crate) fn build_inference_failure(
+    op: &'static str,
+    provider: Option<String>,
+    model: Option<String>,
+    origin: Option<String>,
+    error: &Error,
+) -> InferenceFailure {
+    let reason = error.facts.get(&ErrorFact::Reason).and_then(Value::as_str);
+    InferenceFailure {
+        op: String::from(op),
+        provider,
+        model,
+        origin,
+        code: String::from(error.code.tag()),
+        reason: reason.map(str::to_owned),
+        credential_env: credential_env(error, reason).map(str::to_owned),
+    }
+}
+
+pub(crate) fn setup_inference_failure(error: &Error) -> Option<InferenceFailure> {
+    let reason = error.facts.get(&ErrorFact::Reason).and_then(Value::as_str);
+    let is_inference_setup = matches!(
+        reason,
+        Some(
+            "provider_auth"
+                | "provider_rejected_key"
+                | "provider_empty_key"
+                | "provider_config"
+                | "credential_store"
+        )
+    ) || matches!(
+        error.code,
+        ErrorCode::Unavailable
+            | ErrorCode::Transport
+            | ErrorCode::Timeout
+            | ErrorCode::ModelRequired
+    );
+    if !is_inference_setup {
+        return None;
+    }
+    let (provider, model) = if matches!(
+        reason,
+        Some("provider_auth" | "provider_rejected_key" | "provider_empty_key" | "provider_config")
+    ) {
+        error
+            .facts
+            .get(&ErrorFact::Path)
+            .and_then(Value::as_str)
+            .map_or((None, None), sanitize_selector_parts)
+    } else {
+        (None, None)
+    };
+    Some(build_inference_failure(
+        "setup", provider, model, None, error,
+    ))
 }
 
 impl Target {

@@ -11,7 +11,7 @@ use agent_auth::{CredentialStore, discover_models};
 use agent_host::{
     Diagnostic, InputSource, InspectKind, InspectQuery, JournalOptions, ModelOptions,
     PluginOptions, Redactor, ReplaySpec, RunOutcome, RunRequest, SharedRuntime, inspect_run_json,
-    list_runs_json,
+    list_runs_json, sanitize_selector,
 };
 use runvil::harness::RunId;
 use runvil_journal::{ForkPoint, StopCondition};
@@ -506,15 +506,57 @@ async fn handle_models(ctx: &ToolContext, args: &Map<String, Value>) -> ToolOutc
             "storage": "disabled (--no-keyring)",
             "roles": {},
             "providers": [],
+            "troubleshooting": [
+                "Keyring and vault discovery are disabled (`--no-keyring`). Pass an explicit `<endpoint>/<model>` backed by environment API keys or restart the MCP daemon without `--no-keyring`."
+            ],
         }));
     }
     let store = ctx.open_store();
-    let roles = ctx.runtime.role_defaults();
+    let roles = ctx
+        .runtime
+        .role_defaults()
+        .into_iter()
+        .map(|(role, slug)| (role, sanitize_selector(&slug)))
+        .collect::<BTreeMap<_, _>>();
     let discover = optional_bool(args, "discover").unwrap_or(true);
     let provider_filter = optional_str(args, "provider");
+    let mut troubleshooting = Vec::new();
     let providers = if discover {
         match discover_models(&store, provider_filter).await {
-            Ok(list) => serde_json::to_value(list).unwrap_or_else(|_| Value::Array(Vec::new())),
+            Ok(mut list) => {
+                let mut failed = Vec::new();
+                for provider in &mut list {
+                    if let Some(err) = &provider.error
+                        && !err.ends_with(" is not configured yet")
+                    {
+                        failed.push(provider.provider_id.clone());
+                        provider.error = Some(String::from(
+                            "live model discovery failed (check credentials, base URL, and network connectivity)",
+                        ));
+                    }
+                }
+                if list.is_empty() {
+                    troubleshooting.push(String::from(
+                        "No model providers are configured. Ask the user to run `runvil auth` or set a provider API key in the environment.",
+                    ));
+                } else {
+                    if !failed.is_empty() {
+                        troubleshooting.push(format!(
+                            "Live discovery failed for: {}. Use a provider that returned models or ask the user to run `runvil auth test <provider>`.",
+                            failed.join(", ")
+                        ));
+                    }
+                    if !list
+                        .iter()
+                        .any(|p| p.error.is_none() && p.models.iter().any(|m| m.kind == "chat"))
+                    {
+                        troubleshooting.push(String::from(
+                            "No queried provider returned a usable chat model. Pass an explicit `<endpoint>/<model>` slug or ask the user to configure a provider with `runvil auth`.",
+                        ));
+                    }
+                }
+                serde_json::to_value(list).unwrap_or_else(|_| Value::Array(Vec::new()))
+            }
             Err(err) => {
                 return ToolOutcome::err(
                     "auth.discovery_error",
@@ -526,11 +568,15 @@ async fn handle_models(ctx: &ToolContext, args: &Map<String, Value>) -> ToolOutc
     } else {
         Value::Array(Vec::new())
     };
-    ToolOutcome::ok(json!({
+    let mut payload = json!({
         "storage": store.storage_kind().label(),
         "roles": roles,
         "providers": providers,
-    }))
+    });
+    if !troubleshooting.is_empty() {
+        payload["troubleshooting"] = Value::from(troubleshooting);
+    }
+    ToolOutcome::ok(payload)
 }
 
 fn handle_cancel(ctx: &ToolContext, args: &Map<String, Value>) -> ToolOutcome {

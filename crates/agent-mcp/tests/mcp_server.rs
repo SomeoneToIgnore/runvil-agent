@@ -1397,3 +1397,186 @@ async fn documented_workspace_is_session_bound_immutable_and_optional() {
     );
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn mcp_reports_inference_failures_with_troubleshooting_guidance() {
+    if std::env::var_os("RUNVIL_ISOLATED_MCP_TEST").is_none() {
+        let home = TempDir::new().expect("home");
+        let child = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .args([
+                "--exact",
+                "mcp_reports_inference_failures_with_troubleshooting_guidance",
+            ])
+            .env_clear()
+            .envs(
+                [
+                    "PATH",
+                    "SystemRoot",
+                    "TEMP",
+                    "TMP",
+                    "TMPDIR",
+                    "LD_LIBRARY_PATH",
+                    "DYLD_FALLBACK_LIBRARY_PATH",
+                ]
+                .into_iter()
+                .filter_map(|k| std::env::var_os(k).map(|v| (k, v))),
+            )
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("NO_PROXY", "*")
+            .env("RUNVIL_ISOLATED_MCP_TEST", "1")
+            .output()
+            .expect("child");
+        assert!(child.status.success(), "{child:?}");
+        return;
+    }
+
+    let temp = TempDir::new().expect("tempdir");
+    let creds = temp.path().join("creds");
+    let prompt = temp.path().join("ask.md");
+    std::fs::write(&prompt, "---\nname: ask\ndescription: Ask\nrunvil: 0\n---\n\n## Ask\n\n```lua\nreturn models.infer(models.get('default'), 'hi')\n```\n").expect("w");
+    let drop_srv = MockHttp::start(|mut s| {
+        let _ = read_req(&mut s);
+    });
+    let auth_srv = MockHttp::start(|mut s| {
+        let _ = read_req(&mut s);
+        let _ = s.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        );
+    });
+    let secret = "AIzaSyMcpPhase2Secret99";
+    let drop_origin = format!("http://{}", drop_srv.addr);
+    let store = agent_auth::CredentialStore::open_vault_only(creds.clone());
+    store.set("gemini", secret).expect("key");
+    store
+        .set_base_url(
+            "gemini",
+            Some(&format!("{drop_origin}/PRIVATE_ROOT/v1beta")),
+        )
+        .expect("url");
+    store.set("openai", "sk-mcp-phase2-secret99").expect("oai");
+    store
+        .set_base_url("openai", Some(&format!("http://{}/v1", auth_srv.addr)))
+        .expect("oai url");
+
+    let handle = start_server(ServeOptions {
+        port: 0,
+        no_keyring: false,
+        credentials_dir: Some(creds),
+        publish_daemon_file: false,
+        ..ServeOptions::default()
+    })
+    .await
+    .expect("start");
+    let client = loopback_client();
+    let (sid, _) = init_session(&client, &handle).await;
+
+    let res = call_tool(
+        &client,
+        &handle,
+        &sid,
+        10,
+        "runvil_run",
+        json!({
+            "prompt": prompt.to_string_lossy(), "model": "gemini/flash", "wait_seconds": 15
+        }),
+    )
+    .await;
+    assert_eq!(res["result"]["isError"], true, "{res}");
+    let sc = &res["result"]["structuredContent"];
+    assert_eq!(sc["inference_error"]["provider"], "gemini");
+    assert_eq!(sc["inference_error"]["model"], "flash");
+    assert_eq!(sc["inference_error"]["origin"], drop_origin);
+    assert_eq!(sc["inference_error"]["code"], "transport");
+    let inf_raw = serde_json::to_string(&sc["inference_error"]).expect("json");
+    assert!(!inf_raw.contains("PRIVATE_ROOT") && !inf_raw.contains(secret));
+    assert!(
+        res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("= troubleshooting:")
+    );
+    assert!(
+        sc["troubleshooting"]
+            .as_array()
+            .expect("s")
+            .iter()
+            .any(|s| s.as_str().unwrap_or("").contains("runvil_models"))
+    );
+
+    let inspected = call_tool(
+        &client,
+        &handle,
+        &sid,
+        11,
+        "runvil_inspect",
+        json!({ "job_id": sc["job_id"] }),
+    )
+    .await;
+    assert_eq!(
+        inspected["result"]["structuredContent"]["inference_error"],
+        sc["inference_error"]
+    );
+
+    let models_res = call_tool(
+        &client,
+        &handle,
+        &sid,
+        12,
+        "runvil_models",
+        json!({ "provider": "gemini" }),
+    )
+    .await;
+    assert!(
+        models_res["result"]["structuredContent"]["troubleshooting"]
+            .as_array()
+            .expect("s")
+            .iter()
+            .any(|s| s.as_str().unwrap_or("").contains("gemini"))
+    );
+
+    let (_, _, roles_raw) = post_rpc(&client, &handle.mcp_url(), Some(&sid), &json!({
+        "jsonrpc": "2.0", "id": 13, "method": "resources/read", "params": { "uri": "runvil://models/roles" }
+    })).await;
+    assert!(!roles_raw.contains("PRIVATE_ROOT"), "{roles_raw}");
+
+    let auth_res = call_tool(
+        &client,
+        &handle,
+        &sid,
+        14,
+        "runvil_run",
+        json!({
+            "prompt": prompt.to_string_lossy(), "model": "openai/gpt-5", "wait_seconds": 15
+        }),
+    )
+    .await;
+    assert_eq!(
+        auth_res["result"]["structuredContent"]["inference_error"]["reason"],
+        "provider_rejected_key"
+    );
+    assert_eq!(
+        auth_res["result"]["structuredContent"]["inference_error"]["credential_env"],
+        "OPENAI_API_KEY"
+    );
+
+    let no_model = call_tool(
+        &client,
+        &handle,
+        &sid,
+        15,
+        "runvil_run",
+        json!({
+            "prompt": prompt.to_string_lossy(), "wait_seconds": 15
+        }),
+    )
+    .await;
+    assert_eq!(
+        no_model["result"]["structuredContent"]["inference_error"]["op"],
+        "setup"
+    );
+
+    handle.shutdown().await;
+    drop_srv.stop();
+    auth_srv.stop();
+}

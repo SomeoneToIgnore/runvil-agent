@@ -481,7 +481,7 @@ fn classify_event_kind(event: &Event) -> &'static str {
     }
 }
 
-fn credential_env<'a>(error: &'a Error, reason: Option<&str>) -> Option<&'a str> {
+pub(crate) fn credential_env<'a>(error: &'a Error, reason: Option<&str>) -> Option<&'a str> {
     matches!(
         reason,
         Some("provider_auth" | "provider_rejected_key" | "provider_empty_key")

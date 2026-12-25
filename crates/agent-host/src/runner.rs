@@ -633,13 +633,18 @@ async fn execute_with_hooks(
     result
 }
 
-fn request_redactor(request: &RunRequest, hooks: &SharedHooks) -> Redactor {
+fn request_redactor(request: &RunRequest, hooks: &mut SharedHooks) -> Redactor {
     let mut redactor = hooks
         .progress
         .as_ref()
         .and_then(|progress| progress.redactor.clone())
         .unwrap_or_else(|| Redactor::from_env(None));
     request.model.add_secrets(&mut redactor);
+    if let Some(progress) = hooks.progress.as_mut()
+        && progress.redactor.is_none()
+    {
+        progress.redactor = Some(redactor.clone());
+    }
     redactor
 }
 
@@ -647,7 +652,7 @@ async fn prepare_host_and_env(
     mut request: RunRequest,
     mut hooks: SharedHooks,
 ) -> Result<(Arc<Host>, ExecEnv), HostFailure> {
-    let mut redactor = request_redactor(&request, &hooks);
+    let mut redactor = request_redactor(&request, &mut hooks);
     let offline = request.model.offline;
     let initial_display = request
         .prompt
@@ -1173,25 +1178,9 @@ async fn build_run_setup(
 ) -> Result<(RunSetup, Option<Arc<TraceRecorder>>), HostError> {
     let vfs = live::vfs(env)
         .map_err(|error| enrich_parse_error(error, &env.assets.discovery, &[], &[]))?;
-    let routing = live::Routing::new(env).await.map_err(|error| {
-        if error.code == ErrorCode::Canceled {
-            return HostError::Interrupted { signal: "CANCEL" };
-        }
-        let trace_err = trace_setup_failure(env, &error);
-        let packs = collect_pack_fqns(host);
-        let mut host_err = enrich_parse_error(
-            error,
-            &env.assets.discovery,
-            &env.assets.searched_plugin_dirs,
-            &packs,
-        );
-        if let Some(msg) = trace_err
-            && let HostError::Parse { notes, .. } = &mut host_err
-        {
-            notes.push(("trace_error", msg));
-        }
-        host_err
-    })?;
+    let routing = live::Routing::new(env)
+        .await
+        .map_err(|error| routing_setup_error(host, env, error))?;
 
     let resources = if env.hooks.runtime.application.is_some() {
         Ok(runvil::harness::HostResources::new())
@@ -1261,7 +1250,10 @@ async fn build_run_setup(
             env.jstate.session.as_ref(),
             recorder,
             args_json,
-            trace_recorder.clone(),
+            broker::RouteObservers {
+                trace: trace_recorder.clone(),
+                progress: env.hooks.progress.clone(),
+            },
         )
         .map_err(|error| enrich_parse_error(error, &env.assets.discovery, &[], &[]))?;
     let setup = if env.request.model.offline
@@ -1273,6 +1265,31 @@ async fn build_run_setup(
         setup
     };
     Ok((setup.vfs(vfs).resources(resources), trace_recorder))
+}
+
+fn routing_setup_error(host: &Host, env: &ExecEnv, error: Error) -> HostError {
+    if error.code == ErrorCode::Canceled {
+        return HostError::Interrupted { signal: "CANCEL" };
+    }
+    if let Some(progress) = env.hooks.progress.as_ref()
+        && let Some(failure) = metadata::setup_inference_failure(&error)
+    {
+        progress.record_inference_failure(failure);
+    }
+    let trace_err = trace_setup_failure(env, &error);
+    let packs = collect_pack_fqns(host);
+    let mut host_err = enrich_parse_error(
+        error,
+        &env.assets.discovery,
+        &env.assets.searched_plugin_dirs,
+        &packs,
+    );
+    if let Some(msg) = trace_err
+        && let HostError::Parse { notes, .. } = &mut host_err
+    {
+        notes.push(("trace_error", msg));
+    }
+    host_err
 }
 
 fn trace_setup_failure(env: &ExecEnv, error: &Error) -> Option<String> {
@@ -2361,10 +2378,10 @@ mod tests {
         let mut redactor = Redactor::default();
         let observer = redactor.clone();
         let changed = options("https://test.invalid/different", "changed-key");
-        assert!(broker::pinned_direct(&target, &changed, &mut redactor, &runtime).is_err());
+        assert!(broker::pinned_direct(&target, &changed, &mut redactor, &runtime, None).is_err());
         assert!(runtime.default_broker.try_lock().unwrap().is_none());
         let rotated = options("https://test.invalid/private-marker", "rotated-key");
-        assert!(broker::pinned_direct(&target, &rotated, &mut redactor, &runtime).is_ok());
+        assert!(broker::pinned_direct(&target, &rotated, &mut redactor, &runtime, None).is_ok());
         assert_eq!(observer.redact_str("rotated-key"), "[REDACTED]");
     }
 
