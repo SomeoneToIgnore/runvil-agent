@@ -176,7 +176,7 @@ jobs:
           [ "$FIRST_BINARY_PATH" != "$BINARY_PATH" ]
           [ "$("$FIRST_BINARY_PATH" --help)" = "pinned-v0.0.0-test" ]
           [ "$(command -v runvil)" = "$BINARY_PATH" ]
-          runvil prompts/briefer.md --check
+          runvil prompts/staker.md --check --input "Bloomberg LP"
       - name: Verify candidate binary on PATH (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -189,7 +189,7 @@ jobs:
           if (((& $env:FIRST_BINARY_PATH --help) -join "`n").Trim() -ne 'pinned-v0.0.0-test') { throw 'first binary overwritten' }
           $cmd = (Get-Command runvil -CommandType Application | Select-Object -First 1).Source
           if ($cmd -ine $env:BINARY_PATH) { throw "expected $env:BINARY_PATH, got $cmd" }
-          runvil prompts/briefer.md --check
+          runvil prompts/staker.md --check --input "Bloomberg LP"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stop local fixture server
         if: always() && env.SMOKE_RELEASES_URL != ''

@@ -1,11 +1,11 @@
 # Runvil Staker Design
 
-Discrete-decision architecture for `prompts/staker.md` (with gitignored run artifacts in `prompts/_work/`). Follows the plan-first discipline in `tools-public/lessons/semantic-blur-effect.md` and the proven Runvil conventions in `prompts/briefer.md`.
+Discrete-decision architecture for `prompts/staker.md` (with gitignored run artifacts in `prompts/_work/`). Follows the plan-first discipline in `tools-public/lessons/semantic-blur-effect.md`.
 
 ## Core Design Decisions
 
 - **Preserve Staker's analytical identity, drop Claude-Code orchestration bloat:** Keep all 53 universal stakeholder tests across 8 clusters, Blau-Scott beneficiary classification, Mitchell-Agle-Wood salience, French-Raven power bases, Mendelow quadrants, peer-class baseline calibration (`benign_weight`), dark-stakeholder hunting (named + positional), relationship edge mapping, and blind causal coupling. Cut the multi-file Claude-Code machinery (`Stakeholder Assessment` duplicating `Profile`, 46-arm `Direction` fanout over already-dated facts, `Allocation` + `Packet Builder` + 14 parallel writers, and 6 intermediate markdown store files).
-- **Only two store files (`evidence.md` and `assessment.md`):** Pass all intermediate artifacts cleanly as compact `var` JSON, matching `prompts/briefer.md`.
+- **Only two store files (`evidence.md` and `assessment.md`):** Pass all intermediate artifacts cleanly as compact `var` JSON.
 - **Lean adhoc tools & structured stops:** Every structured stage uses typed `tools.adhoc` tools with parameter descriptions in schema metadata (no duplicate field specs in prose) and terminates on `stop = true`. Keep every tool compact (0 to 9 flat parameters).
 - **Rationale comments only:** Every section comment sits above a blank-line-separated `---` break, states overarching analytical purpose and downstream fit in broad strokes, and contains zero code narration, Lua symbol names, or file names.
 - **Public-web URL hygiene:** Canonicalize and verify every cited URL via `urls.canonical` + `urls.is_public_web` against stage-observed `known_urls`.

@@ -107,7 +107,7 @@ def run_smoke(args: argparse.Namespace) -> None:
         try:
             res = run_installer("latest", tmp_path / "latest")
             assert res.returncode == 0, f"latest install failed:\n{res.stdout}\n{res.stderr}"
-            subprocess.run([str(tmp_path / "latest" / bin_name), "prompts/briefer.md", "--check"], check=True)
+            subprocess.run([str(tmp_path / "latest" / bin_name), "prompts/staker.md", "--check", "--input", "Bloomberg LP"], check=True)
 
             res = run_installer("0.0.0-test", tmp_path / "pinned")
             assert res.returncode == 0, f"pinned install failed:\n{res.stdout}\n{res.stderr}"

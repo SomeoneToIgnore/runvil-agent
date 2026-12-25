@@ -629,12 +629,12 @@ fn offline_prompt_uses_lexical_prelude() {
 }
 
 #[test]
-fn shipped_briefer_prompt_passes_static_check() {
+fn shipped_staker_prompt_passes_static_check() {
     let prompt = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("prompts")
-        .join("briefer.md");
+        .join("staker.md");
     let out = bin()
         .arg(&prompt)
         .arg("--check")
