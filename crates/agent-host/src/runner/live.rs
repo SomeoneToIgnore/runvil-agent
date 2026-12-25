@@ -4,7 +4,7 @@ mod continuation;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use harness_client::{RateLimit, TokioTimer, WebSearchResource};
 use runvil::harness::{HostResources, InferenceBroker, LiveServices, RunModels, RunRecorder};
@@ -20,6 +20,7 @@ use self::continuation::Continuation;
 use super::broker::{self, BrokerResolution};
 use super::metadata::{EndpointId, Routes, conflict};
 use super::{ExecEnv, ModelOptions, Redactor, RunCancel, SharedRuntime};
+use crate::trace::TraceRecorder;
 
 #[derive(Clone)]
 pub(super) struct CredentialPolicy {
@@ -202,6 +203,17 @@ impl Routing {
         }
     }
 
+    pub(super) fn emit_trace(&self, recorder: &TraceRecorder) -> Result<(), Error> {
+        match self {
+            Self::Fresh { resolved, .. } => {
+                recorder.emit_route_event("route_resolved", &resolved.routes)
+            }
+            Self::Deferred { services, .. } => {
+                recorder.emit_route_event("route_restored", &services.routes)
+            }
+        }
+    }
+
     pub(super) fn resources(&self) -> Result<HostResources, Error> {
         let mut resources = HostResources::new();
         match self {
@@ -225,6 +237,7 @@ impl Routing {
         session: Option<&Session>,
         recorder: impl FnOnce() -> Arc<dyn RunRecorder>,
         args_json: String,
+        trace: Option<Arc<TraceRecorder>>,
     ) -> Result<RunSetup, Error> {
         let timer = Arc::new(TokioTimer);
         match self {
@@ -232,15 +245,21 @@ impl Routing {
                 services,
                 selected_model,
             } => {
+                if let Some(recorder) = trace {
+                    let _ = services.trace.set(recorder);
+                }
                 let session = session.ok_or_else(|| conflict("missing replay session"))?;
                 let mut setup = session.setup_deferred(services, timer)?;
                 setup.selected_model = selected_model;
                 Ok(setup)
             }
-            Self::Fresh { resolved, .. } => Ok(match session {
-                Some(session) => session.setup(resolved.broker, timer),
-                None => RunSetup::new(recorder(), resolved.broker, timer).args(args_json),
-            }),
+            Self::Fresh { resolved, .. } => {
+                let broker = broker::trace_broker(resolved.broker, resolved.routes, trace);
+                Ok(match session {
+                    Some(session) => session.setup(broker, timer),
+                    None => RunSetup::new(recorder(), broker, timer).args(args_json),
+                })
+            }
         }
     }
 }
@@ -257,6 +276,7 @@ pub(super) struct Services {
     models: BTreeMap<ModelId, BrokerSlot>,
     search: OnceCell<Result<WebSearchResource, Error>>,
     continuation: Continuation,
+    trace: OnceLock<Arc<TraceRecorder>>,
 }
 
 impl Services {
@@ -284,6 +304,7 @@ impl Services {
                 .collect(),
             search: OnceCell::new(),
             continuation,
+            trace: OnceLock::new(),
         }
     }
 
@@ -313,6 +334,22 @@ impl Services {
             .map_err(Clone::clone)
     }
 
+    fn trace_outcome<T>(
+        &self,
+        result: Result<T, Error>,
+        on_ok: impl FnOnce(&TraceRecorder, &T),
+    ) -> Result<T, Error> {
+        if let Some(recorder) = self.trace.get() {
+            match &result {
+                Ok(val) => on_ok(recorder, val),
+                Err(err) => {
+                    let _ = recorder.emit_route_failed(err);
+                }
+            }
+        }
+        result
+    }
+
     async fn model(&self, id: &ModelId) -> Result<Arc<dyn InferenceBroker>, Error> {
         if self.options.offline {
             return Err(Error::unavailable());
@@ -320,16 +357,34 @@ impl Services {
         match &self.routes {
             Routes::Offline => Err(Error::unavailable()),
             Routes::Direct { targets, .. } => {
-                let target = targets
-                    .iter()
-                    .find(|t| t.matches(id))
-                    .ok_or_else(|| conflict("unrecorded direct model"))?;
-                broker::pinned_direct(
-                    target,
-                    self.credentials().await?,
-                    &mut self.redactor.clone(),
-                    &self.runtime,
-                )
+                let result = async {
+                    let target = targets
+                        .iter()
+                        .find(|t| t.matches(id))
+                        .ok_or_else(|| conflict("unrecorded direct model"))?;
+                    let broker = broker::pinned_direct(
+                        target,
+                        self.credentials().await?,
+                        &mut self.redactor.clone(),
+                        &self.runtime,
+                    )?;
+                    Ok((target, broker))
+                }
+                .await;
+                let (target, broker) = self.trace_outcome(result, |recorder, (target, _)| {
+                    let _ = recorder.emit_route_target(target);
+                })?;
+                match self.trace.get().cloned() {
+                    Some(trace) => Ok(broker::trace_broker(
+                        broker,
+                        Routes::Direct {
+                            targets: Vec::from([target.clone()]),
+                            brave: None,
+                        },
+                        Some(trace),
+                    )),
+                    None => Ok(broker),
+                }
             }
         }
     }

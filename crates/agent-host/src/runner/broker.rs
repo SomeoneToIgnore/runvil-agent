@@ -11,8 +11,11 @@ use std::time::Duration;
 use harness_client::{DEFAULT_BRAVE_BASE_URL, RateLimit, WebSearchResource};
 use runvil::harness::{InferenceBroker, OfflineBroker};
 use runvil::model::{ModelId, ModelRole};
-use runvil::{Error, ErrorCode, ErrorFact};
-use runvil_client::{Broker, BrokerConfig, BrokerPool, Endpoint, SecretString, with_fact};
+use runvil::{BoxFuture, Error, ErrorCode, ErrorFact};
+use runvil_client::{
+    Broker, BrokerConfig, BrokerPool, Endpoint, EventSink, InferenceRequest, InferenceResponse,
+    ModelCatalog, ModelSelection, SecretString, with_fact,
+};
 use runvil_journal::JournalError;
 
 use super::live::CredentialPolicy;
@@ -20,6 +23,7 @@ use super::metadata::{EndpointId, Routes, Target, conflict};
 use super::plugin_sets::{HostScopeId, PluginSets};
 use crate::progress::RunCancel;
 use crate::redact::Redactor;
+use crate::trace::TraceRecorder;
 
 /// Process-wide shared runtime state hoisted across concurrent
 /// [`crate::execute_shared`] prompt runs:
@@ -175,6 +179,80 @@ pub(super) struct BrokerResolution {
     pub(super) broker: Arc<dyn InferenceBroker>,
     pub(super) routes: Routes,
     pub(super) web_search: Option<WebSearchResource>,
+}
+
+struct TracingBroker {
+    inner: Arc<dyn InferenceBroker>,
+    routes: Arc<Routes>,
+    trace: Arc<TraceRecorder>,
+}
+
+impl InferenceBroker for TracingBroker {
+    fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
+        let inner = Arc::clone(&self.inner);
+        let routes = Arc::clone(&self.routes);
+        let trace = Arc::clone(&self.trace);
+        Box::pin(async move {
+            let result = inner.models().await;
+            if let Err(err) = &result {
+                let origin = routes.trace_origin();
+                trace.emit_model_error("catalog", None, None, origin.as_deref(), err);
+            }
+            result
+        })
+    }
+
+    fn supports_streaming(&self) -> bool {
+        self.inner.supports_streaming()
+    }
+
+    fn model_selection(&self) -> ModelSelection {
+        self.inner.model_selection()
+    }
+
+    fn infer(
+        &self,
+        request: InferenceRequest,
+        on_event: Option<EventSink>,
+    ) -> BoxFuture<'static, Result<InferenceResponse, Error>> {
+        let model_id = request.model().clone();
+        let inner = Arc::clone(&self.inner);
+        let routes = Arc::clone(&self.routes);
+        let trace = Arc::clone(&self.trace);
+        Box::pin(async move {
+            let result = inner.infer(request, on_event).await;
+            if let Err(err) = &result
+                && let Some((provider, model, origin)) = routes.trace_target(&model_id)
+            {
+                trace.emit_model_error(
+                    "infer",
+                    provider.as_deref(),
+                    model.as_deref(),
+                    origin.as_deref(),
+                    err,
+                );
+            }
+            result
+        })
+    }
+}
+
+pub(super) fn trace_broker(
+    inner: Arc<dyn InferenceBroker>,
+    routes: Routes,
+    trace: Option<Arc<TraceRecorder>>,
+) -> Arc<dyn InferenceBroker> {
+    let Some(trace) = trace else {
+        return inner;
+    };
+    if matches!(routes, Routes::Offline) {
+        return inner;
+    }
+    Arc::new(TracingBroker {
+        inner,
+        routes: Arc::new(routes),
+        trace,
+    })
 }
 
 pub(super) fn resolve_broker(

@@ -18,7 +18,7 @@ use super::broker::{self, ModelOptions};
 use super::{ExecEnv, InputSource, TraceTarget};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct EndpointId {
+pub(crate) struct EndpointId {
     origin: String,
     route_id: String,
 }
@@ -49,7 +49,7 @@ impl EndpointId {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Target {
+pub(crate) struct Target {
     server: String,
     model: String,
     provider: String,
@@ -99,14 +99,79 @@ impl Target {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(super) enum Routes {
+pub(crate) enum Routes {
     Offline,
     Direct {
         targets: Vec<Target>,
         brave: Option<EndpointId>,
     },
+}
+
+fn parse_http_origin(raw: &str) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "https" | "http") {
+        return None;
+    }
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if host.ends_with(".api.runpod.ai") || host.ends_with(".proxy.runpod.net") {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
+fn safe_provider(raw: &str) -> Option<String> {
+    (!raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    .then(|| raw.to_owned())
+}
+
+fn safe_model(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let segments = raw.split('/').collect::<Vec<_>>();
+    if segments.iter().enumerate().any(|(idx, seg)| {
+        seg.is_empty()
+            || matches!(*seg, "." | "..")
+            || (seg.eq_ignore_ascii_case("runpod") && idx + 2 < segments.len())
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    }) {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+impl Target {
+    pub(super) fn trace_parts(&self) -> (Option<String>, Option<String>, Option<String>) {
+        let model = if self.provider.eq_ignore_ascii_case("runpod")
+            && self.deployment.is_none()
+            && self.model.contains('/')
+        {
+            None
+        } else {
+            safe_model(&self.model)
+        };
+        (
+            safe_provider(&self.provider),
+            model,
+            parse_http_origin(&self.endpoint.origin),
+        )
+    }
+
+    pub(crate) fn trace_json(&self) -> Value {
+        let (provider, model, origin) = self.trace_parts();
+        json!({
+            "provider": provider,
+            "model": model,
+            "origin": origin,
+        })
+    }
 }
 
 pub(super) fn conflict(detail: &str) -> Error {
@@ -125,8 +190,34 @@ impl Routes {
             Self::Direct { targets, .. } => &targets.first()?.endpoint,
             Self::Offline => return None,
         };
-        let url = Url::parse(&endpoint.origin).ok()?;
-        matches!(url.scheme(), "https" | "http").then(|| url.origin().ascii_serialization())
+        parse_http_origin(&endpoint.origin)
+    }
+
+    pub(super) fn trace_target(
+        &self,
+        id: &ModelId,
+    ) -> Option<(Option<String>, Option<String>, Option<String>)> {
+        match self {
+            Self::Offline => None,
+            Self::Direct { targets, .. } => {
+                let target = targets.iter().find(|t| t.matches(id))?;
+                Some(target.trace_parts())
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn trace_summary(&self) -> Value {
+        match self {
+            Self::Offline => json!({ "route": "offline" }),
+            Self::Direct { targets, .. } => {
+                let items = targets.iter().map(Target::trace_json).collect::<Vec<_>>();
+                json!({
+                    "route": "direct",
+                    "targets": items,
+                })
+            }
+        }
     }
 
     pub(super) fn restore(

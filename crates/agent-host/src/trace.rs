@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 
 use crate::discovery::ensure_parent_dir;
 use crate::redact::Redactor;
+use crate::runner::metadata::{Routes, Target};
 
 /// Destination for streaming redacted JSONL trace records (`--trace`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +181,53 @@ impl TraceRecorder {
             "included_prompts": included_count,
         });
         self.emit_host_event("prompt_parsed", payload)
+    }
+
+    pub(crate) fn emit_route_event(&self, kind: &str, routes: &Routes) -> Result<(), Error> {
+        self.emit_host_event(kind, routes.trace_summary())
+    }
+
+    pub(crate) fn emit_route_target(&self, target: &Target) -> Result<(), Error> {
+        self.emit_host_event(
+            "route_resolved",
+            json!({
+                "route": "direct",
+                "targets": [target.trace_json()],
+            }),
+        )
+    }
+
+    pub(crate) fn emit_route_failed(&self, error: &Error) -> Result<(), Error> {
+        let reason = error.facts.get(&ErrorFact::Reason).and_then(Value::as_str);
+        let payload = json!({
+            "code": error.code.tag(),
+            "prose": error.code.prose(),
+            "reason": reason,
+            "credential_env": credential_env(error, reason),
+        });
+        self.emit_host_event("route_failed", payload)
+    }
+
+    pub(crate) fn emit_model_error(
+        &self,
+        op: &'static str,
+        provider: Option<&str>,
+        model: Option<&str>,
+        origin: Option<&str>,
+        error: &Error,
+    ) {
+        let reason = error.facts.get(&ErrorFact::Reason).and_then(Value::as_str);
+        let payload = json!({
+            "op": op,
+            "provider": provider,
+            "model": model,
+            "origin": origin,
+            "code": error.code.tag(),
+            "prose": error.code.prose(),
+            "reason": reason,
+            "credential_env": credential_env(error, reason),
+        });
+        let _ = self.emit_host_event("model_error", payload);
     }
 
     pub(crate) fn emit_forced_cancel(&self, reason: &str) {
@@ -431,6 +479,26 @@ fn classify_event_kind(event: &Event) -> &'static str {
         | Event::LuaLibraryLoadFailed { .. } => "error",
         _ => "event",
     }
+}
+
+fn credential_env<'a>(error: &'a Error, reason: Option<&str>) -> Option<&'a str> {
+    matches!(
+        reason,
+        Some("provider_auth" | "provider_rejected_key" | "provider_empty_key")
+    )
+    .then(|| {
+        error
+            .facts
+            .get(&ErrorFact::Name)
+            .and_then(Value::as_str)
+            .filter(|name| {
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            })
+    })
+    .flatten()
 }
 
 fn run_end_payload(result: &Result<String, Error>) -> Value {

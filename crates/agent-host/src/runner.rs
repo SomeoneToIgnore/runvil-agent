@@ -3,7 +3,7 @@
 mod broker;
 mod journal;
 mod live;
-mod metadata;
+pub(crate) mod metadata;
 mod output;
 mod plugin_sets;
 mod rag;
@@ -1177,13 +1177,20 @@ async fn build_run_setup(
         if error.code == ErrorCode::Canceled {
             return HostError::Interrupted { signal: "CANCEL" };
         }
+        let trace_err = trace_setup_failure(env, &error);
         let packs = collect_pack_fqns(host);
-        enrich_parse_error(
+        let mut host_err = enrich_parse_error(
             error,
             &env.assets.discovery,
             &env.assets.searched_plugin_dirs,
             &packs,
-        )
+        );
+        if let Some(msg) = trace_err
+            && let HostError::Parse { notes, .. } = &mut host_err
+        {
+            notes.push(("trace_error", msg));
+        }
+        host_err
     })?;
 
     let resources = if env.hooks.runtime.application.is_some() {
@@ -1212,6 +1219,14 @@ async fn build_run_setup(
         error: Box::new(error),
         notes: Vec::new(),
     })?;
+    if let Some(ref recorder) = trace_recorder {
+        routing
+            .emit_trace(recorder)
+            .map_err(|error| HostError::Runtime {
+                error: Box::new(error),
+                notes: Vec::new(),
+            })?;
+    }
 
     if let Some(ref session) = env.jstate.session {
         let trace_obs = trace_recorder
@@ -1242,7 +1257,12 @@ async fn build_run_setup(
         }
     };
     let setup = routing
-        .setup(env.jstate.session.as_ref(), recorder, args_json)
+        .setup(
+            env.jstate.session.as_ref(),
+            recorder,
+            args_json,
+            trace_recorder.clone(),
+        )
         .map_err(|error| enrich_parse_error(error, &env.assets.discovery, &[], &[]))?;
     let setup = if env.request.model.offline
         && env.jstate.pinned.is_none()
@@ -1253,6 +1273,23 @@ async fn build_run_setup(
         setup
     };
     Ok((setup.vfs(vfs).resources(resources), trace_recorder))
+}
+
+fn trace_setup_failure(env: &ExecEnv, error: &Error) -> Option<String> {
+    let target = env.request.trace.as_ref()?;
+    let header = TraceRunHeader {
+        prompt: env.assets.discovery.prompt_display.clone(),
+        model_origin: None,
+        offline: env.request.model.offline,
+        plugins: Vec::new(),
+    };
+    match TraceRecorder::open(target, env.redactor.clone(), header) {
+        Ok(recorder) => recorder
+            .emit_route_failed(error)
+            .err()
+            .map(|err| err.message),
+        Err(err) => Some(err.message),
+    }
 }
 
 async fn drive_and_finalize(
